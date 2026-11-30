@@ -158,6 +158,18 @@ FIELD_LOCKS: list[tuple[type, tuple[str, ...]]] = [
             "scene_id",
             # Patch v4.43：AI 音效建议（默认空列表 = 无建议）
             "sfx_suggestions",
+            # Patch v4.47：AI 校正模型写入的离散情绪（默认 None = 不干预）
+            "emotion",
+            # Patch v4.47：情绪来源（auto / llm / manual，默认 auto）
+            "emotion_source",
+            # Patch v4.47：声场特效（电话音 / 回声 / 机械音，默认 None = 不干预）
+            "tts_sound_effect",
+            # Patch v4.47：声场力度（-100~100，默认 None = 不干预）
+            "tts_intensity",
+            # Patch v4.47：音高偏移（-12~12，默认 None = 不干预）
+            "tts_pitch",
+            # Patch v4.47：人工锁定字段清单（默认空列表 = 全部可被 AI 校正）
+            "manual_locks",
         ),
     ),
     (

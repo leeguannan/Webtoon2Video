@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -35,6 +36,8 @@ from core.character_unify import are_homophone_name_variants
 from core.config import SeriesTTSConfig, VoiceSpec, resolve_voice_for_tts_model
 from core.normalize import resolve_dialogue_speaker_inheritance, to_simplified_chinese
 from core.schemas import (
+    MINIMAX_SOUND_EFFECTS,
+    MINIMAX_STABLE_EMOTIONS,
     AudioClipMeta,
     CharacterProfile,
     InlineSfxOffset,
@@ -202,6 +205,191 @@ class TTSStageError(RuntimeError):
 # ----------------------------------------------------------------------
 # 文本：双文本分离的唯一入口
 # ----------------------------------------------------------------------
+#: Patch v4.47：MiniMax 拼音声调词典的识别。
+#:
+#: 发音词典的 value 有两种写法：
+#:
+#: * **汉字替换**（老写法，Patch v3.x 起就有）——``{"银行": "银杭"}``，
+#:   直接把送音文本里的汉字换成另一个汉字/拼音；
+#: * **拼音声调**（Patch v4.47 新增）——``{"银行": "(yin2)(hang2)"}`` 或
+#:   ``{"银行": "yin2 hang2"}``，交给 MiniMax 原生 ``pronunciation_dict.tone``
+#:   处理，**汉字本体必须保留**（换掉汉字会让画面字幕与配音对不上）。
+#:
+#: 识别规则：去掉所有括号与空白后，必须整串都是「拉丁字母 + 声调数字(1-5)」
+#: 的音节。于是 ``yín háng``（无声调数字）仍走汉字替换老路径，行为 100% 不变。
+_PINYIN_TONE_TOKEN_RE = re.compile(r"[a-z]{1,6}[1-5]", re.IGNORECASE)
+
+
+def normalize_pinyin_tone_value(value: str | None) -> str | None:
+    """把 MiniMax 拼音声调写法归一化成 ``(yin2)(hang2)``。
+
+    不是拼音声调格式（普通汉字替换、老式 ``yín háng`` 拼音替换）一律返回
+    ``None``，调用方据此走原来的字符替换路径——**老行为一字不改**。
+    """
+    text = (value or "").strip()
+    if not text:
+        return None
+    compact = re.sub(r"[()\s]+", "", text)
+    if not compact:
+        return None
+    tokens = _PINYIN_TONE_TOKEN_RE.findall(compact)
+    if not tokens or "".join(tokens).lower() != compact.lower():
+        return None
+    return "".join(f"({token.lower()})" for token in tokens)
+
+
+def split_pronunciation_overrides(
+    overrides: Mapping[str, str] | None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """把发音词典拆成「汉字替换」与「拼音声调」两堆。
+
+    返回 ``(plain, tones)``：
+
+    * ``plain``——老式替换词条，值原样保留；
+    * ``tones``——拼音声调词条，值已归一化成 ``(yin2)(hang2)``。
+
+    Patch v4.47：拼音声调词条**不进字符替换**（汉字必须留在文本里），
+    只作为 MiniMax ``pronunciation_dict.tone`` 下发。
+    """
+    plain: dict[str, str] = {}
+    tones: dict[str, str] = {}
+    for key, value in (overrides or {}).items():
+        if not key:
+            continue
+        tone = normalize_pinyin_tone_value(value)
+        if tone is not None:
+            tones[key] = tone
+        else:
+            plain[key] = value
+    return plain, tones
+
+
+def collect_pronunciation_tones(
+    spoken: str, overrides: Mapping[str, str] | None
+) -> tuple[str, ...]:
+    """挑出**本句正文里真的出现**的拼音声调词条。
+
+    Patch v4.47：MiniMax 的 ``pronunciation_dict.tone`` 收的是
+    ``"汉字/(拼音声调)"`` 形式的词条。这里只下发本句**可发音正文**里
+    真正命中的词条——把整本词典一股脑塞过去既浪费配额，又可能让
+    模型对根本没出现的字做发音矫正。
+
+    词条格式：``银行/(yin2)(hang2)``。
+    """
+    if not spoken or not overrides:
+        return ()
+    _plain, tones = split_pronunciation_overrides(overrides)
+    if not tones:
+        return ()
+    body = strip_minimax_tts_tags(spoken)
+    hits: list[str] = []
+    for key in sorted(tones, key=len, reverse=True):
+        if not key or key not in body:
+            continue
+        hits.append(f"{key}/{tones[key]}")
+    return tuple(hits)
+
+
+def _normalize_beat_emotion(value: Any) -> str | None:
+    """把 beat 上的离散情绪收敛到 MiniMax 白名单内（非法值丢弃）。"""
+    if not isinstance(value, str):
+        return None
+    emotion = value.strip().lower()
+    if emotion not in MINIMAX_STABLE_EMOTIONS:
+        return None
+    return emotion
+
+
+def _normalize_beat_sound_effect(value: Any) -> str | None:
+    """把 beat 上的声场特效收敛到 MiniMax 白名单内（非法值丢弃）。"""
+    if not isinstance(value, str):
+        return None
+    effect = value.strip().lower()
+    if effect not in MINIMAX_SOUND_EFFECTS:
+        return None
+    return effect
+
+
+def _normalize_beat_intensity(value: Any) -> int | None:
+    """把力度收敛到 ``[-100, 100]``；0 视为「不干预」。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        intensity = int(value)
+    except (TypeError, ValueError):
+        return None
+    if intensity == 0:
+        return None
+    return max(-100, min(100, intensity))
+
+
+def _normalize_beat_pitch(value: Any) -> int | None:
+    """把音高收敛到 ``[-12, 12]``；0 视为「不干预」。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        pitch = int(value)
+    except (TypeError, ValueError):
+        return None
+    if pitch == 0:
+        return None
+    return max(-12, min(12, pitch))
+
+
+#: Patch v4.47：可以安全透传给 provider 的表现力参数。
+ACOUSTIC_SYNTH_KWARGS = (
+    "emotion",
+    "sound_effect",
+    "intensity",
+    "pitch",
+    "pronunciation_tones",
+)
+
+
+def acoustic_synth_kwargs(client: Any, plan: "_BeatSynthPlan") -> dict[str, Any]:
+    """按 provider 的 ``synthesize`` 签名挑出可以安全透传的表现力参数。
+
+    Patch v4.47：只有 MiniMax 支持 ``emotion`` / ``sound_effect`` /
+    ``intensity`` / ``pitch`` / ``pronunciation_tones``；百炼 Qwen、Edge
+    与测试用的 FakeClient 的签名里没有这些关键字，无条件传会直接
+    ``TypeError`` 让整句失败。这里按签名过滤——**不支持就一个都不传**，
+    行为与 v4.46 完全一致。
+    """
+    values: dict[str, Any] = {
+        "emotion": plan.emotion,
+        "sound_effect": plan.sound_effect,
+        "intensity": plan.intensity,
+        "pitch": plan.pitch,
+        "pronunciation_tones": list(plan.pronunciation_tones),
+    }
+    values = {
+        key: value
+        for key, value in values.items()
+        if value not in (None, [], (), "")
+    }
+    if not values:
+        return {}
+    try:
+        signature = inspect.signature(client.synthesize)
+    except (TypeError, ValueError):  # pragma: no cover - 兜底：签名读不到就不传
+        return {}
+    parameters = signature.parameters
+    accepts_var_kwargs = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+    )
+    allowed = {
+        name
+        for name, param in parameters.items()
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return {
+        key: value
+        for key, value in values.items()
+        if accepts_var_kwargs or key in allowed
+    }
+
+
 def apply_pronunciation(text: str, overrides: Mapping[str, str] | None) -> str:
     """把发音词典套到**送音文本**上。
 
@@ -213,9 +401,17 @@ def apply_pronunciation(text: str, overrides: Mapping[str, str] | None) -> str:
     拉丁字母不是台词，多音字字典不该去动它；标签被改坏模型端会直接报错。
 
     本函数只返回新字符串（``str`` 不可变），绝不修改入参，也绝不触碰字幕文本。
+
+    Patch v4.47：**拼音声调词条不在这里替换**（汉字必须留在送音文本里，
+    读音交给 MiniMax 原生 ``pronunciation_dict.tone`` 处理），
+    只有老式「汉字 → 汉字/拼音」词条才走字符替换。
     """
     if not text or not overrides:
         return text
+    plain, _tones = split_pronunciation_overrides(overrides)
+    if not plain:
+        return text
+    overrides = plain
     if "<#" in text or any(tag in text for tag in MINIMAX_INTERJECTION_TAGS):
         # 文本里带标签：按标签边界切段，只在标签之外替换。
         out: list[str] = []
@@ -1323,6 +1519,17 @@ class _BeatSynthPlan:
     synth_hash: str
     #: 指纹的原始载荷（调试用）。
     fingerprint: dict[str, Any]
+    # -- Patch v4.47：MiniMax 全参数表现力（都可选，默认 None/空） --------
+    #: 显式离散情绪（白名单 8 值之一）；None 表示交给 provider 按 instruction 推断。
+    emotion: str | None = None
+    #: 声场特效（lofi_telephone / spacious_echo / auditorium_echo / robotic）。
+    sound_effect: str | None = None
+    #: 表现力度（-100~100）；0 表示不干预。
+    intensity: int | None = None
+    #: 音高（-12~12）；0 表示不干预。
+    pitch: int | None = None
+    #: MiniMax 原生拼音声调词条（形如 ``银行/(yin2)(hang2)``）。
+    pronunciation_tones: tuple[str, ...] = ()
 
 
 def _cache_dir(audio_dir: Path) -> Path:
@@ -1557,6 +1764,20 @@ def _resolve_beat_synth_plan(
     if not spoken.strip():
         return None
 
+    # Patch v4.47：MiniMax 全参数表现力。
+    #
+    # * ``emotion``：只有白名单内的离散情绪才下发（非法值不发，交给 provider
+    #   按 ``instruction`` 关键词兜底）。
+    # * ``sound_effect`` / ``intensity`` / ``pitch``：声场与音高力度，
+    #   默认值（None / 0）一律不下发，保持旧工程的请求体不变。
+    # * ``pronunciation_tones``：只挑**本句正文里真的出现**的拼音声调词条，
+    #   避免把整本词典一股脑塞给 MiniMax。
+    emotion = _normalize_beat_emotion(getattr(beat, "emotion", None))
+    sound_effect = _normalize_beat_sound_effect(getattr(beat, "tts_sound_effect", None))
+    intensity = _normalize_beat_intensity(getattr(beat, "tts_intensity", None))
+    pitch = _normalize_beat_pitch(getattr(beat, "tts_pitch", None))
+    pronunciation_tones = collect_pronunciation_tones(spoken, overrides)
+
     # 显式指定的音色优先（命令行 ``--voice`` / Web 单音覆盖）。
     # 没有作品级模板（series_tts=None）时保留 Patch v3.1 旧契约：只查
     # voice_cast，未命中返回 None，由 provider 自己决定默认音色（不硬塞）。
@@ -1623,6 +1844,19 @@ def _resolve_beat_synth_plan(
         "sample_rate": str(getattr(client, "sample_rate", None) or ""),
         "trim_silence": bool(trim_silence),
     }
+    # Patch v4.47：全参数表现力进指纹，但**只在真正设了值时**才进——
+    # 老工程（没情绪、没声场、没力度音高、没拼音声调）的指纹载荷一个字节
+    # 都不变，缓存命中率与 v4.46 完全一致，不会因为升级就整话重配。
+    if emotion:
+        fingerprint["emotion"] = emotion
+    if sound_effect:
+        fingerprint["sound_effect"] = sound_effect
+    if intensity is not None:
+        fingerprint["intensity"] = int(intensity)
+    if pitch is not None:
+        fingerprint["pitch"] = int(pitch)
+    if pronunciation_tones:
+        fingerprint["pronunciation_tones"] = list(pronunciation_tones)
     digest = hashlib.sha256(
         json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:24]
@@ -1637,6 +1871,11 @@ def _resolve_beat_synth_plan(
         trim_speed=trim_speed,
         synth_hash=digest,
         fingerprint=fingerprint,
+        emotion=emotion,
+        sound_effect=sound_effect,
+        intensity=intensity,
+        pitch=pitch,
+        pronunciation_tones=pronunciation_tones,
     )
 
 
@@ -2037,6 +2276,10 @@ async def _synthesize_beat(
         extra["voice"] = plan.voice
     if plan.native_speed:
         extra["speed"] = plan.speed
+    # Patch v4.47：把情绪 / 声场 / 力度 / 音高 / 拼音声调透传给支持它们的
+    # provider（按签名过滤，不支持的 provider 一个都不传）。
+    # 整句路径与句内拼接路径共用同一份 ``extra``，两条路径表现力完全一致。
+    extra.update(acoustic_synth_kwargs(client, plan))
 
     # Patch v4.40：送音文本里带 ``[sfx:key]`` 标签 → 走句内音效专用合成路径。
     if INLINE_SFX_TAG_PATTERN.search(plan.spoken):

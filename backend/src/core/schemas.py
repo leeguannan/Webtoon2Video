@@ -14,7 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class CameraMotion(str, Enum):
@@ -231,6 +231,52 @@ class SfxSuggestion(BaseModel):
     anchor_text: str = ""
 
 
+#: Patch v4.47：MiniMax 语音合成的**稳定情绪枚举**。
+#:
+#: 这 8 个取值是 MiniMax ``t2a_v2`` 的 ``voice_setting.emotion`` 官方稳定集，
+#: 前后端共用同一份白名单，避免「模型写了非法情绪 → 整句合成失败」。
+#:
+#: **严禁加入 ``whisper``**：MiniMax 收到该枚举会让音频发闷失真，
+#: 因此这里只保留官方稳定集，任何非法值一律归一化为 ``None``（= 不传该字段）。
+MINIMAX_STABLE_EMOTIONS: tuple[str, ...] = (
+    "happy",
+    "sad",
+    "angry",
+    "fearful",
+    "disgusted",
+    "surprised",
+    "calm",
+    "fluent",
+)
+
+
+#: Patch v4.47：MiniMax ``voice_modify.sound_effects`` 的稳定声场特效枚举。
+#:
+#: * ``lofi_telephone``——电话 / 手机语音；
+#: * ``spacious_echo``——回忆、心声、脑内回响；
+#: * ``auditorium_echo``——礼堂 / 空旷大厅；
+#: * ``robotic``——系统弹窗 / 机械音。
+MINIMAX_SOUND_EFFECTS: tuple[str, ...] = (
+    "lofi_telephone",
+    "spacious_echo",
+    "auditorium_echo",
+    "robotic",
+)
+
+
+#: Patch v4.47：可被人工锁定的 beat 字段（``manual_locks`` 取值域）。
+#:
+#: 被锁定的字段在「AI 一键校正」时整项保持原值，绝不被云端模型覆盖。
+MANUAL_LOCK_FIELDS: tuple[str, ...] = (
+    "emotion",
+    "voice_effect",
+    "tts_text",
+    "sfx",
+    "pause_after_ms",
+    "motion",
+)
+
+
 class ScriptBeat(BaseModel):
     beat_id: str
     narration_text: str = Field(..., min_length=2, max_length=120)
@@ -283,6 +329,60 @@ class ScriptBeat(BaseModel):
     #:
     #: 最多 3 条（见 ``core.normalize.normalize_sfx_suggestions``）。
     sfx_suggestions: list[SfxSuggestion] = Field(default_factory=list)
+    #: Patch v4.47：**离散情绪**。``None`` / 空串 = 自动（不传该字段，
+    #: 由 ``emotion_instruction`` 的关键词兜底推断）；非空时必须是
+    #: :data:`MINIMAX_STABLE_EMOTIONS` 里的 8 个稳定取值之一，
+    #: 非法值在归一化阶段一律收敛成 ``None``（绝不透传给 provider）。
+    emotion: str | None = None
+    #: Patch v4.47：这个情绪是谁给的——``auto`` = 靠指令关键词推断，
+    #: ``llm`` = AI 校正模型给的，``manual`` = 人工在审核台选的。
+    emotion_source: Literal["auto", "llm", "manual"] = "auto"
+    #: Patch v4.47：MiniMax ``voice_modify.sound_effects`` 声场特效。
+    #: ``None`` = 正常声场。取值见 :data:`MINIMAX_SOUND_EFFECTS`。
+    tts_sound_effect: Literal[
+        "lofi_telephone", "spacious_echo", "auditorium_echo", "robotic"
+    ] | None = None
+    #: Patch v4.47：声音爆发力度（``voice_modify.intensity``），``-100`` ~ ``100``。
+    #: ``None`` = 不下发该参数。
+    tts_intensity: int | None = Field(default=None, ge=-100, le=100)
+    #: Patch v4.47：音高偏移（``voice_setting.pitch``），``-12`` ~ ``12``。
+    #: ``None`` = 不下发该参数（provider 用默认 0）。
+    tts_pitch: int | None = Field(default=None, ge=-12, le=12)
+    #: Patch v4.47：人工锁定的字段清单（去重保序）。
+    #: 「AI 一键校正」遇到被锁字段一律跳过，绝不覆盖人工成果。
+    manual_locks: list[
+        Literal["emotion", "voice_effect", "tts_text", "sfx", "pause_after_ms", "motion"]
+    ] = Field(default_factory=list)
+
+    @field_validator("emotion", mode="after")
+    @classmethod
+    def _normalize_emotion(cls, value: str | None) -> str | None:
+        """非法情绪归一化为 ``None``（= 不下发该字段）。
+
+        绝不让非法枚举透传到 provider——MiniMax 收到未知 ``emotion``
+        会直接报错，整句合成就废了。
+        """
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        if text not in MINIMAX_STABLE_EMOTIONS:
+            return None
+        return text
+
+    @field_validator("manual_locks", mode="after")
+    @classmethod
+    def _dedupe_manual_locks(cls, value: list[str]) -> list[str]:
+        """人工锁定字段去重保序（前端反复加锁不产生重复项）。"""
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for item in value:
+            if item in seen:
+                continue
+            seen.add(item)
+            ordered.append(item)
+        return ordered
 
 
 class NarrationScript(BaseModel):

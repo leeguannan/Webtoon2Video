@@ -1,0 +1,725 @@
+"""Patch v4.47：AI 校正模型 + MiniMax 全参数表现力 + AI 导演联动校正。
+
+五组验收线（对应 ``PATCH_v4.47`` 规范）：
+
+1. **MiniMax 请求体**：情绪必须写在 ``voice_setting.emotion``（顶层 ``emotion``
+   会被服务端忽略）；白名单外的值（``whisper`` 等）一律不发；
+   ``voice_modify`` / ``pronunciation_dict`` / ``pitch`` / ``text_normalization``
+   按需出现，**不需要时一个字节都不多发**。
+2. **拼音多音字**：MiniMax 原生拼音声调词条**保留原汉字**、只下发本句正文里
+   真的命中的词条；老的汉字替换逻辑一字不变。
+3. **S5 缓存增量**：表现力参数只在真正设了值时才进指纹 —— 老工程哈希不变、
+   改一句只失效那一句、改 ``emotion_instruction`` 绝不重配；不支持表现力参数
+   的 provider（百炼 / Edge）一个参数都不传。
+4. **AI 校正器**：字幕正文零修改、人工锁定整项跳过、送音文本只准加标签、
+   违规运镜被状态机闸门拦掉、留白钳位、音效密度有上限。
+5. **配置与 API**：「AI 校正模型」留空沿用脚本模型；``PUT /api/config`` 与
+   ``GET /api/config`` 暴露 ``calibratorModel``；
+   ``POST /api/episodes/{id}/calibrate`` 写回剧本并返回校正报告。
+
+全部离线：假合成器 + 假 LLM + TestClient，不触网、不消耗任何额度。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import wave
+from pathlib import Path
+from typing import Any, Sequence
+
+import httpx
+import pytest
+import respx
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from core.config import AppConfig, WorkspaceConfig, resolve_calibrator_model
+from core.schemas import (
+    EpisodeDigest,
+    NarrationScript,
+    ScriptBeat,
+    save_model,
+)
+from providers.llm_base import ChatResponse
+from providers.tts_base import TTSResult
+from providers.tts_minimax import MiniMaxTTS
+from stages import s4b_calibrator, s5_tts
+from web.server import create_app
+
+#: MiniMax 官方端点（Patch v3.4 规格固定）。
+T2A_URL = "https://api.minimaxi.com/v1/t2a_v2"
+
+
+# ---------------------------------------------------------------------------
+# 测试辅助
+# ---------------------------------------------------------------------------
+def asyncio_run(coro: Any) -> Any:
+    """跑一个协程（仓库没装 pytest-asyncio，异步用例统一走这里）。"""
+    return asyncio.run(coro)
+
+
+def _wav_bytes(seconds: float = 0.2, rate: int = 32000) -> bytes:
+    """造一段真实可解析的 wav。"""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(b"\x00\x00" * int(rate * seconds))
+    return buffer.getvalue()
+
+
+def _ok_response() -> httpx.Response:
+    """MiniMax 成功响应（嵌套 ``data.audio`` 结构）。"""
+    payload = _wav_bytes()
+    return httpx.Response(
+        200,
+        json={
+            "data": {"audio": payload.hex(), "status": 2, "ced": ""},
+            "extra_info": {
+                "audio_length": 200,
+                "audio_sample_rate": 32000,
+                "audio_size": len(payload),
+                "audio_format": "wav",
+                "audio_channel": 1,
+            },
+            "trace_id": "test-trace",
+            "base_resp": {"status_code": 0, "status_msg": "success"},
+        },
+    )
+
+
+def _minimax_client(**kwargs: Any) -> MiniMaxTTS:
+    """构造一个不睡退避的 MiniMaxTTS（测试里不需要真等）。"""
+
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    kwargs.setdefault("api_key", "sk-test")
+    kwargs.setdefault("base_url", "https://api.minimaxi.com/v1")
+    kwargs.setdefault("sleep", _no_sleep)
+    return MiniMaxTTS(**kwargs)
+
+
+def _beat(
+    beat_id: str,
+    *,
+    narration: str = "他推开门，屋里空无一人。",
+    tts: str | None = None,
+    scene_id: str = "s1",
+    panel_ids: Sequence[str] = ("p_001",),
+    **extra: Any,
+) -> ScriptBeat:
+    payload: dict[str, Any] = {
+        "beat_id": beat_id,
+        "narration_text": narration,
+        "tts_text": tts if tts is not None else narration,
+        "speaker_role": "narrator",
+        "target_panel_ids": list(panel_ids),
+        "motion": "zoom_in",
+        "scene_id": scene_id,
+    }
+    payload.update(extra)
+    return ScriptBeat(**payload)
+
+
+class FakeTTS:
+    """假合成器：签名里**故意没有**表现力参数（模拟百炼 / Edge）。"""
+
+    model = "speech-2.8-turbo"
+    provider_name = "fake"
+    sample_rate = 32000
+    supports_native_speed = False
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        instruction: str = "",
+        voice: str | None = None,
+        language_type: str = "Chinese",
+        speed: float = 1.0,
+    ) -> TTSResult:
+        self.calls.append({"text": text, "instruction": instruction, "speed": speed})
+        return TTSResult(audio=_wav_bytes(), sample_rate=32000)
+
+
+class MiniMaxLikeTTS(FakeTTS):
+    """支持表现力参数的假合成器（签名与 MiniMax 一致）。"""
+
+    async def synthesize(  # type: ignore[override]
+        self,
+        text: str,
+        *,
+        instruction: str = "",
+        voice: str | None = None,
+        language_type: str = "Chinese",
+        speed: float = 1.0,
+        emotion: str | None = None,
+        sound_effect: str | None = None,
+        intensity: int | None = None,
+        pitch: int | None = None,
+        pronunciation_tones: Sequence[str] | None = None,
+        text_normalization: bool = True,
+    ) -> TTSResult:
+        self.calls.append(
+            {
+                "text": text,
+                "instruction": instruction,
+                "speed": speed,
+                "emotion": emotion,
+                "sound_effect": sound_effect,
+                "intensity": intensity,
+                "pitch": pitch,
+                "pronunciation_tones": list(pronunciation_tones or []),
+                "text_normalization": text_normalization,
+            }
+        )
+        return TTSResult(audio=_wav_bytes(), sample_rate=32000)
+
+
+class FakeLLM:
+    """假云端模型：按批次返回预设 JSON。"""
+
+    def __init__(self, payloads: Sequence[Any]) -> None:
+        self.payloads = list(payloads)
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat(
+        self,
+        messages: Any,
+        *,
+        model: str,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        **kwargs: Any,
+    ) -> ChatResponse:
+        self.calls.append({"model": model, "messages": messages})
+        index = min(len(self.calls) - 1, len(self.payloads) - 1)
+        payload = self.payloads[index]
+        content = payload if isinstance(payload, str) else json.dumps(payload)
+        return ChatResponse(content=content, model=model, finish_reason="stop")
+
+
+# ---------------------------------------------------------------------------
+# 1) MiniMax 请求体
+# ---------------------------------------------------------------------------
+@respx.mock
+def test_minimax_emotion_goes_into_voice_setting_not_top_level() -> None:
+    """情绪必须写在 ``voice_setting.emotion``；顶层 ``emotion`` 不再出现。"""
+    route = respx.post(T2A_URL).mock(return_value=_ok_response())
+    client = _minimax_client(model="speech-2.8-turbo")
+    asyncio_run(client.synthesize("他推开门", emotion="angry"))
+
+    body = json.loads(route.calls[0].request.content.decode("utf-8"))
+    assert body["voice_setting"]["emotion"] == "angry"
+    assert "emotion" not in body
+
+
+@respx.mock
+def test_minimax_rejects_whisper_and_unknown_emotion() -> None:
+    """``whisper`` 与白名单外的值一律不发（宁可退回关键词推断）。"""
+    route = respx.post(T2A_URL).mock(return_value=_ok_response())
+    client = _minimax_client(model="speech-2.8-turbo")
+    asyncio_run(client.synthesize("他推开门", emotion="whisper"))
+    asyncio_run(client.synthesize("他推开门", emotion="暴怒"))
+
+    for call in route.calls:
+        body = json.loads(call.request.content.decode("utf-8"))
+        assert "emotion" not in body["voice_setting"]
+        assert "emotion" not in body
+
+
+@respx.mock
+def test_minimax_writes_voice_modify_only_when_needed() -> None:
+    """``voice_modify`` 只在真的要声场 / 力度时才出现。"""
+    route = respx.post(T2A_URL).mock(return_value=_ok_response())
+    client = _minimax_client(model="speech-2.8-turbo")
+    asyncio_run(client.synthesize("他拿起电话"))
+    asyncio_run(client.synthesize("他拿起电话", sound_effect="lofi_telephone"))
+    asyncio_run(client.synthesize("他深吸一口气", intensity=-25))
+    asyncio_run(client.synthesize("他怒吼", sound_effect="bogus_effect", intensity=0))
+
+    bodies = [json.loads(call.request.content.decode("utf-8")) for call in route.calls]
+    assert "voice_modify" not in bodies[0]
+    assert bodies[1]["voice_modify"] == {"sound_effects": "lofi_telephone"}
+    assert bodies[2]["voice_modify"] == {"intensity": -25}
+    assert "voice_modify" not in bodies[3]
+
+
+@respx.mock
+def test_minimax_writes_pitch_and_text_normalization() -> None:
+    """``pitch`` 钳位到 [-12, 12]；``text_normalization`` 默认开。"""
+    route = respx.post(T2A_URL).mock(return_value=_ok_response())
+    client = _minimax_client(model="speech-2.8-turbo")
+    asyncio_run(client.synthesize("他低声说", pitch=30))
+    asyncio_run(client.synthesize("他低声说"))
+
+    bodies = [json.loads(call.request.content.decode("utf-8")) for call in route.calls]
+    assert bodies[0]["voice_setting"]["pitch"] == 12
+    assert bodies[1]["voice_setting"]["pitch"] == 0
+    assert bodies[0]["voice_setting"]["text_normalization"] is True
+
+
+@respx.mock
+def test_minimax_writes_pronunciation_dict_tone() -> None:
+    """拼音声调词条走 ``pronunciation_dict.tone``，没有就不写。"""
+    route = respx.post(T2A_URL).mock(return_value=_ok_response())
+    client = _minimax_client(model="speech-2.8-turbo")
+    asyncio_run(client.synthesize("银行行长来了"))
+    asyncio_run(
+        client.synthesize("银行行长来了", pronunciation_tones=["银行/(yin2)(hang2)"])
+    )
+
+    bodies = [json.loads(call.request.content.decode("utf-8")) for call in route.calls]
+    assert "pronunciation_dict" not in bodies[0]
+    assert bodies[1]["pronunciation_dict"] == {"tone": ["银行/(yin2)(hang2)"]}
+
+
+# ---------------------------------------------------------------------------
+# 2) 拼音多音字
+# ---------------------------------------------------------------------------
+def test_tone_value_normalization() -> None:
+    """两种写法都归一成 ``(yin2)(hang2)``；老式写法与汉字替换不算声调词条。"""
+    assert s5_tts.normalize_pinyin_tone_value("(yin2)(hang2)") == "(yin2)(hang2)"
+    assert s5_tts.normalize_pinyin_tone_value("yin2 hang2") == "(yin2)(hang2)"
+    assert s5_tts.normalize_pinyin_tone_value("(yin2) (hang2)") == "(yin2)(hang2)"
+    assert s5_tts.normalize_pinyin_tone_value("yín háng") is None
+    assert s5_tts.normalize_pinyin_tone_value("银杭") is None
+    assert s5_tts.normalize_pinyin_tone_value(None) is None
+
+
+def test_tone_overrides_keep_han_characters_and_only_matching_entries() -> None:
+    """声调词条**保留原汉字**，只下发本句正文里真的命中的词条。"""
+    overrides = {"银行": "(yin2)(hang2)", "重庆": "(chong2)(qing4)"}
+    spoken = s5_tts.build_spoken_text(
+        _beat("b1", narration="银行行长来了，重庆那边在等。"), overrides
+    )
+
+    assert "银行" in spoken
+    assert "重庆" in spoken
+    assert "(yin2)" not in spoken
+    tones = s5_tts.collect_pronunciation_tones(spoken, overrides)
+    assert tones == ("银行/(yin2)(hang2)", "重庆/(chong2)(qing4)")
+
+    only_bank = s5_tts.collect_pronunciation_tones(
+        s5_tts.build_spoken_text(_beat("b2", narration="银行行长来了。"), overrides),
+        overrides,
+    )
+    assert only_bank == ("银行/(yin2)(hang2)",)
+
+
+def test_plain_han_replacement_still_works() -> None:
+    """老的汉字替换逻辑一字不变（不因为声调词条上线而失效）。"""
+    spoken = s5_tts.build_spoken_text(
+        _beat("b1", narration="银行行长来了。"), {"银行": "yín háng"}
+    )
+    assert "yín háng" in spoken
+    assert "银行" not in spoken
+
+
+def test_split_pronunciation_overrides_separates_two_families() -> None:
+    plain, tones = s5_tts.split_pronunciation_overrides(
+        {"银行": "(yin2)(hang2)", "旻知": "min zhi"}
+    )
+    assert plain == {"旻知": "min zhi"}
+    assert tones == {"银行": "(yin2)(hang2)"}
+
+
+# ---------------------------------------------------------------------------
+# 3) S5 缓存增量
+# ---------------------------------------------------------------------------
+def _plan(
+    beat: ScriptBeat,
+    *,
+    client: Any = None,
+    overrides: dict[str, str] | None = None,
+):
+    return s5_tts._resolve_beat_synth_plan(
+        client or FakeTTS(),
+        beat,
+        overrides=overrides or {},
+        voice="male-qn-jingying",
+        default_voice="male-qn-jingying",
+        voice_cast={},
+        series_tts=None,
+        characters=[],
+        trim_silence=True,
+        tts_model="speech-2.8-turbo",
+        inheritance=None,
+    )
+
+
+def test_default_beat_keeps_legacy_fingerprint() -> None:
+    """没设表现力参数时，指纹载荷与 v4.46 一字不差（老工程不失效）。"""
+    plan = _plan(_beat("b1"))
+    assert plan is not None
+    for key in ("emotion", "sound_effect", "intensity", "pitch", "pronunciation_tones"):
+        assert key not in plan.fingerprint
+    assert plan.emotion is None
+    assert plan.pronunciation_tones == ()
+
+
+def test_emotion_change_only_invalidates_its_own_beat() -> None:
+    """给一句加情绪，只让这一句的缓存失效。"""
+    plain = _plan(_beat("b1"))
+    other = _plan(_beat("b2"))
+    assert plain is not None and other is not None
+
+    with_emotion = _plan(_beat("b1", emotion="sad", emotion_source="manual"))
+    assert with_emotion is not None
+    assert with_emotion.fingerprint["emotion"] == "sad"
+    assert with_emotion.synth_hash != plain.synth_hash
+
+    untouched = _plan(_beat("b2"))
+    assert untouched is not None
+    assert untouched.synth_hash == other.synth_hash
+
+
+def test_emotion_instruction_does_not_change_fingerprint() -> None:
+    """Patch v4.18 契约：情绪指令不进指纹（改它不重配）。"""
+    before = _plan(_beat("b1", emotion_instruction="用低沉的语调讲"))
+    after = _plan(_beat("b1", emotion_instruction="用兴奋的语调讲"))
+    assert before is not None and after is not None
+    assert before.synth_hash == after.synth_hash
+
+
+def test_acoustic_kwargs_skipped_for_providers_without_support() -> None:
+    """百炼 / Edge 这类 provider 签名里没有表现力参数 —— 一个都不能传。"""
+    plan = _plan(
+        _beat("b1", emotion="angry", tts_sound_effect="lofi_telephone", tts_intensity=20)
+    )
+    assert plan is not None
+    assert s5_tts.acoustic_synth_kwargs(FakeTTS(), plan) == {}
+    kwargs = s5_tts.acoustic_synth_kwargs(MiniMaxLikeTTS(), plan)
+    assert kwargs["emotion"] == "angry"
+    assert kwargs["sound_effect"] == "lofi_telephone"
+    assert kwargs["intensity"] == 20
+
+
+def test_acoustic_kwargs_filter_empty_values() -> None:
+    """空值不传（默认工程一个多余字段都不加）。"""
+    plan = _plan(_beat("b1"))
+    assert plan is not None
+    assert s5_tts.acoustic_synth_kwargs(MiniMaxLikeTTS(), plan) == {}
+
+
+def test_pinyin_tones_reach_plan_and_fingerprint() -> None:
+    """声调词条进 plan 与指纹（命中才进）。"""
+    overrides = {"银行": "(yin2)(hang2)"}
+    plan = _plan(_beat("b1", narration="银行行长来了。"), overrides=overrides)
+    assert plan is not None
+    assert plan.pronunciation_tones == ("银行/(yin2)(hang2)",)
+    assert plan.fingerprint["pronunciation_tones"] == ["银行/(yin2)(hang2)"]
+
+
+# ---------------------------------------------------------------------------
+# 4) AI 校正器
+# ---------------------------------------------------------------------------
+def test_calibration_never_touches_narration_text() -> None:
+    """字幕正文一个字节都不能被改。"""
+    beats = [_beat("b1", narration="他推开门，屋里空无一人。").model_dump()]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "emotion": "sad",
+                "pause_after_ms": 900,
+                "tts_text": {"insert": [{"after": "推开门", "tag": "(sighs)"}]},
+            },
+        }
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert updated[0]["narration_text"] == "他推开门，屋里空无一人。"
+    assert updated[0]["emotion"] == "sad"
+    assert updated[0]["emotion_source"] == "llm"
+    assert updated[0]["pause_after_ms"] == 900
+    assert "(sighs)" in updated[0]["tts_text"]
+    assert report.updated_beats == ["b1"]
+
+
+def test_calibration_respects_manual_locks() -> None:
+    """人工锁定的字段整项跳过（且计入 skipped_locked）。"""
+    beats = [
+        _beat("b1", manual_locks=["emotion"]).model_dump(),
+        _beat("b2", manual_locks=["tts_text"]).model_dump(),
+    ]
+    decisions = [
+        {"beat_id": "b1", "fields": {"emotion": "angry"}},
+        {"beat_id": "b2", "fields": {"emotion": "angry"}},
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert updated[0].get("emotion") is None
+    assert updated[1].get("emotion") == "angry"
+    assert report.skipped_locked == 1
+
+
+def test_calibration_respects_sfx_pause_and_motion_locks() -> None:
+    """人工改过的音效 / 停顿 / 运镜也整项跳过（前端审核台三类人工改动）。"""
+    beats = [
+        _beat("b1", manual_locks=["sfx"]).model_dump(),
+        _beat("b2", manual_locks=["pause_after_ms"]).model_dump(),
+        _beat("b3", manual_locks=["motion"]).model_dump(),
+    ]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {"sfx": [{"key": "door_open", "anchor": "推开门"}]},
+        },
+        {"beat_id": "b2", "fields": {"pause_after_ms": 1500}},
+        {"beat_id": "b3", "fields": {"motion": "pan_up"}},
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert "[sfx:" not in (updated[0].get("tts_text") or "")
+    assert updated[1].get("pause_after_ms") != 1500
+    assert updated[2].get("motion") != "pan_up"
+    assert report.skipped_locked == 3
+
+
+def test_calibration_sfx_lock_keeps_existing_inline_sfx() -> None:
+    """只锁 sfx 时，AI 仍可调语气停顿标签，但**不得凭空新增**行内音效。
+
+    锁的是"音效"，不是整句送音 —— 两者互不破坏。
+    """
+    beats = [
+        _beat(
+            "b1",
+            tts="他推开门走进屋[sfx:door_open]",
+            manual_locks=["sfx"],
+        ).model_dump()
+    ]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "tts_text": {"insert": [{"after": "推开门", "tag": "(sighs)"}]},
+                "sfx": [{"key": "clock_tick", "anchor": "走进屋"}],
+            },
+        }
+    ]
+    updated, _report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    text = updated[0]["tts_text"]
+    assert "(sighs)" in text
+    assert "[sfx:door_open]" in text
+    assert "[sfx:clock_tick]" not in text
+
+
+def test_calibration_ignores_unknown_emotion_and_effect() -> None:
+    """白名单外的情绪 / 声场一律丢弃。"""
+    beats = [_beat("b1").model_dump()]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "emotion": "whisper",
+                "voice_effect": {"effect": "bogus", "intensity": 10},
+            },
+        }
+    ]
+    updated, _report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert updated[0].get("emotion") is None
+    assert updated[0].get("tts_sound_effect") is None
+
+
+def test_calibration_rejects_tts_text_body_rewrite() -> None:
+    """送音文本只准加标签；改正文一律拒绝。"""
+    beats = [_beat("b1", narration="他推开门。").model_dump()]
+    decisions = [{"beat_id": "b1", "fields": {"tts_text": "他猛地推开门！"}}]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert updated[0]["tts_text"] == "他推开门。"
+    assert "tts_text" not in report.field_counts
+
+
+def test_calibration_rejects_illegal_motion_via_auto_motions() -> None:
+    """违规运镜（竖扫等）被状态机闸门拦掉。"""
+    beats = [_beat("b1").model_dump()]
+    decisions = [{"beat_id": "b1", "fields": {"motion": "pan_up"}}]
+    updated, _report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert updated[0]["motion"] != "pan_up"
+
+
+def test_calibration_clamps_pause_into_range() -> None:
+    """留白钳位在 [0, 2000]。"""
+    beats = [_beat("b1").model_dump()]
+    decisions = [{"beat_id": "b1", "fields": {"pause_after_ms": 99999}}]
+    updated, _report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert 0 <= int(updated[0]["pause_after_ms"]) <= 2000
+
+
+def test_calibration_limits_sfx_density() -> None:
+    """全话句中音效数量有上限，不会被模型一口气塞满。"""
+    beats = [_beat(f"b{index}").model_dump() for index in range(12)]
+    decisions = [
+        {
+            "beat_id": f"b{index}",
+            "fields": {"sfx": [{"key": "door_open", "anchor": "推开门"}]},
+        }
+        for index in range(12)
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    inserted = sum(1 for beat in updated if "[sfx:" in (beat.get("tts_text") or ""))
+    assert inserted <= s4b_calibrator.SFX_TARGET_MAX
+    assert report.sfx_inserted == inserted
+
+
+def test_calibration_batches_group_by_scene() -> None:
+    """分批按幕切，每批带前后各 2 句上下文。"""
+    beats = [
+        _beat("b1", scene_id="s1").model_dump(),
+        _beat("b2", scene_id="s1").model_dump(),
+        _beat("b3", scene_id="s2").model_dump(),
+    ]
+    batches = s4b_calibrator.build_calibration_batches(beats)
+    assert [batch.scene_id for batch in batches] == ["s1", "s2"]
+    assert batches[0].context_before == []
+    assert batches[1].context_after == []
+
+
+def test_calibrate_episode_script_uses_model_and_survives_bad_batch() -> None:
+    """单批失败只跳过该批，其余批照常校正（不整话失败）。"""
+    beats = [
+        _beat("b1", scene_id="s1").model_dump(),
+        _beat("b2", scene_id="s2").model_dump(),
+    ]
+
+    class _FlakyLLM:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def chat(
+            self,
+            messages: Any,
+            *,
+            model: str,
+            temperature: float | None = None,
+            max_tokens: int | None = None,
+            **kwargs: Any,
+        ) -> ChatResponse:
+            self.calls.append({"model": model, "messages": messages})
+            if len(self.calls) == 1:
+                raise RuntimeError("云端抽风")
+            return ChatResponse(
+                content=json.dumps(
+                    {"beats": [{"beat_id": "b2", "fields": {"emotion": "calm"}}]}
+                ),
+                model=model,
+                finish_reason="stop",
+            )
+
+    llm = _FlakyLLM()
+    updated, report = asyncio_run(
+        s4b_calibrator.calibrate_episode_script(
+            llm,
+            model="qwen3.7-plus",
+            beats=beats,
+        )
+    )
+    assert report.batches == 2
+    assert updated[1].get("emotion") == "calm"
+    assert updated[0].get("emotion") is None
+
+
+# ---------------------------------------------------------------------------
+# 5) 配置与 API
+# ---------------------------------------------------------------------------
+def test_resolve_calibrator_model_falls_back_to_script_model() -> None:
+    """留空沿用脚本模型；填了就用填的。"""
+    config = AppConfig(workspace=WorkspaceConfig(root=Path("/tmp")))
+    assert config.models.calibrator == ""
+    assert resolve_calibrator_model(config) == config.models.script
+
+    config.models.calibrator = "qwen4-max"
+    assert resolve_calibrator_model(config) == "qwen4-max"
+
+
+def test_config_payload_exposes_calibrator_options(tmp_path: Path) -> None:
+    """``GET /api/config`` 暴露 ``calibratorModel`` 与候选列表。"""
+    config = AppConfig(workspace=WorkspaceConfig(root=tmp_path / "ws"))
+    with TestClient(create_app(config)) as client:
+        payload = client.get("/api/config").json()
+    assert payload["calibratorModel"] == ""
+    assert "qwen3.7-plus" in payload["calibratorModelOptions"]
+
+
+def test_put_config_persists_calibrator_model(tmp_path: Path) -> None:
+    """``PUT /api/config`` 能把校正模型写进配置。"""
+    config = AppConfig(workspace=WorkspaceConfig(root=tmp_path / "ws"))
+    with TestClient(create_app(config)) as client:
+        response = client.put("/api/config", json={"calibratorModel": "qwen4-max"})
+        assert response.status_code == 200
+        assert response.json()["calibratorModel"] == "qwen4-max"
+        assert client.get("/api/config").json()["calibratorModel"] == "qwen4-max"
+
+
+def _seed_episode(client: TestClient, workspace: Path) -> tuple[str, Path]:
+    """登记一部作品并落一份 Stage 4 剧本，返回 ``(series_id, script_dir)``。"""
+    source = workspace / "src"
+    source.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (400, 600), (30, 60, 90)).save(source / "001.png")
+    series_id = client.post("/api/series", json={"url": str(source)}).json()["series_id"]
+
+    script_dir = workspace / series_id / "episodes" / "ep_001" / "04_script"
+    script_dir.mkdir(parents=True, exist_ok=True)
+    save_model(
+        NarrationScript(
+            episode_id=f"{series_id}_ep_001",
+            hook_title="钩子",
+            beats=[_beat("b1", scene_id="")],
+            episode_digest=EpisodeDigest(
+                episode_no=1, one_line_hook="钩子", summary="摘要"
+            ),
+        ),
+        script_dir / "script.json",
+    )
+    return series_id, script_dir
+
+
+def test_calibrate_endpoint_writes_script_and_returns_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``POST /api/episodes/{id}/calibrate`` 写回剧本并返回校正报告。"""
+    workspace = tmp_path / "ws"
+    config = AppConfig(workspace=WorkspaceConfig(root=workspace))
+
+    class _FakeBailian:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def chat(
+            self,
+            messages: Any,
+            *,
+            model: str,
+            temperature: float | None = None,
+            max_tokens: int | None = None,
+            **kwargs: Any,
+        ) -> ChatResponse:
+            return ChatResponse(
+                content=json.dumps(
+                    {"beats": [{"beat_id": "b1", "fields": {"emotion": "sad"}}]}
+                ),
+                model=model,
+                finish_reason="stop",
+            )
+
+    monkeypatch.setattr("providers.llm_bailian.BailianClient", _FakeBailian)
+
+    with TestClient(create_app(config)) as client:
+        series_id, script_dir = _seed_episode(client, workspace)
+        response = client.post(
+            f"/api/episodes/{series_id}_ep_001/calibrate",
+            json={"fields": ["emotion"], "respect_locks": True},
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["script"]["beats"][0]["emotion"] == "sad"
+        assert payload["report"]["model"]
+        assert payload["report"]["updated_beats"] == ["b1"]
+
+    saved = json.loads((script_dir / "script.json").read_text(encoding="utf-8"))
+    assert saved["beats"][0]["emotion"] == "sad"

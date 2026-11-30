@@ -21,6 +21,11 @@ from utils.tts_tags import (
 )
 
 from core.sfx_normalizer import DEFAULT_ENVELOPE_PROFILE
+from core.schemas import (
+    MANUAL_LOCK_FIELDS,
+    MINIMAX_SOUND_EFFECTS,
+    MINIMAX_STABLE_EMOTIONS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1596,6 +1601,24 @@ def normalize_script_payload(
             )
         # Patch v4.13：本句归属的镜头组（幕）；缺省为空，由上层按分镜回退。
         scene_id = coerce_str(item.get("scene_id")).strip() or None
+        # Patch v4.47：全参数表现力（情绪 / 声场 / 力度 / 音高 / 人工锁定）。
+        # 全部安全收敛：非法值一律丢弃，绝不把脏值带进 ScriptBeat 契约。
+        emotion = coerce_str(item.get("emotion")).strip().lower()
+        if emotion not in MINIMAX_STABLE_EMOTIONS:
+            emotion = ""
+        emotion_source = coerce_str(item.get("emotion_source")).strip().lower()
+        if emotion_source not in ("auto", "llm", "manual"):
+            emotion_source = "auto"
+        tts_sound_effect = coerce_str(item.get("tts_sound_effect")).strip().lower()
+        if tts_sound_effect not in MINIMAX_SOUND_EFFECTS:
+            tts_sound_effect = ""
+        tts_intensity = coerce_int(item.get("tts_intensity"), 0, low=-100, high=100)
+        tts_pitch = coerce_int(item.get("tts_pitch"), 0, low=-12, high=12)
+        manual_locks: list[str] = []
+        for lock in coerce_str_list(item.get("manual_locks")):
+            lock = lock.strip().lower()
+            if lock in MANUAL_LOCK_FIELDS and lock not in manual_locks:
+                manual_locks.append(lock)
         beats.append(
             {
                 "beat_id": coerce_str(item.get("beat_id")) or f"b{index}",
@@ -1615,6 +1638,13 @@ def normalize_script_payload(
                 "sfx_suggestions": sfx_suggestions,
                 "speed_override": speed_override,
                 "scene_id": scene_id,
+                # Patch v4.47：全参数表现力（空值即「不干预」）。
+                "emotion": emotion or None,
+                "emotion_source": emotion_source,
+                "tts_sound_effect": tts_sound_effect or None,
+                "tts_intensity": tts_intensity,
+                "tts_pitch": tts_pitch,
+                "manual_locks": manual_locks,
             }
         )
 

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -26,10 +27,11 @@ from core.config import (
     merge_pronunciation_overrides,
     merge_series_tts,
     merge_voice_cast,
+    resolve_calibrator_model,
 )
 from core.manifest import STAGE_DIR_NAMES, ManifestManager
 from core.memory import StoryBibleManager
-from core.schemas import NarrationScript, VisionWindowOutput, load_model
+from core.schemas import NarrationScript, VisionWindowOutput, load_model, save_model
 from core.style_profiles import resolve_series_style_profile
 from stages import (
     s0_catalog,
@@ -38,6 +40,7 @@ from stages import (
     s3_vision,
     s3b_scenes,
     s4_scriptwriter,
+    s4b_calibrator,
     s5_tts,
     s6_timeline,
     s7_renderer,
@@ -747,8 +750,98 @@ class JobRunner:
                 vision_client=llm_client,
                 vision_model=vision_model,
             )
+            # Patch v4.47：S4 之后自动跑一轮 AI 校正。
+            # 校正失败**只告警**，绝不把 S4 任务带崩（保留 S4 原始剧本）。
+            # 这里额外兜一层：连"调用校正"这一步出错也不能影响 S4 产出。
+            try:
+                await self._auto_calibrate(state, series_dir, episode, llm_client)
+            except Exception as exc:  # noqa: BLE001 - 校正异常不阻塞 S4
+                print(
+                    f"[job_runner] 告警：AI 自动校正未能完成（{type(exc).__name__}: {exc}），"
+                    "保留 S4 原始剧本",
+                    file=sys.stderr,
+                )
 
         await self.gate(state.series_id).run(episode.episode_no, _run)
+
+    async def _auto_calibrate(
+        self,
+        state: EpisodeState,
+        series_dir: Path,
+        episode: Any,
+        llm_client: Any,
+    ) -> None:
+        """S4 之后的自动 AI 校正（Patch v4.47）。
+
+        * 开关：``auto_calibrate_after_s4``（默认开）；
+        * 模型：配置的「AI 校正模型」，缺省沿用脚本模型；
+        * **任何异常都只打告警**，S4 的原始剧本原样保留。
+        """
+        try:
+            if not bool(getattr(self.config, "auto_calibrate_after_s4", False)):
+                return
+            if llm_client is None:
+                return
+            model = resolve_calibrator_model(self.config)
+            if not model:
+                return
+            episode_dir = series_dir / "episodes" / f"ep_{episode.episode_no:03d}"
+            script_dir = episode_dir / "04_script"
+            script_path = script_dir / "script.json"
+            if not script_path.is_file():
+                return
+            script = load_model(NarrationScript, script_path)
+            series_config = load_series_config(series_dir)
+            profile = resolve_series_style_profile(series_config)
+            scenes: list[Any] = []
+            try:
+                storyboard = s3b_scenes.load_storyboard(
+                    s3b_scenes.storyboard_path_for(episode_dir)
+                )
+                if storyboard is not None:
+                    scenes = list(storyboard.scenes)
+            except Exception as exc:  # noqa: BLE001 - 缺编排不影响校正
+                print(
+                    f"[job_runner] 告警：读镜头编排失败，AI 校正不带幕信息：{exc}",
+                    file=sys.stderr,
+                )
+            panel_metas: list[Any] = []
+            try:
+                panel_metas = s4_scriptwriter.load_episode_panel_metas(episode_dir)
+            except Exception as exc:  # noqa: BLE001 - 缺分镜尺寸不影响校正
+                print(
+                    f"[job_runner] 告警：读分镜尺寸失败，AI 校正不带宽格信息：{exc}",
+                    file=sys.stderr,
+                )
+            beats, report = await s4b_calibrator.calibrate_episode_script(
+                llm_client,
+                model=model,
+                beats=[beat.model_dump() for beat in script.beats],
+                scenes=scenes,
+                panel_metas=panel_metas,
+                style_profile=profile,
+            )
+            if not report.updated_beats:
+                self._log(state, "[Stage 4B+] AI 校正完成：未改动任何分句")
+                return
+            updated = NarrationScript.model_validate(
+                {**script.model_dump(), "beats": [dict(b) for b in beats]}
+            )
+            save_model(updated, script_path)
+            (script_dir / "script_readable.md").write_text(
+                s4_scriptwriter.render_readable_script(updated), encoding="utf-8"
+            )
+            self._log(
+                state,
+                f"[Stage 4B+] AI 校正完成：{len(report.updated_beats)} 句被调整"
+                f"（音效 +{report.sfx_inserted}）",
+            )
+        except Exception as exc:  # noqa: BLE001 - 校正失败绝不影响 S4
+            print(
+                f"[job_runner] 告警：AI 校正失败，保留 S4 原始剧本：{exc}",
+                file=sys.stderr,
+            )
+            self._log(state, f"[Stage 4B+] AI 校正失败（已保留原剧本）：{exc}")
 
     async def _stage_tts(
         self, state: EpisodeState, series_dir: Path, episode: Any, tts_client: Any

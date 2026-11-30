@@ -116,6 +116,16 @@ const FALLBACK_CONFIG: StudioConfig = {
   ],
   scriptModel: '',
   storyModel: '',
+  /** Patch v4.47：AI 校正模型（空串 = 沿用脚本模型）。 */
+  calibratorModel: '',
+  /** Patch v4.47：后端未就绪时的校正模型候选兜底。 */
+  calibratorModelOptions: [
+    'qwen4-max',
+    'qwen3.8-max',
+    'qwen3.7-plus',
+    'qwen-plus',
+    'deepseek-v4.1-flash-1017',
+  ],
   ttsModel: '',
   ttsVoice: 'Cherry',
   maxImageLongEdge: 1280,
@@ -176,6 +186,9 @@ type RawConfig = {
   storyModel?: string;
   storyModelOptions?: string[];
   scriptModelOptions?: string[];
+  /** Patch v4.47：AI 校正模型（空串 = 沿用脚本模型）与候选清单。 */
+  calibratorModel?: string;
+  calibratorModelOptions?: string[];
   ttsModel: string;
   ttsVoice: string;
   /** Patch v3.4 Patch 16：TTS 模型候选 + 两套供应商的音色清单（供下拉与试听）。 */
@@ -355,6 +368,8 @@ function toStudioConfig(raw: RawConfig): StudioConfig {
     storyModel: raw.storyModel ?? '',
     storyModelOptions: raw.storyModelOptions,
     scriptModelOptions: raw.scriptModelOptions,
+    calibratorModel: raw.calibratorModel ?? '',
+    calibratorModelOptions: raw.calibratorModelOptions,
     ttsModel: raw.ttsModel,
     ttsVoice: raw.ttsVoice,
     ttsModelOptions: raw.ttsModelOptions,
@@ -1540,6 +1555,8 @@ export default function App() {
           visionModel: next.visionModel,
           scriptModel: next.scriptModel,
           storyModel: next.storyModel,
+          /** Patch v4.47：AI 校正模型（空串 = 沿用脚本模型）。 */
+          calibratorModel: next.calibratorModel ?? '',
           ttsModel: next.ttsModel,
           ttsVoice: next.ttsVoice,
           maxImageLongEdge: next.maxImageLongEdge,

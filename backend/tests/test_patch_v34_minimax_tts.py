@@ -449,6 +449,7 @@ def test_minimax_tts_without_group_id_keeps_plain_endpoint() -> None:
         ("开心地笑", "happy"),
         ("嫌弃地冷哼", "disgusted"),
         ("沉稳地低语", "calm"),
+        ("流畅地讲述", "fluent"),
     ],
 )
 def test_map_emotion_uses_safe_enums(instruction: str, expected: str) -> None:
@@ -469,13 +470,14 @@ def test_map_emotion_never_returns_whisper() -> None:
             "fearful",
             "surprised",
             "disgusted",
+            "fluent",
             None,
         }
 
 
 def test_map_emotion_returns_none_when_unmatched() -> None:
     """未命中就返回 ``None``（调用方据此不传 emotion 字段）。"""
-    assert _map_emotion("用自然流畅的语调讲解这段剧情") is None
+    assert _map_emotion("用平实的口吻讲解这段剧情") is None
     assert _map_emotion("") is None
 
 
@@ -484,21 +486,24 @@ def test_minimax_tts_omits_emotion_field_when_unmatched() -> None:
     """未命中情绪时请求体里没有 ``emotion`` 字段。"""
     route = respx.post(T2A_URL).mock(return_value=_ok_response())
     client = _client()
-    asyncio_run(client.synthesize("你好", instruction="用自然流畅的语调讲解这段剧情"))
+    asyncio_run(client.synthesize("你好", instruction="用平实的口吻讲解这段剧情"))
 
     body = json.loads(route.calls[0].request.content.decode("utf-8"))
     assert "emotion" not in body
+    assert "emotion" not in body["voice_setting"]
 
 
 @respx.mock
 def test_minimax_tts_sends_mapped_emotion() -> None:
-    """命中情绪时把安全枚举写进请求体。"""
+    """命中情绪时把安全枚举写进 ``voice_setting``（t2a_v2 规范）。"""
     route = respx.post(T2A_URL).mock(return_value=_ok_response())
     client = _client()
     asyncio_run(client.synthesize("你好", instruction="愤怒地吼叫"))
 
     body = json.loads(route.calls[0].request.content.decode("utf-8"))
-    assert body["emotion"] == "angry"
+    assert body["voice_setting"]["emotion"] == "angry"
+    # Patch v4.47：顶层不再出现 emotion（服务端会忽略）。
+    assert "emotion" not in body
 
 
 # --------------------------------------------------------------------------

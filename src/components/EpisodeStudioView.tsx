@@ -37,6 +37,7 @@ import type {
   AutoPacingSummary,
   BeatRegenerateTTSResponse,
   BgmLibraryResponse,
+  CalibrationField,
   CameraMotion,
   CharacterCheckResponse,
   CharacterCheckWarning,
@@ -45,6 +46,8 @@ import type {
   EpisodeItem,
   EpisodeRenderOptions,
   EpisodeStoryboard,
+  MiniMaxEmotion,
+  MiniMaxVoiceEffect,
   OrderViolation,
   OutroMode,
   PanelItem,
@@ -59,7 +62,7 @@ import type {
   VoiceOption,
 } from '../types/studio';
 import { formatMs, playPreviewTone, resolveSpokenText } from '../utils/pronunciation';
-import { compressSceneMontage, fetchSfxLibrary, sfxFileUrl } from '../api/studioApi';
+import { calibrateEpisode, compressSceneMontage, fetchSfxLibrary, sfxFileUrl } from '../api/studioApi';
 import { formatBytes } from '../utils/format';
 import { PanelZoomModal, type RoleOption, type SaveStatus } from './PanelZoomModal';
 import {
@@ -527,6 +530,57 @@ const SCRIPT_FILTER_LABELS: Record<ScriptFilterKey, string> = {
  */
 const BULK_ROLE_UNMARKED = '__unmarked_speaker__';
 
+/**
+ * Patch v4.47：情绪档位（与后端 `MINIMAX_STABLE_EMOTIONS` 同口径）。
+ *
+ * 第一项「自动」= 不写 emotion，交给 AI 校正模型或后端默认推断。
+ * 这里**不含** `whisper`——MiniMax t2a_v2 的稳定情绪枚举里没有它。
+ */
+const EMOTION_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: '自动（AI 校正）' },
+  { value: 'happy', label: '开心' },
+  { value: 'sad', label: '难过' },
+  { value: 'angry', label: '愤怒' },
+  { value: 'fearful', label: '恐惧' },
+  { value: 'disgusted', label: '厌恶' },
+  { value: 'surprised', label: '惊讶' },
+  { value: 'calm', label: '平静' },
+  { value: 'fluent', label: '流畅' },
+];
+
+/**
+ * Patch v4.47：声场特效（与后端 `MINIMAX_SOUND_EFFECTS` 同口径）。
+ *
+ * 第一项「正常」= 不写 tts_sound_effect。
+ */
+const VOICE_EFFECT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: '正常' },
+  { value: 'lofi_telephone', label: '电话音' },
+  { value: 'spacious_echo', label: '回忆回声' },
+  { value: 'auditorium_echo', label: '礼堂回声' },
+  { value: 'robotic', label: '机械音' },
+];
+
+/** Patch v4.47：人工锁定字段的展示名（manual_locks 与后端 MANUAL_LOCK_FIELDS 同口径）。 */
+const MANUAL_LOCK_LABELS: Record<string, string> = {
+  emotion: '情绪',
+  voice_effect: '声场',
+  tts_text: '送音',
+  sfx: '音效',
+  pause_after_ms: '停顿',
+  motion: '运镜',
+};
+
+/** Patch v4.47：AI 一键校正可勾选的字段（与后端 CALIBRATION_FIELDS 同口径）。 */
+const CALIBRATION_FIELD_OPTIONS: Array<{ value: CalibrationField; label: string }> = [
+  { value: 'emotion', label: '情绪' },
+  { value: 'voice_effect', label: '声场/力度' },
+  { value: 'tts_text', label: '语气停顿' },
+  { value: 'sfx', label: '句中音效' },
+  { value: 'pause_after_ms', label: '留白' },
+  { value: 'motion', label: '运镜' },
+];
+
 /** 筛选档位的展示顺序（与命令栏从左到右一致）。 */
 const SCRIPT_FILTER_ORDER: ScriptFilterKey[] = [
   'all',
@@ -920,6 +974,22 @@ interface ScriptBeatRowProps {
   onInsert: (beatId: string) => void;
   onDelete: (beatId: string) => void;
   onZoom: (beatId: string) => void;
+  /** Patch v4.47：改这一句的情绪（空串＝自动，交给 AI 校正）。 */
+  onChangeEmotion?: (beatId: string, emotion: string) => void;
+  /** Patch v4.47：改这一句的声场特效与力度（空串＝正常；力度空＝不干预）。 */
+  onChangeVoiceEffect?: (
+    beatId: string,
+    effect: string,
+    intensity: number | null
+  ) => void;
+  /** Patch v4.47：改这一句的音高（-12~12，空＝不干预）。 */
+  onChangePitch?: (beatId: string, pitch: number | null) => void;
+  /** Patch v4.47：解锁某个字段（交回 AI 校正）或把它重置掉。 */
+  onResetPerformanceField?: (
+    beatId: string,
+    field: string,
+    mode: 'unlock' | 'reset'
+  ) => void;
 }
 
 /**
@@ -1139,6 +1209,10 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
     onInsert,
     onDelete,
     onZoom,
+    onChangeEmotion,
+    onChangeVoiceEffect,
+    onChangePitch,
+    onResetPerformanceField,
   } = props;
 
   const roleOptions = useMemo(
@@ -1191,6 +1265,36 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
     () => resolveSpokenText(beat, rules),
     [beat, rules]
   );
+
+  /**
+   * Patch v4.47：表现力设置（情绪 / 声场 / 力度 / 音高）。
+   *
+   * 已经设过值或被人工锁定的行默认展开（要让人看见「这一句被改过」），
+   * 其余只给一个折叠按钮，避免一话 120 行全展开把审核台压垮。
+   */
+  const lockedFields = useMemo(() => beat.manual_locks ?? [], [beat.manual_locks]);
+  const [performanceOpen, setPerformanceOpen] = useState(
+    () =>
+      !!beat.emotion ||
+      !!beat.tts_sound_effect ||
+      beat.tts_intensity != null ||
+      beat.tts_pitch != null ||
+      (beat.manual_locks ?? []).length > 0
+  );
+  const emotionSource = beat.emotion_source ?? 'auto';
+  // Patch v4.47：状态小标 —— llm 显示「AI」，manual 显示「已锁定」，其余「自动」。
+  const emotionSourceLabel =
+    emotionSource === 'manual'
+      ? '已锁定'
+      : emotionSource === 'llm'
+        ? 'AI'
+        : '自动';
+  const emotionSourceTitle =
+    emotionSource === 'manual'
+      ? '情绪来源：人工锁定（AI 一键校正不会覆盖）'
+      : emotionSource === 'llm'
+        ? '情绪来源：AI 一键校正写入'
+        : '情绪来源：自动';
 
   /**
    * Patch v4.32：这一句实际会播出的全部分镜（Stage 6 会按格数均分时长轮播）。
@@ -1716,6 +1820,140 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
               >
                 恢复默认
               </button>
+            )}
+          </div>
+          {/* Patch v4.47：表现力（情绪 / 声场 / 力度 / 音高）。
+              人工改动会自动追加进 manual_locks —— AI 一键校正看到锁定就不再覆盖这一句。 */}
+          <div className="pt-1 border-t border-slate-100 space-y-1">
+            <div className="flex items-center justify-between gap-1 text-[10px]">
+              <button
+                type="button"
+                onClick={() => setPerformanceOpen((v) => !v)}
+                aria-label={`${beat.beat_id} ${performanceOpen ? '收起' : '展开'}表现力设置`}
+                className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-slate-600 hover:border-slate-400 hover:text-slate-900"
+              >
+                {performanceOpen ? '收起表现力' : '表现力'}
+              </button>
+              <span
+                className={`truncate ${
+                  emotionSource === 'manual'
+                    ? 'text-amber-600'
+                    : emotionSource === 'llm'
+                      ? 'text-blue-600'
+                      : 'text-slate-400'
+                }`}
+                title={emotionSourceTitle}
+              >
+                {emotionSourceLabel}
+              </span>
+            </div>
+            {performanceOpen && (
+              <div className="space-y-1">
+                <div>
+                  <div className="text-[10px] text-slate-400">情绪</div>
+                  <select
+                    value={beat.emotion ?? ''}
+                    onChange={(e) => onChangeEmotion?.(beat.beat_id, e.target.value)}
+                    aria-label={`${beat.beat_id} 情绪`}
+                    className="w-full px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                  >
+                    {EMOTION_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-400">声场</div>
+                  <select
+                    value={beat.tts_sound_effect ?? ''}
+                    onChange={(e) =>
+                      onChangeVoiceEffect?.(beat.beat_id, e.target.value, beat.tts_intensity ?? null)
+                    }
+                    aria-label={`${beat.beat_id} 声场特效`}
+                    className="w-full px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                  >
+                    {VOICE_EFFECT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex items-center gap-1">
+                  <span className="text-[10px] text-slate-400 shrink-0">力度</span>
+                  <input
+                    type="number"
+                    min={-100}
+                    max={100}
+                    step={1}
+                    value={beat.tts_intensity ?? ''}
+                    onChange={(e) =>
+                      onChangeVoiceEffect?.(
+                        beat.beat_id,
+                        beat.tts_sound_effect ?? '',
+                        e.target.value === '' ? null : Number(e.target.value)
+                      )
+                    }
+                    aria-label={`${beat.beat_id} 表现力度`}
+                    placeholder="自动"
+                    className="w-16 px-1.5 py-0.5 text-[11px] bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-600"
+                  />
+                  <span className="text-[10px] text-slate-400 shrink-0">音高</span>
+                  <input
+                    type="number"
+                    min={-12}
+                    max={12}
+                    step={1}
+                    value={beat.tts_pitch ?? ''}
+                    onChange={(e) =>
+                      onChangePitch?.(
+                        beat.beat_id,
+                        e.target.value === '' ? null : Number(e.target.value)
+                      )
+                    }
+                    aria-label={`${beat.beat_id} 音高`}
+                    placeholder="自动"
+                    className="w-16 px-1.5 py-0.5 text-[11px] bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-600"
+                  />
+                </div>
+                {lockedFields.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-amber-600">已锁定</span>
+                    {lockedFields.map((field) => (
+                      <span
+                        key={field}
+                        className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-1 py-0.5 text-[10px] text-amber-700"
+                      >
+                        {MANUAL_LOCK_LABELS[field] ?? field}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onResetPerformanceField?.(beat.beat_id, field, 'unlock')
+                          }
+                          aria-label={`${beat.beat_id} 解锁 ${MANUAL_LOCK_LABELS[field] ?? field}`}
+                          title="解锁：交回 AI 校正接管"
+                          className="rounded border border-amber-300 bg-white px-1 hover:border-amber-500"
+                        >
+                          解锁
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onResetPerformanceField?.(beat.beat_id, field, 'reset')
+                          }
+                          aria-label={`${beat.beat_id} 重置 ${MANUAL_LOCK_LABELS[field] ?? field}`}
+                          title="重置：清掉人工值并解锁"
+                          className="rounded border border-amber-300 bg-white px-1 hover:border-amber-500"
+                        >
+                          重置
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>
@@ -3003,6 +3241,30 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   );
 
   /**
+   * Patch v4.47：给某句追加人工锁定字段（不改值，只记"这条我改过"）。
+   *
+   * AI 一键校正尊重 ``manual_locks``：被锁的字段整项不被模型覆盖。
+   * 字幕原文（narration_text）不在校正范围内，**不锁**。
+   */
+  const lockBeatFields = useCallback(
+    (beatId: string, fields: CalibrationField[]) => {
+      const beat = draftBeatsRef.current.find((b) => b.beat_id === beatId);
+      if (!beat) return;
+      const locks = new Set<CalibrationField>(beat.manual_locks ?? []);
+      const before = locks.size;
+      fields.forEach((field) => locks.add(field));
+      if (locks.size === before) return;
+      const next = draftBeatsRef.current.map((b) =>
+        b.beat_id === beatId ? { ...b, manual_locks: Array.from(locks) } : b
+      );
+      draftBeatsRef.current = next;
+      setDraftBeats(next);
+      markTableDirty();
+    },
+    [markTableDirty]
+  );
+
+  /**
    * Patch v4.45：全话批量核查与替换的状态。
    *
    * 一话两三百句时，逐行改错词、改误标角色是纯体力活。这里给三件事：
@@ -3020,6 +3282,105 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const [bulkRoleFrom, setBulkRoleFrom] = useState('');
   const [bulkRoleTo, setBulkRoleTo] = useState('');
   const [bulkNotice, setBulkNotice] = useState('');
+
+  /**
+   * Patch v4.47：AI 一键校正（统一上下文精修）的状态。
+   *
+   * 校正由后端云端模型一次性给出情绪 / 声场 / 语气停顿 / 句中音效 / 留白 / 运镜，
+   * 前端只负责「勾哪几项 + 要不要保留人工锁定」，然后把结果原地刷回审核台。
+   */
+  const [calibratePanelOpen, setCalibratePanelOpen] = useState(false);
+  const [calibrateFields, setCalibrateFields] = useState<CalibrationField[]>(
+    CALIBRATION_FIELD_OPTIONS.map((option) => option.value)
+  );
+  const [calibrateRespectLocks, setCalibrateRespectLocks] = useState(true);
+  const [calibrateBusy, setCalibrateBusy] = useState(false);
+  const [calibrateNotice, setCalibrateNotice] = useState('');
+  /** Patch v4.47：校正完成后的全局提示（走既有 scriptNotices 结果条）。 */
+  const [calibrateSummary, setCalibrateSummary] = useState('');
+
+  /**
+   * Patch v4.47：跑一次 AI 一键校正。
+   *
+   * 后端写回 ``04_script/script.json``，这里用返回的剧本**原地刷新**审核台，
+   * 不另起草稿、不影响其它交互；配音仍走既有「保存并重配」流程。
+   *
+   * 两道保护与既有「自动节奏留白 / 自动分配动效」一致：
+   * 1. 本地有未保存草稿时先拒绝 —— 后端是按**已落盘**的剧本改写的，
+   *    直接跑会把这批草稿覆盖掉；
+   * 2. 校正动了停顿 / 运镜 / 音效 → 置 needsTimelineRebuild，重跑时自动从 S6 起。
+   */
+  const handleRunCalibrate = useCallback(async () => {
+    if (calibrateBusy) return;
+    if (tableDirtyRef.current || pendingRef.current !== null) {
+      const hint =
+        '本地还有未保存的解说稿改动，请先保存后再执行 AI 一键校正（校正按后端已落盘的剧本改写，会覆盖未保存内容）。';
+      setCalibrateNotice(hint);
+      setSaveHint(hint);
+      return;
+    }
+    setCalibrateBusy(true);
+    setCalibrateNotice('');
+    setCalibrateSummary('');
+    try {
+      const response = await calibrateEpisode(episode.episode_id, {
+        fields: calibrateFields,
+        respect_locks: calibrateRespectLocks,
+        // 留空 = 后端沿用配置里的校正模型（config.calibratorModel 为空时回落脚本模型）。
+        model: '',
+      });
+      const beats = (response.script?.beats ?? []) as ScriptBeat[];
+      if (beats.length > 0) {
+        draftBeatsRef.current = beats;
+        setDraftBeats(beats);
+      }
+      const report = response.report;
+      const updated = report.updated_beats?.length ?? 0;
+      const locked = report.skipped_locked ?? 0;
+      const counts = report.field_counts ?? {};
+      const sfxInserted = report.sfx_inserted ?? 0;
+      // 停顿 / 运镜 / 音效由 S6 排时间轴、S7 取素材 → 改过就必须重建时间轴。
+      const timelineTouched =
+        (counts.pause_after_ms ?? 0) > 0 ||
+        (counts.motion ?? 0) > 0 ||
+        (counts.sfx ?? 0) > 0;
+      // 情绪 / 声场 / 送音由 S5 配音生效 → 改过就要提醒重跑配音。
+      const voiceTouched =
+        (counts.emotion ?? 0) > 0 ||
+        (counts.voice_effect ?? 0) > 0 ||
+        (counts.tts_text ?? 0) > 0;
+      if (timelineTouched) {
+        setNeedsTimelineRebuild(true);
+      }
+      const detail =
+        `校正完成：${updated} 句被调整，新增句中音效 ${sfxInserted} 个` +
+        (locked > 0 ? `，跳过人工锁定 ${locked} 处` : '');
+      setCalibrateNotice(detail);
+      setCalibrateSummary(
+        `AI 一键校正完成：${updated} 句被调整，新增句中音效 ${sfxInserted} 个` +
+          (locked > 0 ? `，跳过人工锁定 ${locked} 处` : '') +
+          '。已更新，建议重跑配音/合成（情绪 / 声场 / 送音的改动要重跑 Stage 5 配音才生效；停顿 / 运镜 / 音效要重跑 Stage 6 时间轴）。'
+      );
+      if (voiceTouched) {
+        // 走既有「需要重跑 S5/S6」横幅机制（pendingRerunChoice），不另起横幅体系。
+        setRerunNotice(
+          'AI 校正改动了情绪 / 声场 / 送音，重跑成片前请先从 Stage 5 重跑配音。'
+        );
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setCalibrateNotice(`校正失败：${message}`);
+      setSaveHint(`AI 一键校正失败：${message}`);
+    } finally {
+      setCalibrateBusy(false);
+    }
+  }, [
+    calibrateBusy,
+    calibrateFields,
+    calibrateRespectLocks,
+    episode.episode_id,
+    setNeedsTimelineRebuild,
+  ]);
 
   /**
    * Patch v4.45：全话多音字命中概览。
@@ -3737,7 +4098,13 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         (beat.speaker_role ?? '') !== (other.speaker_role ?? '') ||
         (beat.emotion_instruction ?? '') !== (other.emotion_instruction ?? '') ||
         norm(beat.voice_override) !== norm(other.voice_override) ||
-        norm(beat.speed_override) !== norm(other.speed_override)
+        norm(beat.speed_override) !== norm(other.speed_override) ||
+        // Patch v4.47：表现力参数（情绪 / 声场 / 力度 / 音高）同样要重跑配音才生效。
+        norm(beat.emotion) !== norm(other.emotion) ||
+        norm(beat.emotion_source) !== norm(other.emotion_source) ||
+        norm(beat.tts_sound_effect) !== norm(other.tts_sound_effect) ||
+        norm(beat.tts_intensity) !== norm(other.tts_intensity) ||
+        norm(beat.tts_pitch) !== norm(other.tts_pitch)
       ) {
         return true;
       }
@@ -4086,8 +4453,11 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const handleRowChangeText = useCallback(
     (beatId: string, key: 'narration_text' | 'tts_text', value: string) => {
       updateBeatField(beatId, key, value);
+      // Patch v4.47：人工改过送音文本 → 锁住 tts_text，AI 校正不再改它。
+      // 字幕原文不在校正范围内，不锁。
+      if (key === 'tts_text') lockBeatFields(beatId, ['tts_text']);
     },
-    [updateBeatField]
+    [updateBeatField, lockBeatFields]
   );
 
   const handleRowChangeRole = useCallback(
@@ -4132,14 +4502,121 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   );
 
   const handleRowChangeMotion = useCallback(
-    (beatId: string, motion: CameraMotion) =>
-      updateBeatField(beatId, 'motion', motion),
-    [updateBeatField]
+    (beatId: string, motion: CameraMotion) => {
+      updateBeatField(beatId, 'motion', motion);
+      // Patch v4.47：人工指定过运镜 → 锁住 motion，AI 校正不再改它。
+      lockBeatFields(beatId, ['motion']);
+      // 运镜由 S6 排时间轴 / S7 渲染消费，改了必须重建时间轴（与自动分配动效同一惯例）。
+      setNeedsTimelineRebuild(true);
+    },
+    [updateBeatField, lockBeatFields]
   );
 
   const handleRowChangePause = useCallback(
-    (beatId: string, ms: number) => updateBeatField(beatId, 'pause_after_ms', ms),
-    [updateBeatField]
+    (beatId: string, ms: number) => {
+      updateBeatField(beatId, 'pause_after_ms', ms);
+      // Patch v4.47：人工调过留白 → 锁住 pause_after_ms。
+      lockBeatFields(beatId, ['pause_after_ms']);
+    },
+    [updateBeatField, lockBeatFields]
+  );
+
+  /**
+   * Patch v4.47：人工改动表现力字段（情绪 / 声场 / 力度 / 音高）。
+   *
+   * 改动**同时写进 manual_locks** —— AI 一键校正尊重锁定，不再覆盖人工决定；
+   * 情绪另外把 emotion_source 标成 manual，前端据此显示「人工锁定」小标。
+   */
+  const applyPerformancePatch = useCallback(
+    (beatId: string, patch: Partial<ScriptBeat>, lockFields: CalibrationField[]) => {
+      const next = draftBeatsRef.current.map((b) => {
+        if (b.beat_id !== beatId) return b;
+        const locks = new Set<CalibrationField>(b.manual_locks ?? []);
+        lockFields.forEach((field) => locks.add(field));
+        return { ...b, ...patch, manual_locks: Array.from(locks) };
+      });
+      draftBeatsRef.current = next;
+      setDraftBeats(next);
+      markTableDirty();
+    },
+    [markTableDirty]
+  );
+
+  const handleRowChangeEmotion = useCallback(
+    (beatId: string, emotion: string) => {
+      applyPerformancePatch(
+        beatId,
+        {
+          emotion: (emotion || null) as MiniMaxEmotion | null,
+          emotion_source: emotion ? 'manual' : 'auto',
+        },
+        ['emotion']
+      );
+    },
+    [applyPerformancePatch]
+  );
+
+  const handleRowChangeVoiceEffect = useCallback(
+    (beatId: string, effect: string, intensity: number | null) => {
+      applyPerformancePatch(
+        beatId,
+        {
+          tts_sound_effect: (effect || null) as MiniMaxVoiceEffect | null,
+          tts_intensity:
+            intensity === null ? null : Math.max(-100, Math.min(100, intensity)),
+        },
+        ['voice_effect']
+      );
+    },
+    [applyPerformancePatch]
+  );
+
+  const handleRowChangePitch = useCallback(
+    (beatId: string, pitch: number | null) => {
+      applyPerformancePatch(
+        beatId,
+        {
+          tts_pitch:
+            pitch === null ? null : Math.max(-12, Math.min(12, Math.round(pitch))),
+        },
+        ['voice_effect']
+      );
+    },
+    [applyPerformancePatch]
+  );
+
+  /**
+   * Patch v4.47：解锁 / 重置表现力字段。
+   *
+   * - unlock：只摘掉锁定（值保留，AI 校正以后可以再动它）；
+   * - reset：连人工值一起清掉（情绪 / 声场 / 力度 / 音高回到「不干预」）。
+   */
+  const handleRowResetPerformanceField = useCallback(
+    (beatId: string, field: string, mode: 'unlock' | 'reset') => {
+      const next = draftBeatsRef.current.map((b) => {
+        if (b.beat_id !== beatId) return b;
+        const locks = new Set<CalibrationField>(b.manual_locks ?? []);
+        locks.delete(field as CalibrationField);
+        const rest = { ...b, manual_locks: Array.from(locks) };
+        if (mode !== 'reset') return rest;
+        if (field === 'emotion') {
+          return { ...rest, emotion: null, emotion_source: 'auto' as const };
+        }
+        if (field === 'voice_effect') {
+          return {
+            ...rest,
+            tts_sound_effect: null,
+            tts_intensity: null,
+            tts_pitch: null,
+          };
+        }
+        return rest;
+      });
+      draftBeatsRef.current = next;
+      setDraftBeats(next);
+      markTableDirty();
+    },
+    [markTableDirty]
   );
 
   /**
@@ -4291,6 +4768,9 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       if (at < 0) at = base.length;
       const next = `${base.slice(0, at)}${snippet}${base.slice(at)}`;
       updateBeatField(beatId, 'tts_text', next);
+      // Patch v4.47：人工插了句中音效 → 锁住 sfx（不是 tts_text：
+      // 只锁音效时，AI 仍然可以调语气停顿标签，两者互不破坏）。
+      lockBeatFields(beatId, ['sfx']);
       if (legacy) {
         // 旧字段要真清空：后端 NULLABLE_BEAT_FIELDS 含 sfx_cue，传 null 才是清空。
         updateBeatField(beatId, 'sfx_cue', null);
@@ -4305,7 +4785,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
           '；保存后从 Stage 5 重跑配音才会生效。'
       );
     },
-    [updateBeatField]
+    [updateBeatField, lockBeatFields]
   );
 
   /**
@@ -4320,11 +4800,13 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       const pattern = new RegExp(`\\[\\s*sfx\\s*:\\s*${sfxKey}\\s*\\]`, 'gi');
       const next = (beat.tts_text ?? '').replace(pattern, '');
       updateBeatField(beatId, 'tts_text', next);
+      // Patch v4.47：人工删了句中音效 → 同样锁住 sfx。
+      lockBeatFields(beatId, ['sfx']);
       setSaveHint(
         `已从 ${beatId} 移除 [sfx:${sfxKey}]；保存后从 Stage 5 重跑配音才会生效。`
       );
     },
-    [updateBeatField]
+    [updateBeatField, lockBeatFields]
   );
 
   const handleRowChangeScene = useCallback(
@@ -4667,6 +5149,14 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   }
   if (bgmHint) {
     scriptNotices.push({ key: 'bgmHint', tone: 'success', node: <span>{bgmHint}</span> });
+  }
+  // Patch v4.47：AI 一键校正结果（成功提示同时出现在浮层内与这条全局结果条）。
+  if (calibrateSummary) {
+    scriptNotices.push({
+      key: 'calibrateSummary',
+      tone: 'success',
+      node: <span>{calibrateSummary}</span>,
+    });
   }
   return (
     <div className="space-y-6">
@@ -5560,6 +6050,92 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                   <Music className="w-3.5 h-3.5" />
                   BGM 曲库
                 </button>
+                {/* Patch v4.47：AI 一键校正（情绪 / 声场 / 语气停顿 / 句中音效 / 留白 / 运镜）。 */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setCalibratePanelOpen((open) => !open)}
+                    aria-expanded={calibratePanelOpen}
+                    aria-label="AI 一键校正设置"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                  >
+                    {calibrateBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    AI 一键校正
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </button>
+                  {calibratePanelOpen && (
+                    <div className="absolute left-0 top-full z-30 mt-1 w-[320px] rounded-xl border border-slate-200 bg-white shadow-lg p-3 space-y-2">
+                      <p className="text-[11px] text-slate-500 leading-relaxed">
+                        用「AI 校正模型」把这一话统一精修一遍：情绪、声场、语气停顿、句中音效、留白与运镜一次过完。
+                        字幕正文不会被改，人工锁定的字段也不会被覆盖。
+                      </p>
+                      <div className="grid grid-cols-2 gap-1">
+                        {CALIBRATION_FIELD_OPTIONS.map((option) => {
+                          const checked = calibrateFields.includes(option.value);
+                          return (
+                            <label
+                              key={option.value}
+                              className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(event) =>
+                                  setCalibrateFields((prev) =>
+                                    event.target.checked
+                                      ? [...prev, option.value]
+                                      : prev.filter((item) => item !== option.value)
+                                  )
+                                }
+                                aria-label={`校正字段 ${option.label}`}
+                                className="accent-blue-600"
+                              />
+                              {option.label}
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={calibrateRespectLocks}
+                          onChange={(event) => setCalibrateRespectLocks(event.target.checked)}
+                          aria-label="保留人工锁定"
+                          className="accent-blue-600"
+                        />
+                        保留人工锁定（不改被手动改过的句子）
+                      </label>
+                      <div className="text-[10px] text-slate-400">
+                        当前生效校正模型：
+                        {config.calibratorModel?.trim()
+                          ? config.calibratorModel
+                          : '（留空：沿用脚本模型）'}
+                      </div>
+                      {calibrateNotice && (
+                        <div className="text-[11px] text-slate-600 leading-relaxed">
+                          {calibrateNotice}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        disabled={calibrateBusy || calibrateFields.length === 0}
+                        onClick={() => void handleRunCalibrate()}
+                        className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                      >
+                        {calibrateBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        {calibrateBusy ? '校正中…' : '开始校正'}
+                      </button>
+                    </div>
+                  )}
+                </div>
                 <div className="relative">
                   <button
                     type="button"
@@ -6267,6 +6843,10 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                                   onInsert={handleInsertBeat}
                                   onDelete={handleDeleteBeat}
                                   onZoom={setZoomBeatId}
+                                  onChangeEmotion={handleRowChangeEmotion}
+                                  onChangeVoiceEffect={handleRowChangeVoiceEffect}
+                                  onChangePitch={handleRowChangePitch}
+                                  onResetPerformanceField={handleRowResetPerformanceField}
                                 />
                               ))}
                             </tbody>
@@ -6668,6 +7248,11 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         onChangeMotion={handleRowChangeMotion}
         onChangePause={handleRowChangePause}
         onPickTag={handleRowPickTag}
+        /* Patch v4.47：分镜大图审校弹窗里的表现力控件（情绪 / 声场 / 力度 / 音高）。 */
+        onChangeEmotion={handleRowChangeEmotion}
+        onChangeVoiceEffect={handleRowChangeVoiceEffect}
+        onChangePitch={handleRowChangePitch}
+        onResetPerformanceField={handleRowResetPerformanceField}
       />
 
       {/* Patch v4.13：单句重配 TTS 的居中确认弹窗（禁用 window.confirm / window.alert）。 */}

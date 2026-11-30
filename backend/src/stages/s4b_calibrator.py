@@ -1,0 +1,881 @@
+"""Stage 4B+：AI 校正模型（Patch v4.47）。
+
+这一层是「**统一上下文精修**」：Stage 4 产出的是一条条独立的解说句，
+语气词、停顿、句中音效、留白动效此前各跑各的硬规则，彼此看不见对方。
+
+本模块把整幕的分句与前后文交给**云端校正模型**（可在配置里单独指定，
+默认沿用脚本模型），让它一次性给出**受限**的表现力建议：
+
+* ``emotion``       —— 离散情绪（8 选 1）
+* ``voice_effect``  —— 声场特效（电话音 / 回忆回声 / 礼堂回声 / 机械音）
+* ``tts_text``      —— 语气微停顿（语气标签 + 小停顿）
+* ``sfx``           —— 句中音效落位
+* ``pause_after_ms``—— 句后留白
+* ``motion``        —— 运镜张力
+
+模型只负责「提建议」，**所有写回都要过本模块的安全收敛**：
+
+1. **绝不允许改写字幕正文**（``narration_text`` 一个字都不动）；
+2. **尊重人工锁定**（``manual_locks`` 命中即整项跳过）；
+3. **送音文本只允许加标签**（正文必须逐字一致，标签还要过白名单）；
+4. **运镜必须过状态机安全闸门**（禁竖扫 / 同图连拍第 2 拍静 / 禁连震 /
+   动态连拍上限），违规的运镜被丢弃；
+5. **音效密度有上限**（全话最多 :data:`SFX_TARGET_MAX` 个）；
+6. **留白钳位**在 ``[0, 2000]`` 毫秒并保留跨幕 / 跨格的节奏下限。
+
+模块内的落码分成两层：
+
+* :func:`apply_calibration_decisions` —— **纯函数**，吃「模型给出的决定」，
+  吐「收敛后的分句 + 校正报告」；单测直接喂假决定即可覆盖全部安全契约。
+* :func:`calibrate_episode_script` —— 负责分批、拼提示词、调用云端模型，
+  再把决定交给上面那层收敛。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from core.normalize import get_effective_sfx_catalog, sfx_fallback_key
+from core.schemas import (
+    MANUAL_LOCK_FIELDS,
+    MINIMAX_SOUND_EFFECTS,
+    MINIMAX_STABLE_EMOTIONS,
+    CameraMotion,
+    PanelMeta,
+    StoryboardScene,
+)
+from core.style_profiles import StyleProfileSpec, get_style_profile
+from providers.llm_base import ChatMessage, LLMClient, parse_json_response
+from stages.s4_scriptwriter import (
+    MOTION_AUTO_ALLOWED,
+    apply_auto_motions,
+    load_prompt_template,
+    render_prompt,
+    run_with_model_fallback,
+)
+from utils.tts_tags import MINIMAX_INTERJECTION_TAGS
+
+# ---------------------------------------------------------------------------
+# 常量
+# ---------------------------------------------------------------------------
+
+#: 校正器可改写的字段（前端 ``CalibrationField`` 与之一一对应）。
+CALIBRATION_FIELDS: tuple[str, ...] = (
+    "emotion",
+    "voice_effect",
+    "tts_text",
+    "sfx",
+    "pause_after_ms",
+    "motion",
+)
+
+#: 校正提示词模板。
+CALIBRATE_PROMPT_FILENAME = "calibrate.md"
+
+#: AI 允许**新增**的语气标签（Speech 2.8 风格，稀疏使用）。
+ALLOWED_INTERJECTIONS: tuple[str, ...] = (
+    "(sighs)",
+    "(chuckle)",
+    "(gasps)",
+    "(inhale)",
+    "(breath)",
+    "(emm)",
+    "(snorts)",
+    "(pant)",
+)
+
+#: AI 允许新增的停顿区间（秒）。
+PAUSE_TAG_MIN_SECONDS = 0.3
+PAUSE_TAG_MAX_SECONDS = 0.8
+
+#: 全话句中音效的目标密度（条）。
+SFX_TARGET_MIN = 4
+SFX_TARGET_MAX = 9
+
+#: 留白钳位区间（毫秒）。
+PAUSE_MIN_MS = 0
+PAUSE_MAX_MS = 2000
+
+#: 跨分镜切换 / 跨幕结尾的留白下限（毫秒）——与 Stage 4 节奏规则保持一致。
+PAUSE_CROSS_PANEL_FLOOR_MS = 400
+PAUSE_CROSS_SCENE_FLOOR_MS = 1150
+
+#: 情绪 / 声场的白名单（与 MiniMax 请求体一致）。
+EMOTION_WHITELIST: frozenset[str] = frozenset(MINIMAX_STABLE_EMOTIONS)
+VOICE_EFFECT_WHITELIST: frozenset[str] = frozenset(MINIMAX_SOUND_EFFECTS)
+
+#: 声场力度 / 音高的取值范围。
+INTENSITY_MIN = -100
+INTENSITY_MAX = 100
+
+#: 提示词里给出的音效曲库精简条目上限。
+SFX_CATALOG_LIMIT = 40
+
+_INTERJECTION_ALT = "|".join(re.escape(tag) for tag in MINIMAX_INTERJECTION_TAGS)
+_TAG_SPLIT_RE = re.compile(
+    rf"(?:{_INTERJECTION_ALT})"
+    r"|<#\d+(?:\.\d{1,2})?#>"
+    r"|\[\s*sfx\s*:\s*[a-zA-Z0-9_\-]+\s*\]"
+)
+_PAUSE_TAG_RE = re.compile(r"<#(\d+(?:\.\d{1,2})?)#>")
+_INLINE_SFX_RE = re.compile(r"\[\s*sfx\s*:\s*([a-zA-Z0-9_\-]+)\s*\]")
+
+
+# ---------------------------------------------------------------------------
+# 报告
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CalibrationReport:
+    """一次 AI 校正的执行报告（字段与前端 ``CalibrateReport`` 对齐）。"""
+
+    updated_beats: list[str] = field(default_factory=list)
+    field_counts: dict[str, int] = field(default_factory=dict)
+    sfx_inserted: int = 0
+    skipped_locked: int = 0
+    model: str = ""
+    batches: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """转成 JSON 友好的字典。"""
+        return {
+            "updated_beats": list(self.updated_beats),
+            "field_counts": dict(self.field_counts),
+            "sfx_inserted": int(self.sfx_inserted),
+            "skipped_locked": int(self.skipped_locked),
+            "model": self.model,
+            "batches": int(self.batches),
+        }
+
+
+@dataclass
+class CalibrationBatch:
+    """一个校正批次（一幕的连续分句 + 前后各若干句的衔接上下文）。"""
+
+    index: int
+    scene_id: str
+    beat_indices: list[int]
+    context_before: list[int] = field(default_factory=list)
+    context_after: list[int] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 文本标签工具
+# ---------------------------------------------------------------------------
+
+
+def _strip_tags(text: str) -> tuple[str, list[tuple[int, str]]]:
+    """把文本拆成「正文 + 标签位置」。
+
+    返回 ``(正文, [(正文偏移, 标签)])``；正文偏移指标签**插入前**的正文长度。
+    """
+    core_parts: list[str] = []
+    tags: list[tuple[int, str]] = []
+    core_len = 0
+    pos = 0
+    for match in _TAG_SPLIT_RE.finditer(text):
+        literal = text[pos : match.start()]
+        core_parts.append(literal)
+        core_len += len(literal)
+        tags.append((core_len, match.group(0)))
+        pos = match.end()
+    core_parts.append(text[pos:])
+    return "".join(core_parts), tags
+
+
+def _rebuild(core: str, tags: Sequence[tuple[int, str]]) -> str:
+    """把正文与标签按偏移重新拼回一句话。"""
+    out: list[str] = []
+    pos = 0
+    for offset, tag in sorted(tags, key=lambda item: item[0]):
+        index = max(pos, min(int(offset), len(core)))
+        out.append(core[pos:index])
+        out.append(tag)
+        pos = index
+    out.append(core[pos:])
+    return "".join(out)
+
+
+def _is_inline_sfx(tag: str) -> bool:
+    """标签是否是行内音效标签。"""
+    return bool(_INLINE_SFX_RE.fullmatch(tag))
+
+
+def _is_valid_new_tag(tag: str) -> bool:
+    """新增标签是否合规（只允许白名单语气标签与 0.3~0.8 秒停顿）。"""
+    if tag in ALLOWED_INTERJECTIONS:
+        return True
+    match = _PAUSE_TAG_RE.fullmatch(tag)
+    if not match:
+        return False
+    seconds = float(match.group(1))
+    return (
+        PAUSE_TAG_MIN_SECONDS - 1e-9 <= seconds <= PAUSE_TAG_MAX_SECONDS + 1e-9
+    )
+
+
+def _tag_touching(text: str, index: int) -> bool:
+    """插入点前后是否紧挨着已有标签（防止连续堆叠）。"""
+    before = text[max(0, index - 32) : index]
+    for match in _TAG_SPLIT_RE.finditer(before):
+        if match.end() == len(before):
+            return True
+    return bool(_TAG_SPLIT_RE.match(text[index : index + 32]))
+
+
+def _apply_tts_text_patch(original: str, proposal: Mapping[str, Any]) -> str | None:
+    """按「插入补丁」改写送音文本（推荐用法：只加标签，不改正文）。"""
+    inserts = proposal.get("insert") or proposal.get("insertions")
+    if not isinstance(inserts, (list, tuple)):
+        return None
+    text = original
+    for item in inserts:
+        if not isinstance(item, Mapping):
+            return None
+        tag = str(item.get("tag") or "").strip()
+        if not _is_valid_new_tag(tag):
+            return None
+        anchor = str(item.get("after") or item.get("anchor") or "").strip()
+        before = str(item.get("before") or "").strip()
+        if anchor:
+            found = text.find(anchor)
+            if found < 0:
+                return None
+            insert_at = found + len(anchor)
+        elif before:
+            found = text.find(before)
+            if found < 0:
+                return None
+            insert_at = found
+        else:
+            return None
+        stripped = text.strip()
+        if insert_at <= 0 or insert_at >= len(stripped):
+            # 严禁贴在句首或句尾。
+            return None
+        if _tag_touching(text, insert_at):
+            # 严禁连续堆叠标签。
+            return None
+        text = text[:insert_at] + tag + text[insert_at:]
+    return text if text != original else None
+
+
+def _apply_tts_text_proposal(
+    original: str,
+    proposal: Any,
+    *,
+    sfx_locked: bool,
+) -> str | None:
+    """校验并采纳模型给出的送音文本；不合格返回 ``None``（保持原样）。"""
+    if isinstance(proposal, Mapping):
+        return _apply_tts_text_patch(original, proposal)
+    if not isinstance(proposal, str):
+        return None
+    proposed = proposal.strip()
+    if not proposed:
+        return None
+
+    orig_core, orig_tags = _strip_tags(original.strip())
+    prop_core, prop_tags = _strip_tags(proposed)
+    if orig_core.strip() != prop_core.strip():
+        # 正文被改写 —— 一律拒绝（字幕与送音必须只做标签级微调）。
+        return None
+
+    orig_inline = [(off, tag) for off, tag in orig_tags if _is_inline_sfx(tag)]
+    prop_non_sfx = [(off, tag) for off, tag in prop_tags if not _is_inline_sfx(tag)]
+    orig_tag_texts = {tag for _, tag in orig_tags}
+
+    new_tags: list[tuple[int, str]] = []
+    for offset, tag in prop_non_sfx:
+        if tag in orig_tag_texts:
+            new_tags.append((offset, tag))
+            continue
+        if not _is_valid_new_tag(tag):
+            return None
+        new_tags.append((offset, tag))
+
+    core = prop_core.strip()
+    core_len = len(core)
+    for offset, tag in prop_non_sfx:
+        if tag not in orig_tag_texts and (offset <= 0 or offset >= core_len):
+            # 严禁句首句尾。
+            return None
+
+    final_tags = list(prop_non_sfx) + list(orig_inline)
+    offsets = sorted(off for off, _ in final_tags)
+    if any(b - a == 0 for a, b in zip(offsets, offsets[1:])):
+        # 连续堆叠。
+        return None
+    rebuilt = _rebuild(core, final_tags)
+    if sfx_locked and _INLINE_SFX_RE.search(rebuilt) and not orig_inline:
+        # 音效被锁定时不允许凭空新增行内音效。
+        return None
+    return rebuilt if rebuilt != original else None
+
+
+# ---------------------------------------------------------------------------
+# 分批与提示词
+# ---------------------------------------------------------------------------
+
+
+def build_calibration_batches(
+    beats: Sequence[Mapping[str, Any]],
+    *,
+    context_before: int = 2,
+    context_after: int = 2,
+) -> list[CalibrationBatch]:
+    """按幕把分句切成校正批次（每批带前后各若干句衔接上下文）。"""
+    groups: list[tuple[str, list[int]]] = []
+    for index, beat in enumerate(beats):
+        scene_id = str(beat.get("scene_id") or "")
+        if groups and groups[-1][0] == scene_id:
+            groups[-1][1].append(index)
+        else:
+            groups.append((scene_id, [index]))
+
+    batches: list[CalibrationBatch] = []
+    for scene_id, indices in groups:
+        start = indices[0]
+        end = indices[-1]
+        batches.append(
+            CalibrationBatch(
+                index=len(batches),
+                scene_id=scene_id,
+                beat_indices=list(indices),
+                context_before=list(range(max(0, start - context_before), start)),
+                context_after=list(
+                    range(end + 1, min(len(beats), end + 1 + context_after))
+                ),
+            )
+        )
+    return batches
+
+
+def _beat_first_panel_id(beat: Mapping[str, Any]) -> str:
+    """取分句绑定的第一张分镜 ID。"""
+    panels = beat.get("target_panel_ids")
+    if isinstance(panels, (list, tuple)) and panels:
+        return str(panels[0])
+    return ""
+
+
+def _is_wide_panel(
+    beat: Mapping[str, Any],
+    panel_metas: Mapping[str, PanelMeta] | None,
+    wide_ratio: float,
+) -> bool:
+    """判断该分句绑定的分镜是否为宽格（宽 / 高 >= 阈值）。"""
+    if not panel_metas:
+        return False
+    panel_id = _beat_first_panel_id(beat)
+    meta = panel_metas.get(panel_id)
+    if meta is None:
+        return False
+    width = float(getattr(meta, "width", 0) or 0)
+    height = float(getattr(meta, "height", 0) or 0)
+    if width <= 0 or height <= 0:
+        return False
+    return width / height >= wide_ratio
+
+
+def _scene_info(
+    scene_id: str,
+    scenes: Sequence[StoryboardScene] | None,
+    beats: Sequence[Mapping[str, Any]],
+    indices: Sequence[int],
+) -> dict[str, Any]:
+    """汇总当前幕的背景信息（BGM 情绪 / 画面梗概 / 概述）。"""
+    scene = None
+    for candidate in scenes or ():
+        if str(candidate.scene_id) == scene_id:
+            scene = candidate
+            break
+    summary = ""
+    if scene is not None:
+        summary = str(getattr(scene, "visual_recap", "") or "")
+    if not summary:
+        for index in indices:
+            text = str(beats[index].get("narration_text") or "").strip()
+            if text:
+                summary = text[:60]
+                break
+    return {
+        "scene_id": scene_id,
+        "title": str(getattr(scene, "title", "") or "") if scene else "",
+        "location": str(getattr(scene, "location", "") or "") if scene else "",
+        "bgm_mood": str(getattr(scene, "bgm_mood", "") or "") if scene else "",
+        "summary": summary,
+    }
+
+
+def render_calibration_prompt(
+    batch: CalibrationBatch,
+    *,
+    beats: Sequence[Mapping[str, Any]],
+    scenes: Sequence[StoryboardScene] | None = None,
+    style_profile: StyleProfileSpec | None = None,
+    sfx_catalog: Sequence[Mapping[str, Any]] | None = None,
+    fields: Sequence[str] | None = None,
+) -> str:
+    """渲染一个批次的校正提示词。"""
+    profile = style_profile if style_profile is not None else get_style_profile(None)
+    wanted = [name for name in (fields or CALIBRATION_FIELDS) if name in CALIBRATION_FIELDS]
+
+    wide_ratio = float(profile.motion.wide_pan_ratio) if profile else 1.35
+    panel_metas: dict[str, PanelMeta] = {}
+    payload_beats: list[dict[str, Any]] = []
+    for index, is_context in [
+        *[(i, False) for i in batch.beat_indices],
+        *[(i, True) for i in batch.context_before],
+        *[(i, True) for i in batch.context_after],
+    ]:
+        beat = beats[index]
+        payload_beats.append(
+            {
+                "beat_id": str(beat.get("beat_id") or ""),
+                "context": is_context,
+                "speaker_role": str(beat.get("speaker_role") or "narrator"),
+                "narration_text": str(beat.get("narration_text") or ""),
+                "tts_text": str(beat.get("tts_text") or ""),
+                "pause_after_ms": int(beat.get("pause_after_ms") or 0),
+                "motion": str(beat.get("motion") or ""),
+                "is_wide": _is_wide_panel(beat, panel_metas, wide_ratio),
+            }
+        )
+
+    catalog = list(sfx_catalog or [])[:SFX_CATALOG_LIMIT]
+    scene = _scene_info(batch.scene_id, scenes, beats, batch.beat_indices)
+
+    return render_prompt(
+        load_prompt_template(CALIBRATE_PROMPT_FILENAME),
+        {
+            "FIELDS": ", ".join(wanted),
+            "SCENE_INFO": "\n".join(f"- {key}: {value}" for key, value in scene.items() if value),
+            "STYLE_PROFILE": "\n".join(
+                f"- {key}: {value}" for key, value in profile.to_dict().items() if value
+            ),
+            "SFX_CATALOG": "\n".join(
+                f"- {entry.get('key')}: {entry.get('label')}（{entry.get('group')}）"
+                for entry in catalog
+            ),
+            "BEATS": "\n".join(
+                f"- {json_line(beat)}" for beat in payload_beats
+            ),
+        },
+    )
+
+
+def json_line(payload: Mapping[str, Any]) -> str:
+    """把一个分句渲染成单行 JSON（提示词里比 YAML 更省 token 也更好解析）。"""
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _extract_decisions(payload: Any) -> list[dict[str, Any]]:
+    """从模型返回里抽出「每个 beat 的字段建议」。"""
+    items: list[Any] = []
+    if isinstance(payload, Mapping):
+        raw = payload.get("beats")
+        if isinstance(raw, (list, tuple)):
+            items = list(raw)
+        elif isinstance(payload.get("results"), (list, tuple)):
+            items = list(payload["results"])
+        else:
+            items = [payload]
+    elif isinstance(payload, (list, tuple)):
+        items = list(payload)
+
+    decisions: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        beat_id = str(item.get("beat_id") or item.get("id") or "").strip()
+        if not beat_id:
+            continue
+        fields = item.get("fields")
+        if not isinstance(fields, Mapping):
+            fields = {
+                key: value
+                for key, value in item.items()
+                if key not in {"beat_id", "id", "fields"}
+            }
+        decisions.append({"beat_id": beat_id, "fields": dict(fields)})
+    return decisions
+
+
+async def _request_batch(
+    client: LLMClient,
+    *,
+    model: str,
+    prompt: str,
+) -> tuple[list[dict[str, Any]], str]:
+    """调用一次云端校正模型，返回（决定列表, 实际使用的模型）。"""
+    used_model = {"name": model}
+
+    async def _call(chosen: str):
+        used_model["name"] = chosen
+        return await client.chat(
+            [ChatMessage(role="user", content=prompt)],
+            model=chosen,
+            temperature=0.2,
+            max_tokens=4000,
+            enable_thinking=False,
+        )
+
+    response = await run_with_model_fallback(model, _call, label="Stage 4B AI 校正")
+    payload = parse_json_response(
+        response.content, finish_reason=response.finish_reason
+    )
+    return _extract_decisions(payload), used_model["name"]
+
+
+# ---------------------------------------------------------------------------
+# 收敛（纯函数，安全契约都在这里）
+# ---------------------------------------------------------------------------
+
+
+def _normalize_fields(fields: Sequence[str] | None) -> set[str]:
+    """归一化「允许改写哪些字段」。"""
+    if not fields:
+        return set(CALIBRATION_FIELDS)
+    return {name for name in fields if name in CALIBRATION_FIELDS}
+
+
+def _locks_of(beat: Mapping[str, Any]) -> set[str]:
+    """取该分句的人工锁定字段。"""
+    raw = beat.get("manual_locks")
+    if not isinstance(raw, (list, tuple, set)):
+        return set()
+    return {str(item) for item in raw if str(item) in MANUAL_LOCK_FIELDS}
+
+
+def _clamp_int(value: Any, low: int, high: int) -> int | None:
+    """安全取整并钳位；非法值返回 ``None``。"""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(low, min(high, number))
+
+
+def _pause_floor(
+    index: int,
+    beats: Sequence[Mapping[str, Any]],
+    scenes: Sequence[StoryboardScene] | None,
+) -> int:
+    """跨分镜 / 跨幕的留白下限（与 Stage 4 节奏规则一致）。"""
+    if index + 1 >= len(beats):
+        return 0
+    current = beats[index]
+    following = beats[index + 1]
+    current_scene = str(current.get("scene_id") or "")
+    next_scene = str(following.get("scene_id") or "")
+    if current_scene and next_scene and current_scene != next_scene:
+        return PAUSE_CROSS_SCENE_FLOOR_MS
+    current_panel = _beat_first_panel_id(current)
+    next_panel = _beat_first_panel_id(following)
+    if current_panel and next_panel and current_panel != next_panel:
+        return PAUSE_CROSS_PANEL_FLOOR_MS
+    return 0
+
+
+def _append_sfx_suggestion(beat: dict[str, Any], key: str, anchor: str) -> None:
+    """同步刷新该分句的音效建议（最多 3 条）。"""
+    raw = beat.get("sfx_suggestions")
+    items: list[dict[str, Any]] = []
+    if isinstance(raw, (list, tuple)):
+        for entry in raw:
+            if isinstance(entry, Mapping):
+                items.append(dict(entry))
+    filtered = [entry for entry in items if str(entry.get("key") or "") != key]
+    filtered.append(
+        {
+            "key": key,
+            "reason": "AI 校正：情绪与画面高度契合",
+            "source": "llm",
+            "anchor_text": anchor,
+        }
+    )
+    beat["sfx_suggestions"] = filtered[-3:]
+
+
+def apply_calibration_decisions(
+    beats: Sequence[Mapping[str, Any]],
+    decisions: Sequence[Mapping[str, Any]],
+    *,
+    fields: Sequence[str] | None = None,
+    respect_locks: bool = True,
+    panel_metas: Sequence[PanelMeta] | Mapping[str, PanelMeta] | None = None,
+    scenes: Sequence[StoryboardScene] | None = None,
+    style_profile: StyleProfileSpec | None = None,
+    sfx_catalog: Sequence[Mapping[str, Any]] | None = None,
+    assets_dir: str | None = None,
+) -> tuple[list[dict[str, Any]], CalibrationReport]:
+    """把模型给出的决定**收敛**成安全的剧本改动（纯函数）。
+
+    返回 ``(新分句列表, 校正报告)``；入参不被修改。
+    """
+    working: list[dict[str, Any]] = [dict(beat) for beat in beats]
+    by_id: dict[str, dict[str, Any]] = {
+        str(beat.get("beat_id") or ""): beat
+        for beat in working
+        if beat.get("beat_id")
+    }
+    index_by_id: dict[str, int] = {
+        str(beat.get("beat_id") or ""): index
+        for index, beat in enumerate(working)
+        if beat.get("beat_id")
+    }
+    wanted = _normalize_fields(fields)
+    report = CalibrationReport()
+
+    catalog = (
+        list(sfx_catalog)
+        if sfx_catalog is not None
+        else get_effective_sfx_catalog(assets_dir)
+    )
+    catalog_keys = {str(entry.get("key") or "") for entry in catalog}
+
+    preferred_motions: dict[str, str] = {}
+    locked_motion_ids: set[str] = set()
+    changed_ids: list[str] = []
+
+    for decision in decisions:
+        beat_id = str(decision.get("beat_id") or "")
+        beat = by_id.get(beat_id)
+        if beat is None:
+            continue
+        raw_fields = decision.get("fields")
+        if not isinstance(raw_fields, Mapping):
+            raw_fields = {
+                key: value
+                for key, value in decision.items()
+                if key not in {"beat_id", "id", "fields"}
+            }
+        locks = _locks_of(beat)
+        changed = False
+
+        def _skip(field_name: str) -> bool:
+            if field_name not in wanted:
+                return True
+            if respect_locks and field_name in locks:
+                report.skipped_locked += 1
+                return True
+            return False
+
+        # ---- 1) 情绪 ----------------------------------------------------
+        if "emotion" in raw_fields and not _skip("emotion"):
+            emotion = str(raw_fields.get("emotion") or "").strip().lower()
+            if emotion in EMOTION_WHITELIST and beat.get("emotion") != emotion:
+                beat["emotion"] = emotion
+                beat["emotion_source"] = "llm"
+                report.field_counts["emotion"] = report.field_counts.get("emotion", 0) + 1
+                changed = True
+
+        # ---- 2) 声场特效（含力度） --------------------------------------
+        if "voice_effect" in raw_fields and not _skip("voice_effect"):
+            proposal = raw_fields.get("voice_effect")
+            effect = proposal
+            intensity: Any = None
+            if isinstance(proposal, Mapping):
+                effect = proposal.get("effect") or proposal.get("value")
+                intensity = proposal.get("intensity")
+            effect_name = str(effect or "").strip().lower()
+            if effect_name in VOICE_EFFECT_WHITELIST:
+                if beat.get("tts_sound_effect") != effect_name:
+                    beat["tts_sound_effect"] = effect_name
+                    report.field_counts["voice_effect"] = (
+                        report.field_counts.get("voice_effect", 0) + 1
+                    )
+                    changed = True
+                if intensity is not None:
+                    clamped = _clamp_int(intensity, INTENSITY_MIN, INTENSITY_MAX)
+                    if clamped not in (None, 0) and beat.get("tts_intensity") != clamped:
+                        beat["tts_intensity"] = clamped
+                        report.field_counts["voice_effect"] = (
+                            report.field_counts.get("voice_effect", 0) + 1
+                        )
+                        changed = True
+
+        # ---- 3) 送音文本（只加标签） ------------------------------------
+        if "tts_text" in raw_fields and not _skip("tts_text"):
+            original = str(beat.get("tts_text") or "")
+            updated = _apply_tts_text_proposal(
+                original,
+                raw_fields.get("tts_text"),
+                sfx_locked=respect_locks and "sfx" in locks,
+            )
+            if updated is not None and updated != original:
+                beat["tts_text"] = updated
+                report.field_counts["tts_text"] = (
+                    report.field_counts.get("tts_text", 0) + 1
+                )
+                changed = True
+
+        # ---- 4) 句中音效 ------------------------------------------------
+        if "sfx" in raw_fields and not _skip("sfx"):
+            proposals = raw_fields.get("sfx")
+            if isinstance(proposals, Mapping):
+                proposals = [proposals]
+            if isinstance(proposals, (list, tuple)):
+                for item in proposals:
+                    if report.sfx_inserted >= SFX_TARGET_MAX:
+                        break
+                    if not isinstance(item, Mapping):
+                        continue
+                    key = str(item.get("key") or "").strip().lower()
+                    anchor = str(item.get("anchor") or "").strip()
+                    if not key or not anchor:
+                        continue
+                    if key not in catalog_keys:
+                        fallback = sfx_fallback_key(key, assets_dir=assets_dir)
+                        if not fallback or fallback not in catalog_keys:
+                            continue
+                        key = fallback
+                    text = str(beat.get("tts_text") or "")
+                    position = text.find(anchor)
+                    if position <= 0:
+                        continue
+                    tag = f"[sfx:{key}]"
+                    if tag in text:
+                        continue
+                    beat["tts_text"] = text[:position] + tag + text[position:]
+                    _append_sfx_suggestion(beat, key, anchor)
+                    report.sfx_inserted += 1
+                    report.field_counts["sfx"] = report.field_counts.get("sfx", 0) + 1
+                    changed = True
+
+        # ---- 5) 句后留白 ------------------------------------------------
+        if "pause_after_ms" in raw_fields and not _skip("pause_after_ms"):
+            value = _clamp_int(raw_fields.get("pause_after_ms"), PAUSE_MIN_MS, PAUSE_MAX_MS)
+            if value is not None:
+                index = index_by_id.get(beat_id, 0)
+                value = max(value, _pause_floor(index, working, scenes))
+                if beat.get("pause_after_ms") != value:
+                    beat["pause_after_ms"] = value
+                    report.field_counts["pause_after_ms"] = (
+                        report.field_counts.get("pause_after_ms", 0) + 1
+                    )
+                    changed = True
+
+        # ---- 6) 运镜（意图交给状态机裁决） ------------------------------
+        if "motion" in raw_fields and not _skip("motion"):
+            motion = str(raw_fields.get("motion") or "").strip().lower()
+            if motion in MOTION_AUTO_ALLOWED:
+                preferred_motions[beat_id] = motion
+            elif motion in {item.value for item in CameraMotion}:
+                # 竖扫等非法运镜直接丢弃（禁竖扫）。
+                report.field_counts.setdefault("motion_rejected", 0)
+                report.field_counts["motion_rejected"] += 1
+        else:
+            if "motion" in raw_fields and respect_locks and "motion" in locks:
+                locked_motion_ids.add(beat_id)
+
+        if changed and beat_id not in changed_ids:
+            changed_ids.append(beat_id)
+
+    # 人工锁定的运镜：保留原值，并参与相邻状态推导。
+    for beat_id, beat in by_id.items():
+        locks = _locks_of(beat)
+        if respect_locks and "motion" in locks:
+            locked_motion_ids.add(beat_id)
+
+    # 未被模型点名的分句：保留原运镜（避免无谓抖动）；情绪被改写的分句交给
+    # 状态机重新推导（情绪 ↔ 运镜联动）。
+    for beat_id, beat in by_id.items():
+        if beat_id in preferred_motions or beat_id in locked_motion_ids:
+            continue
+        current = str(beat.get("motion") or "")
+        if current in MOTION_AUTO_ALLOWED:
+            preferred_motions[beat_id] = current
+
+    motions_before = {
+        beat_id: str(beat.get("motion") or "") for beat_id, beat in by_id.items()
+    }
+    working, _motion_report = apply_auto_motions(
+        working,
+        panel_metas=panel_metas,
+        scenes=scenes,
+        style_profile=style_profile,
+        preferred_motions=preferred_motions,
+        locked_motion_ids=locked_motion_ids,
+    )
+    by_id_after = {
+        str(beat.get("beat_id") or ""): beat
+        for beat in working
+        if beat.get("beat_id")
+    }
+    for beat_id, before in motions_before.items():
+        after = str(by_id_after.get(beat_id, {}).get("motion") or "")
+        if after != before:
+            report.field_counts["motion"] = report.field_counts.get("motion", 0) + 1
+            if beat_id not in changed_ids:
+                changed_ids.append(beat_id)
+
+    report.updated_beats = changed_ids
+    report.field_counts.pop("motion_rejected", None)
+    return working, report
+
+
+# ---------------------------------------------------------------------------
+# 对外入口
+# ---------------------------------------------------------------------------
+
+
+async def calibrate_episode_script(
+    client: LLMClient,
+    *,
+    model: str,
+    beats: Sequence[Mapping[str, Any]],
+    scenes: Sequence[StoryboardScene] | None = None,
+    panel_metas: Sequence[PanelMeta] | Mapping[str, PanelMeta] | None = None,
+    style_profile: StyleProfileSpec | None = None,
+    fields: Sequence[str] | None = None,
+    respect_locks: bool = True,
+    sfx_catalog: Sequence[Mapping[str, Any]] | None = None,
+    assets_dir: str | None = None,
+) -> tuple[list[dict[str, Any]], CalibrationReport]:
+    """跑一轮完整的 AI 校正（分批 → 云端模型 → 安全收敛）。"""
+    batches = build_calibration_batches(beats)
+    decisions: list[dict[str, Any]] = []
+    used_model = model
+
+    for batch in batches:
+        prompt = render_calibration_prompt(
+            batch,
+            beats=beats,
+            scenes=scenes,
+            style_profile=style_profile,
+            sfx_catalog=sfx_catalog,
+            fields=fields,
+        )
+        try:
+            items, used_model = await _request_batch(client, model=model, prompt=prompt)
+        except Exception as exc:  # noqa: BLE001 - 单批失败只降级，不影响全话
+            print(
+                f"[s4b_calibrator] 告警：第 {batch.index + 1} 批校正失败"
+                f"（{type(exc).__name__}: {exc}），跳过该批",
+                file=sys.stderr,
+            )
+            continue
+        decisions.extend(items)
+
+    new_beats, report = apply_calibration_decisions(
+        beats,
+        decisions,
+        fields=fields,
+        respect_locks=respect_locks,
+        panel_metas=panel_metas,
+        scenes=scenes,
+        style_profile=style_profile,
+        sfx_catalog=sfx_catalog,
+        assets_dir=assets_dir,
+    )
+    report.model = used_model
+    report.batches = len(batches)
+    return new_beats, report

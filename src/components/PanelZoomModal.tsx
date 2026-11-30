@@ -83,6 +83,37 @@ interface PanelZoomModalProps {
   onChangeMotion?: (beatId: string, motion: CameraMotion) => void;
   /** Patch v4.35：改本句句间停顿（毫秒）；缺省时不渲染停顿输入框。 */
   onChangePause?: (beatId: string, ms: number) => void;
+  /**
+   * Patch v4.47：改本句情绪（空串 = 回到「自动」，交回 AI 校正接管）。
+   *
+   * 缺省时不渲染表现力控件块。
+   */
+  onChangeEmotion?: (beatId: string, emotion: string) => void;
+  /**
+   * Patch v4.47：改本句声场效果与力度（空串 = 正常声场；intensity 为 null = 力度不干预）。
+   *
+   * 缺省时不渲染表现力控件块。
+   */
+  onChangeVoiceEffect?: (
+    beatId: string,
+    effect: string,
+    intensity: number | null
+  ) => void;
+  /** Patch v4.47：改本句音高（null = 不干预）；缺省时不渲染表现力控件块。 */
+  onChangePitch?: (beatId: string, pitch: number | null) => void;
+  /**
+   * Patch v4.47：解锁 / 重置人工锁定字段。
+   *
+   * - `unlock`：只从 manual_locks 里摘掉这一项，人工值保留；
+   * - `reset`：连带清掉人工值（情绪 / 声场 / 力度 / 音高按字段清）。
+   *
+   * 缺省时不渲染锁 chip 上的两个按钮。
+   */
+  onResetPerformanceField?: (
+    beatId: string,
+    field: string,
+    mode: 'unlock' | 'reset'
+  ) => void;
   /** Patch v4.35：多音字词典（用于显示命中预览）。 */
   rules?: PronunciationRule[];
   /** Patch v4.35：送音标签（MiniMax 语气词 / 停顿）插入回调。 */
@@ -118,6 +149,47 @@ const MOTION_OPTIONS: { value: CameraMotion; label: string }[] = [
   { value: 'pan_down', label: '下扫' },
   { value: 'shake', label: '震动' },
 ];
+
+/**
+ * Patch v4.47：情绪档位（与后端 `MINIMAX_STABLE_EMOTIONS` 同口径）。
+ *
+ * 第一项「自动」= 不写 emotion，交给 AI 校正模型或后端默认推断。
+ * 这里**不含** `whisper`——MiniMax t2a_v2 的稳定情绪枚举里没有它。
+ */
+const EMOTION_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: '自动（AI 校正）' },
+  { value: 'happy', label: '开心' },
+  { value: 'sad', label: '难过' },
+  { value: 'angry', label: '愤怒' },
+  { value: 'fearful', label: '恐惧' },
+  { value: 'disgusted', label: '厌恶' },
+  { value: 'surprised', label: '惊讶' },
+  { value: 'calm', label: '平静' },
+  { value: 'fluent', label: '流畅' },
+];
+
+/**
+ * Patch v4.47：声场特效（与后端 `MINIMAX_SOUND_EFFECTS` 同口径）。
+ *
+ * 第一项「正常」= 不写 tts_sound_effect。
+ */
+const VOICE_EFFECT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: '正常' },
+  { value: 'lofi_telephone', label: '电话音' },
+  { value: 'spacious_echo', label: '回忆回声' },
+  { value: 'auditorium_echo', label: '礼堂回声' },
+  { value: 'robotic', label: '机械音' },
+];
+
+/** Patch v4.47：人工锁定字段的展示名（manual_locks 与后端 MANUAL_LOCK_FIELDS 同口径）。 */
+const MANUAL_LOCK_LABELS: Record<string, string> = {
+  emotion: '情绪',
+  voice_effect: '声场',
+  tts_text: '送音',
+  sfx: '音效',
+  pause_after_ms: '停顿',
+  motion: '运镜',
+};
 
 /**
  * Patch v4.35：本弹窗的送音文本口径（与审核台表格一致）。
@@ -175,6 +247,10 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
   onChangeTtsText,
   onChangeMotion,
   onChangePause,
+  onChangeEmotion,
+  onChangeVoiceEffect,
+  onChangePitch,
+  onResetPerformanceField,
   rules,
   onPickTag,
 }) => {
@@ -305,6 +381,22 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
   const isRealAudioPlaying = playingBeatId === beat.beat_id;
   // Patch v4.35：送音文本是否被人工改过（tts_text 非空即视为已自定义）。
   const hasCustomTts = (beat.tts_text ?? '').trim().length > 0;
+  // Patch v4.47：情绪来源小标（llm 显示「AI」，manual 显示「已锁定」，其余「自动」）。
+  const emotionSource = beat.emotion_source ?? 'auto';
+  const emotionSourceLabel =
+    emotionSource === 'manual'
+      ? '已锁定'
+      : emotionSource === 'llm'
+        ? 'AI'
+        : '自动';
+  const emotionSourceTitle =
+    emotionSource === 'manual'
+      ? '情绪来源：人工锁定（AI 一键校正不会覆盖）'
+      : emotionSource === 'llm'
+        ? '情绪来源：AI 一键校正写入'
+        : '情绪来源：自动';
+  // Patch v4.47：本句被人工锁定的字段（人工改动会自动追加进 manual_locks）。
+  const lockedFields = beat.manual_locks ?? [];
 
   return (
     <div
@@ -790,6 +882,183 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
                       />
                       <span className="text-[11px] text-slate-400">ms</span>
                     </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Patch v4.47：表现力（情绪 / 声场 / 力度 / 音高）——与审核台表格同源同口径。
+                人工改动会写进 manual_locks，AI 一键校正看到锁定就不再覆盖这一句。
+                铁律：这里只改表现力字段，绝不碰 narration_text / tts_text 的既有处理逻辑。 */}
+            {(onChangeEmotion || onChangeVoiceEffect || onChangePitch || onResetPerformanceField) && (
+              <div className="space-y-2 border-t border-slate-100 pt-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-medium text-slate-400">表现力</div>
+                  <span
+                    className={`text-[10px] ${
+                      emotionSource === 'manual'
+                        ? 'text-amber-600'
+                        : emotionSource === 'llm'
+                          ? 'text-blue-600'
+                          : 'text-slate-400'
+                    }`}
+                    title={emotionSourceTitle}
+                  >
+                    {emotionSourceLabel}
+                  </span>
+                </div>
+
+                {onChangeEmotion && (
+                  <div>
+                    <label
+                      htmlFor="zoom-emotion-select"
+                      className="mb-1.5 block text-[10px] text-slate-400"
+                    >
+                      情绪（emotion · MiniMax 情绪）
+                    </label>
+                    <select
+                      id="zoom-emotion-select"
+                      aria-label="本句情绪"
+                      value={beat.emotion ?? ''}
+                      onChange={(event) =>
+                        onChangeEmotion(beat.beat_id, event.target.value)
+                      }
+                      className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                    >
+                      {EMOTION_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {onChangeVoiceEffect && (
+                  <div>
+                    <label
+                      htmlFor="zoom-voice-effect-select"
+                      className="mb-1.5 block text-[10px] text-slate-400"
+                    >
+                      声场（tts_sound_effect · 音色特效）
+                    </label>
+                    <select
+                      id="zoom-voice-effect-select"
+                      aria-label="本句声场特效"
+                      value={beat.tts_sound_effect ?? ''}
+                      onChange={(event) =>
+                        onChangeVoiceEffect(
+                          beat.beat_id,
+                          event.target.value,
+                          beat.tts_intensity ?? null
+                        )
+                      }
+                      className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                    >
+                      {VOICE_EFFECT_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2">
+                  {onChangeVoiceEffect && (
+                    <div className="flex items-center gap-1.5">
+                      <label
+                        htmlFor="zoom-intensity-input"
+                        className="text-[10px] text-slate-400 shrink-0"
+                      >
+                        力度
+                      </label>
+                      <input
+                        id="zoom-intensity-input"
+                        type="number"
+                        min={-100}
+                        max={100}
+                        step={1}
+                        value={beat.tts_intensity ?? ''}
+                        onChange={(event) =>
+                          onChangeVoiceEffect(
+                            beat.beat_id,
+                            beat.tts_sound_effect ?? '',
+                            event.target.value === ''
+                              ? null
+                              : Number(event.target.value)
+                          )
+                        }
+                        aria-label="本句表现力度"
+                        placeholder="自动"
+                        className="hide-spinner w-16 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-mono-tabular text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                  )}
+                  {onChangePitch && (
+                    <div className="flex items-center gap-1.5">
+                      <label
+                        htmlFor="zoom-pitch-input"
+                        className="text-[10px] text-slate-400 shrink-0"
+                      >
+                        音高
+                      </label>
+                      <input
+                        id="zoom-pitch-input"
+                        type="number"
+                        min={-12}
+                        max={12}
+                        step={1}
+                        value={beat.tts_pitch ?? ''}
+                        onChange={(event) =>
+                          onChangePitch(
+                            beat.beat_id,
+                            event.target.value === ''
+                              ? null
+                              : Number(event.target.value)
+                          )
+                        }
+                        aria-label="本句音高"
+                        placeholder="自动"
+                        className="hide-spinner w-16 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-mono-tabular text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {onResetPerformanceField && lockedFields.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-amber-600">已锁定</span>
+                    {lockedFields.map((field) => (
+                      <span
+                        key={field}
+                        className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-1 py-0.5 text-[10px] text-amber-700"
+                      >
+                        {MANUAL_LOCK_LABELS[field] ?? field}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onResetPerformanceField(beat.beat_id, field, 'unlock')
+                          }
+                          aria-label={`解锁 ${MANUAL_LOCK_LABELS[field] ?? field}`}
+                          title="解锁：交回 AI 校正接管"
+                          className="cursor-pointer rounded border border-amber-300 bg-white px-1 hover:border-amber-500"
+                        >
+                          解锁
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onResetPerformanceField(beat.beat_id, field, 'reset')
+                          }
+                          aria-label={`重置 ${MANUAL_LOCK_LABELS[field] ?? field}`}
+                          title="重置：清掉人工值并解锁"
+                          className="cursor-pointer rounded border border-amber-300 bg-white px-1 hover:border-amber-500"
+                        >
+                          重置
+                        </button>
+                      </span>
+                    ))}
                   </div>
                 )}
               </div>

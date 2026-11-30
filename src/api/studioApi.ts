@@ -6,6 +6,8 @@
  * 也避免把曲库逻辑塞进体量已经很大的 `App.tsx`。
  */
 import type {
+  CalibrationField,
+  CalibrateResponse,
   CompressMontageResponse,
   SeriesStyleProfileResponse,
   SfxEnvelopeProfile,
@@ -204,5 +206,26 @@ export async function compressSceneMontage(
   return request<CompressMontageResponse>(
     `/episodes/${encodeURIComponent(episodeId)}/scenes/${encodeURIComponent(sceneId)}/compress-montage`,
     { method: 'POST' },
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Patch v4.47：AI 校正（情绪 / 声场 / 强度 / 音高 / 音效 / 节奏 / 动效） */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 对某一话做一次 AI 校正。
+ *
+ * - `fields`：要校正的字段；省略 = 全部字段；
+ * - `respect_locks`：true = 保留人工锁定（`manual_locks`）的字段不被覆盖；
+ * - `model`：临时指定校正模型；空串 = 用配置里的「AI 校正模型」。
+ */
+export async function calibrateEpisode(
+  episodeId: string,
+  body: { fields?: CalibrationField[]; respect_locks?: boolean; model?: string },
+): Promise<CalibrateResponse> {
+  return request<CalibrateResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/calibrate`,
+    { method: 'POST', body: JSON.stringify(body) },
   );
 }

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, Save, Check } from 'lucide-react';
 import type { PronunciationRule, StudioConfig, VoiceOption } from '../types/studio';
 import { VoicePreviewButton, VoiceSelect, findVoiceOption, useVoicePreview } from './VoicePicker';
@@ -86,6 +86,22 @@ const TTS_MODEL_LABELS: Record<string, string> = {
   'edge-tts': 'edge-tts (微软 Edge · 免费)',
 };
 
+/**
+ * Patch v4.47：AI 校正模型候选（后端未给选项时的兜底）。
+ *
+ * 后端 `calibratorModelOptions` 缺失时退回脚本模型候选（校正与撰稿同源最稳）。
+ */
+const FALLBACK_CALIBRATOR_MODEL_OPTIONS = FALLBACK_SCRIPT_MODEL_OPTIONS;
+
+/** Patch v4.47：AI 校正模型下拉标签。 */
+const CALIBRATOR_MODEL_LABELS: Record<string, string> = {
+  'qwen4-max': 'qwen4-max (旗舰 · 校正质量最好)',
+  'qwen3.8-max': 'qwen3.8-max (长篇精修)',
+  'qwen3.7-plus': 'qwen3.7-plus (新版主力)',
+  'qwen-plus': 'qwen-plus (高性价比)',
+  'deepseek-v4.1-flash-1017': 'deepseek-v4.1-flash-1017 (百炼 · DeepSeek 高性价比)',
+};
+
 export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
   config,
   rules,
@@ -97,6 +113,41 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
   const [savedNotice, setSavedNotice] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
+  /** Patch v4.47：AI 校正模型（下拉选中值 / 自定义输入值）。 */
+  const [calibratorSelect, setCalibratorSelect] = useState<string>(config.calibratorModel ?? '');
+  const [calibratorCustom, setCalibratorCustom] = useState<string>('');
+
+  /** Patch v4.47：后端候选清单（用字符串键做依赖，避免数组引用抖动导致重复同步）。 */
+  const calibratorOptionsKey = (config.calibratorModelOptions ?? []).join('|');
+
+  /**
+   * Patch v4.47：父组件传入新 config 时同步「AI 校正模型」相关状态。
+   *
+   * 只同步本次新增的字段，不动其它字段的既有行为；值若不在候选清单内，
+   * 视为自定义模型名，回填到自定义输入框。
+   */
+  useEffect(() => {
+    const value = config.calibratorModel ?? '';
+    const options = calibratorOptionsKey ? calibratorOptionsKey.split('|') : [];
+    setDraft((prev) => ({
+      ...prev,
+      calibratorModel: value,
+      calibratorModelOptions: options.length > 0 ? options : undefined,
+    }));
+    if (value && !options.includes(value)) {
+      setCalibratorCustom(value);
+      setCalibratorSelect('');
+    } else {
+      setCalibratorSelect(value);
+      setCalibratorCustom('');
+    }
+  }, [config.calibratorModel, calibratorOptionsKey]);
+
+  /**
+   * Patch v4.47：校正模型最终取值 —— 自定义输入框非空 > 下拉选中值 > 空串（沿用脚本模型）。
+   */
+  const calibratorValue = calibratorCustom.trim() || calibratorSelect.trim();
+
   /** Patch v3.4 Patch 16：试听静态样例（不调用 TTS 合成）。 */
   const { playingKey, preview, stop } = useVoicePreview((message) => setPreviewError(message));
 
@@ -106,7 +157,10 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
 
   const handleSaveCfg = (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveConfig(draft);
+    /* Patch v4.47：保存时用「自定义 > 下拉 > 空串」的最终值覆盖 draft。 */
+    const next: StudioConfig = { ...draft, calibratorModel: calibratorValue };
+    setDraft(next);
+    onSaveConfig(next);
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2000);
   };
@@ -159,6 +213,16 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
         : FALLBACK_VISION_MODEL_OPTIONS;
     return base.includes(draft.visionModel) ? base : [draft.visionModel, ...base];
   }, [draft.visionModelOptions, draft.visionModel]);
+
+  /** Patch v4.47：AI 校正模型候选（后端为准，当前下拉值兜底进列表避免回退丢值）。 */
+  const calibratorModelOptions = React.useMemo(() => {
+    const base =
+      draft.calibratorModelOptions && draft.calibratorModelOptions.length > 0
+        ? draft.calibratorModelOptions
+        : FALLBACK_CALIBRATOR_MODEL_OPTIONS;
+    const current = calibratorSelect;
+    return current && !base.includes(current) ? [current, ...base] : base;
+  }, [draft.calibratorModelOptions, calibratorSelect]);
 
   /** Patch v4.15：音色选择仅保留 MiniMax（剔除百炼 / 阿里音色）。 */
   const voiceOptions: VoiceOption[] = React.useMemo(
@@ -263,6 +327,44 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
               选用 deepseek-v4.1-flash-1017 前需先在百炼控制台开通该模型的调用权限
             </p>
           </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                AI 校正模型（情绪 / 声场 / 音效）
+              </label>
+              <select
+                value={calibratorSelect}
+                onChange={(e) => setCalibratorSelect(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              >
+                <option value="">（留空：沿用脚本模型）</option>
+                {calibratorModelOptions.map((model) => (
+                  <option key={model} value={model}>
+                    {CALIBRATOR_MODEL_LABELS[model] ?? model}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                自定义校正模型 ID（可选）
+              </label>
+              <input
+                type="text"
+                value={calibratorCustom}
+                onChange={(e) => setCalibratorCustom(e.target.value)}
+                placeholder="留空则以上方下拉为准，例如 qwen4-max"
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-400 -mt-2">
+            用于「AI 校正」时改写情绪 / 声场 / 音效 / 停顿 / 动效；留空即沿用「脚本模型」。
+            最终取值：自定义输入框非空 &gt; 下拉选中的值 &gt; 空串（沿用脚本模型）；
+            当前生效：{calibratorValue || '沿用脚本模型'}
+          </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -376,6 +478,12 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
           <p className="text-xs text-slate-500 mt-0.5">
             仅作用于发送给 Qwen TTS 的 spoken_text，屏幕 ASS 字幕保持原字面显示，零错别字
           </p>
+          <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+            条目支持两种写法：① <span className="font-mono-tabular">汉字替换</span>（如「银行 → 银杭」，
+            TTS 读替换后的字）；② <span className="font-mono-tabular">MiniMax 原生拼音声调</span>
+            （如「银行/(yin2)(hang2)」的括号形式）—— 声调词条会保留原汉字，并作为 pronunciation_dict
+            原样下发给 MiniMax，不做字符替换。
+          </p>
         </div>
 
         <form onSubmit={handleAddRule} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
@@ -390,7 +498,7 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
             type="text"
             value={newReplacement}
             onChange={(e) => setNewReplacement(e.target.value)}
-            placeholder="同音替换（如：叫尉）"
+            placeholder="同音替换（如：叫尉）或 MiniMax 声调（如：银行/(yin2)(hang2)）"
             className="sm:col-span-3 px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
           />
           <input

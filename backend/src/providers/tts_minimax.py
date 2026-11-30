@@ -13,13 +13,17 @@
 两条硬约束：
 
 1. **安全情绪枚举**：只传 MiniMax 认识的离散枚举（``calm`` / ``happy`` / ``sad`` /
-   ``angry`` / ``fearful`` / ``surprised`` / ``disgusted``），严禁传 ``whisper``
-   （会让音频发闷失真）；未命中就**不传** ``emotion`` 字段，由模型自行抑扬顿挫。
+   ``angry`` / ``fearful`` / ``surprised`` / ``disgusted`` / ``fluent``），严禁传
+   ``whisper``（会让音频发闷失真）；未命中就**不传** ``emotion`` 字段，由模型自行抑扬顿挫。
 2. **跨模型音色防踩坑**：Qwen/Edge 的音色 ID（如 ``Cherry``）发给 MiniMax 会返回
    ``2013 invalid voice_id`` 并让整话失败，统一由
    :func:`core.config.resolve_voice_for_tts_model` 平滑替换（见该函数文档）。
 3. **音色 ID 必须真实存在**：MiniMax 对未知音色返回 ``2054 voice id not exist``，
    本模块的预置清单全部取自 ``POST /v1/get_voice`` 的真实 ``system_voice``。
+
+Patch v4.47 补充：**情绪字段必须放在 ``voice_setting.emotion``**（t2a_v2 规范），
+顶层 ``payload["emotion"]`` 会被服务端忽略；同时启用官方高表现力参数
+``voice_setting.text_normalization`` / ``voice_modify`` / ``pronunciation_dict.tone``。
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ import asyncio
 import random
 import re
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Sequence
 
 import httpx
 
@@ -38,6 +42,7 @@ from core.config import (
     resolve_minimax_group_id,
 )
 from core.http_client import build_client
+from core.schemas import MINIMAX_SOUND_EFFECTS, MINIMAX_STABLE_EMOTIONS
 from providers.tts_base import TTSError, TTSRequestError, TTSResponseError, TTSResult
 
 __all__ = [
@@ -54,7 +59,26 @@ __all__ = [
     "FATAL_CODES",
     "fetch_minimax_voices",
     "voice_sample_filename",
+    "normalize_minimax_emotion",
+    "normalize_minimax_sound_effect",
+    "MINIMAX_EMOTION_WHITELIST",
+    "MINIMAX_SOUND_EFFECT_WHITELIST",
+    "MINIMAX_PITCH_RANGE",
+    "MINIMAX_INTENSITY_RANGE",
 ]
+
+#: Patch v4.47：情绪 / 声场特效白名单（与 :mod:`core.schemas` 同源）。
+#:
+#: 这里是**运行期最后一道闸门**——哪怕上游漏了校验、模型返回了奇怪字符串，
+#: 也绝不会把非法枚举透传给 MiniMax（否则整句合成直接失败）。
+MINIMAX_EMOTION_WHITELIST: frozenset[str] = frozenset(MINIMAX_STABLE_EMOTIONS)
+MINIMAX_SOUND_EFFECT_WHITELIST: frozenset[str] = frozenset(MINIMAX_SOUND_EFFECTS)
+
+#: Patch v4.47：音高偏移合法区间（``voice_setting.pitch``）。
+MINIMAX_PITCH_RANGE: tuple[int, int] = (-12, 12)
+
+#: Patch v4.47：声音爆发力度合法区间（``voice_modify.intensity``）。
+MINIMAX_INTENSITY_RANGE: tuple[int, int] = (-100, 100)
 
 DEFAULT_MODEL = "speech-2.8-hd"
 
@@ -375,6 +399,9 @@ def voice_sample_filename(voice_id: str) -> str:
 #: 情绪指令关键词 → MiniMax 安全枚举（**按顺序**匹配，先命中先算）。
 #:
 #: 严禁 ``whisper``：MiniMax 收到该枚举会让音频发闷失真。
+#:
+#: Patch v4.47：末尾补 ``fluent`` 兜底——解说默认语气（自然、流畅、生动、轻快）
+#: 在没有更强情绪词时落到 ``fluent``，而不是「完全不传情绪」让模型自由发挥。
 _EMOTION_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("怒", "吼", "斥", "骂", "暴躁"), "angry"),
     (("哭", "悲", "伤心", "哽咽", "绝望", "凄凉"), "sad"),
@@ -383,7 +410,54 @@ _EMOTION_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("笑", "喜", "开心", "激动", "兴奋"), "happy"),
     (("厌", "冷哼", "鄙夷", "恶心"), "disgusted"),
     (("沉稳", "冷静", "平稳", "低语", "轻声", "压低"), "calm"),
+    (("流畅", "生动", "轻快"), "fluent"),
 )
+
+
+def normalize_minimax_emotion(emotion: str | None) -> str | None:
+    """Patch v4.47：离散情绪白名单归一化。
+
+    非法值 / 空串一律返回 ``None``（= 不下发该字段），
+    绝不把未知枚举透传给 MiniMax（会让整句合成失败）。
+    """
+    if emotion is None:
+        return None
+    text = str(emotion).strip().lower()
+    if not text:
+        return None
+    if text not in MINIMAX_EMOTION_WHITELIST:
+        return None
+    return text
+
+
+def normalize_minimax_sound_effect(sound_effect: str | None) -> str | None:
+    """Patch v4.47：声场特效白名单归一化（非法值 → ``None``）。"""
+    if sound_effect is None:
+        return None
+    text = str(sound_effect).strip().lower()
+    if not text:
+        return None
+    if text not in MINIMAX_SOUND_EFFECT_WHITELIST:
+        return None
+    return text
+
+
+def _clamp_pitch(pitch: int | None) -> int:
+    """Patch v4.47：音高偏移钳位到 ``MINIMAX_PITCH_RANGE``（默认 0）。"""
+    if pitch is None:
+        return 0
+    try:
+        value = int(round(float(pitch)))
+    except (TypeError, ValueError):
+        return 0
+    low, high = MINIMAX_PITCH_RANGE
+    return max(low, min(high, value))
+
+
+def _clamp_intensity(intensity: int) -> int:
+    """Patch v4.47：力度钳位到 ``MINIMAX_INTENSITY_RANGE``。"""
+    low, high = MINIMAX_INTENSITY_RANGE
+    return max(low, min(high, int(intensity)))
 
 
 def _map_emotion(instruction: str) -> str | None:
@@ -654,28 +728,54 @@ class MiniMaxTTS:
         voice: str | None = None,
         language_type: str = "Chinese",
         speed: float = 1.0,
+        emotion: str | None = None,
+        sound_effect: str | None = None,
+        intensity: int | None = None,
+        pitch: int | None = None,
+        pronunciation_tones: Sequence[str] | None = None,
+        text_normalization: bool = True,
     ) -> TTSResult:
         """合成一句语音，返回音频字节。
 
         ``instruction`` 是情绪指令：这里**不**原样透传，而是映射成 MiniMax 的
         安全离散枚举（未命中则不传该字段）。
+
+        Patch v4.47 全参数表现力：
+
+        - ``emotion``：显式离散情绪（**优先于** ``instruction`` 关键词推断），
+          非法值一律丢弃（白名单外不发）。
+        - ``sound_effect``：``lofi_telephone`` / ``spacious_echo`` /
+          ``auditorium_echo`` / ``robotic``，写进顶层 ``voice_modify``。
+        - ``intensity``：``voice_modify.intensity``（-100~100）。
+        - ``pitch``：``voice_setting.pitch``（-12~12）。
+        - ``pronunciation_tones``：``pronunciation_dict.tone`` 词条。
+        - ``text_normalization``：``voice_setting.text_normalization``（数字/符号
+          读法归一），默认开。
+
+        重要：**情绪必须写在 ``voice_setting.emotion``**（t2a_v2 规范），
+        顶层 ``payload["emotion"]`` 会被服务端忽略。
         """
         if not text.strip():
             raise TTSRequestError("待合成文本为空")
 
         effective_voice = voice or self._voice
+        voice_setting: dict[str, Any] = {
+            "voice_id": effective_voice,
+            "speed": round(max(0.5, min(2.0, float(speed))), 2),
+            "vol": 1.0,
+            "pitch": _clamp_pitch(pitch),
+            "text_normalization": bool(text_normalization),
+        }
+        effective_emotion = normalize_minimax_emotion(emotion) or _map_emotion(instruction)
+        if effective_emotion:
+            voice_setting["emotion"] = effective_emotion
         payload: dict[str, Any] = {
             "model": self._model,
             "text": text,
             "stream": False,
             "language_boost": "Chinese",
             "output_format": "hex",
-            "voice_setting": {
-                "voice_id": effective_voice,
-                "speed": round(max(0.5, min(2.0, float(speed))), 2),
-                "vol": 1.0,
-                "pitch": 0,
-            },
+            "voice_setting": voice_setting,
             "audio_setting": {
                 "sample_rate": 32000,
                 "bitrate": 128000,
@@ -683,9 +783,24 @@ class MiniMaxTTS:
                 "channel": 1,
             },
         }
-        emotion = _map_emotion(instruction)
-        if emotion:
-            payload["emotion"] = emotion
+
+        # Patch v4.47：voice_modify（声场特效 / 力度）——只有真正需要时才写，
+        # 避免给每次请求塞无用字段。
+        voice_modify: dict[str, Any] = {}
+        effect = normalize_minimax_sound_effect(sound_effect)
+        if effect:
+            voice_modify["sound_effects"] = effect
+        if intensity is not None:
+            clamped_intensity = _clamp_intensity(intensity)
+            if clamped_intensity:
+                voice_modify["intensity"] = clamped_intensity
+        if voice_modify:
+            payload["voice_modify"] = voice_modify
+
+        # Patch v4.47：原生拼音声调词典（保留汉字，只给读音）。
+        tones = [str(item).strip() for item in (pronunciation_tones or []) if str(item).strip()]
+        if tones:
+            payload["pronunciation_dict"] = {"tone": tones}
 
         headers = {
             "Authorization": f"Bearer {self._resolve_key()}",

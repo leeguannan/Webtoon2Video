@@ -98,6 +98,10 @@ class ModelConfig(_StrictModel):
     #: - ``qwen3-tts-flash`` / ``qwen-audio-3.1-tts-plus`` → 百炼；
     #: - ``edge-tts`` → Edge TTS。
     tts: str = "qwen3-tts-flash"
+    #: Patch v4.47：**AI 校正模型**——S4 出稿后按「全集上下文」协同校准
+    #: 情绪 / 声场特效 / 语气停顿 / 音效落位 / 停顿时长 / 运镜张力的云端模型。
+    #: 留空则自动回退使用 ``script`` 模型（兼容单模型部署）。
+    calibrator: str = ""
 
 
 class VideoConfig(_StrictModel):
@@ -237,6 +241,12 @@ class AppConfig(_StrictModel):
     tts: TTSConfig = TTSConfig()
     concurrency: ConcurrencyConfig = ConcurrencyConfig()
     pronunciation_overrides: dict[str, str] = Field(default_factory=dict)
+    #: Patch v4.47：S4 出稿后是否自动跑一遍「AI 导演联动校正」。
+    #:
+    #: 校正只改情绪 / 声场 / 语气停顿 / 音效落位 / 停顿时长 / 运镜，
+    #: **绝不改写 ``narration_text``**；校正失败只打 warning，
+    #: 绝不让 S4 任务报错崩掉。
+    auto_calibrate_after_s4: bool = True
 
     def workspace_root(self) -> Path:
         """工作区根目录（绝对化，``~`` 展开）。"""
@@ -523,6 +533,20 @@ def has_api_key(config: AppConfig | None = None) -> bool:
     """检查 API Key 是否已配置（不抛异常）。"""
     env_name = config.api.api_key_env if config is not None else DEFAULT_API_KEY_ENV
     return bool((os.environ.get(env_name) or "").strip())
+
+
+def resolve_calibrator_model(config: AppConfig | None = None) -> str:
+    """Patch v4.47：解析「AI 校正模型」的实际模型名。
+
+    ``models.calibrator`` 留空时自动回退使用 ``models.script``——
+    兼容单模型部署，用户不填也能跑。
+    """
+    if config is None:
+        return ""
+    calibrator = str(getattr(config.models, "calibrator", "") or "").strip()
+    if calibrator:
+        return calibrator
+    return str(getattr(config.models, "script", "") or "").strip()
 
 
 # ----------------------------------------------------------------------

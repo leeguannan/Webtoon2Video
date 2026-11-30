@@ -15,7 +15,7 @@ import json
 import logging
 import re
 import sys
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -2084,12 +2084,61 @@ def _beat_is_guide_short(beat: Mapping[str, Any]) -> bool:
     return text.endswith(":") or text.endswith("：")
 
 
+#: Patch v4.47：自动分配**允许产出**的运镜（不含竖扫 pan_up / pan_down）。
+MOTION_AUTO_ALLOWED: frozenset[str] = frozenset(
+    {
+        CameraMotion.STATIC.value,
+        CameraMotion.ZOOM_IN.value,
+        CameraMotion.ZOOM_OUT.value,
+        CameraMotion.PAN_LEFT.value,
+        CameraMotion.PAN_RIGHT.value,
+        CameraMotion.SHAKE.value,
+    }
+)
+
+
+def _motion_preference_allowed(
+    candidate: str,
+    *,
+    same_panel: bool,
+    prev_motion: str | None,
+    motion_streak: int,
+    shake_streak: int,
+    max_shake_streak: int,
+    max_dynamic_streak: int,
+) -> bool:
+    """判断「外部指定的运镜」是否满足同图防跳变 / 禁连震 / 动态上限三铁律。
+
+    Patch v4.47：AI 校正模型给出的运镜意图必须过一遍这道安全闸门，
+    违规的运镜会被丢弃、退回状态机自身的判定。
+    """
+    if candidate not in MOTION_AUTO_ALLOWED:
+        # 禁竖扫：pan_up / pan_down 一律不接受。
+        return False
+    static_value = CameraMotion.STATIC.value
+    if candidate == static_value:
+        return True
+    if same_panel and prev_motion and prev_motion != static_value:
+        # 同图连拍第 2 拍必须静。
+        return False
+    if candidate == CameraMotion.SHAKE.value:
+        if prev_motion == CameraMotion.SHAKE.value or shake_streak >= max_shake_streak:
+            # 禁连震。
+            return False
+    if motion_streak >= max_dynamic_streak:
+        # 动态连拍上限。
+        return False
+    return True
+
+
 def apply_auto_motions(
     beats: Sequence[dict[str, Any]],
     *,
     panel_metas: Sequence[PanelMeta] | Mapping[str, PanelMeta] | None = None,
     scenes: Sequence[StoryboardScene] | None = None,
     style_profile: StyleProfileSpec | None = None,
+    preferred_motions: Mapping[str, str] | None = None,
+    locked_motion_ids: Collection[str] | None = None,
 ) -> tuple[list[dict[str, Any]], MotionAssignReport]:
     """按分镜几何 + 情绪自动分配画面运镜（纯函数，不改入参）。
 
@@ -2122,6 +2171,14 @@ def apply_auto_motions(
 
     只改 ``motion`` 字段，``narration_text`` / ``tts_text`` / ``pause_after_ms`` /
     ``voice_override`` 等字段原样保留。
+
+    **Patch v4.47：外部运镜意图（AI 校正模型）也要过这道状态机。**
+
+    * ``preferred_motions``：``beat_id -> 运镜`` 的外部意图（如 AI 校正器的
+      运镜张力建议）。意图只在**不违反三铁律**时生效：禁竖扫、同图连拍第 2 拍
+      静、禁连震、动态连拍上限；违规则退回状态机自身的判定。
+    * ``locked_motion_ids``：人工锁定的 beat —— 保留原值不动，但该值仍参与
+      相邻状态的推导（下一拍的同图 / 连震判定看得到它）。
     """
     metas = _index_panel_metas(panel_metas)
     panel_to_scene = _scene_panel_index(scenes)
@@ -2249,9 +2306,31 @@ def apply_auto_motions(
         else:
             motion = zoom_in_value
 
+        # Patch v4.47：外部运镜意图 / 人工锁定运镜都要过状态机的安全闸门。
+        beat_id = str(beat.get("beat_id") or "")
+        if beat_id and locked_motion_ids and beat_id in locked_motion_ids:
+            kept = str(beat.get("motion") or "")
+            if kept:
+                # 人工锁定：保留原值，并参与相邻状态推导。
+                motion = kept
+        elif preferred_motions:
+            preferred = preferred_motions.get(beat_id)
+            if preferred and _motion_preference_allowed(
+                preferred,
+                same_panel=same_panel,
+                prev_motion=prev_motion,
+                motion_streak=motion_streak,
+                shake_streak=shake_streak,
+                max_shake_streak=max_shake_streak,
+                max_dynamic_streak=max_dynamic_streak,
+            ):
+                motion = preferred
+
         # 规则 E（续）：连续 2 拍同推拉 → 第 3 拍换向，避免一路推到底。
+        # Patch v4.47：人工锁定的运镜不参与换向改写。
         if (
-            motion in push_values
+            not (beat_id and locked_motion_ids and beat_id in locked_motion_ids)
+            and motion in push_values
             and prev_motion in push_values
             and prev_motion == prev_prev_motion
         ):

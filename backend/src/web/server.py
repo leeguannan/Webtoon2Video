@@ -75,6 +75,7 @@ from core.config import (
     merge_series_tts,
     merge_voice_cast,
     recommended_voice_for_tts_model,
+    resolve_calibrator_model,
     resolve_voice_for_tts_model,
 )
 from core.subtitle_render import FONT_CANDIDATES
@@ -206,6 +207,19 @@ VISION_MODEL_OPTIONS: tuple[str, ...] = (
     "qwen3.7-plus",
     "qwen-vl-max",
     "qwen3-vl-plus",
+    "deepseek-v4.1-flash-1017",
+)
+
+#: Patch v4.47：**AI 校正模型**下拉推荐项。
+#:
+#: 校正器要在一屏里读完「前后各 2 句 + 本幕上下文 + 曲库」再一次性给结构化
+#: 建议，对长上下文与指令遵循要求高——所以默认给 ``qwen4-max``，
+#: 留空则回退使用 Stage 4 的脚本模型（兼容单模型部署）。
+CALIBRATOR_MODEL_OPTIONS: tuple[str, ...] = (
+    "qwen4-max",
+    "qwen3.8-max",
+    "qwen3.7-plus",
+    "qwen-plus",
     "deepseek-v4.1-flash-1017",
 )
 
@@ -465,6 +479,17 @@ class StoryboardGenerateRequest(BaseModel):
     mode: str = "phase1_only"
 
 
+class CalibrateRequest(BaseModel):
+    """``POST /api/episodes/{ep_id}/calibrate`` 请求体（Patch v4.47）。"""
+
+    #: 只校正这些字段；缺省 = 全部 6 项。
+    fields: list[str] | None = None
+    #: 是否尊重人工锁定（``manual_locks``）。默认尊重。
+    respect_locks: bool = True
+    #: 临时指定校正模型；缺省用配置的「AI 校正模型」（再缺省沿用脚本模型）。
+    model: str | None = None
+
+
 #: 镜头组重生成支持的任务模式。
 STORYBOARD_MODES: frozenset[str] = frozenset({"phase1_only", "full_video"})
 
@@ -689,11 +714,29 @@ PRESERVED_BEAT_FIELDS: tuple[str, ...] = (
     "sfx_position",
     # Patch v4.43：AI 音效建议（前端未回传时继承旧值；显式传 [] = 清空建议）
     "sfx_suggestions",
+    # Patch v4.47：全参数表现力（情绪 / 情绪来源 / 声场 / 力度 / 音高 / 人工锁定）。
+    # 前端未回传时按 beat_id 从旧剧本继承——AI 校正器写进去的情绪与人工锁定
+    # 绝不能因为前端只提交了字幕和送音文本就被抹掉。
+    "emotion",
+    "emotion_source",
+    "tts_sound_effect",
+    "tts_intensity",
+    "tts_pitch",
+    "manual_locks",
 )
 
 #: 上面这些字段里允许显式置 ``None``（清空）的，其余字段 ``None`` 非法，按「未提供」处理。
 NULLABLE_BEAT_FIELDS: frozenset[str] = frozenset(
-    {"sfx_cue", "speed_override", "scene_id"}
+    {
+        "sfx_cue",
+        "speed_override",
+        "scene_id",
+        # Patch v4.47：情绪 / 声场 / 力度 / 音高都允许清空（回到「不干预」）。
+        "emotion",
+        "tts_sound_effect",
+        "tts_intensity",
+        "tts_pitch",
+    }
 )
 
 _MISSING = object()
@@ -783,6 +826,10 @@ def _merge_script_beats(
                     value is None and field not in NULLABLE_BEAT_FIELDS
                 ):
                     raw[field] = getattr(old, field)
+        # Patch v4.47：情绪被显式清空时，来源标签必须一起回到「自动」——
+        # 否则会留下「无情绪但来源标着 llm」的矛盾状态。
+        if raw.get("emotion") is None:
+            raw["emotion_source"] = "auto"
         merged.append(ScriptBeat.model_validate(raw))
     return merged
 
@@ -1299,6 +1346,8 @@ class ConfigUpdateRequest(BaseModel):
     bailianBaseUrl: str | None = None
     visionModel: str | None = None
     scriptModel: str | None = None
+    #: Patch v4.47：AI 校正模型（留空则回退 Stage 4 的脚本模型）。
+    calibratorModel: str | None = None
     #: Patch v3.3 Patch 15：Stage 4A 说书体模型（qwen4-max / qwen3.8-max …）。
     storyModel: str | None = None
     ttsModel: str | None = None
@@ -2790,6 +2839,105 @@ def create_app(
             if str(beat.scene_id or "") == str(scene_id)
         ]
         return {"beats": scene_beats, "report": report}
+
+    @app.post("/api/episodes/{episode_id}/calibrate")
+    async def calibrate_episode(
+        episode_id: str, payload: CalibrateRequest | None = None
+    ) -> dict[str, Any]:
+        """AI 一键校正（Patch v4.47）。
+
+        把当前话交给「AI 校正模型」做一次**统一上下文精修**：情绪 / 声场 /
+        语气停顿 / 句中音效 / 留白 / 运镜一次过完。
+
+        * 模型只给建议，**所有写回都要过安全收敛**（见
+          :mod:`stages.s4b_calibrator`）：字幕正文零修改、人工锁定不覆盖、
+          运镜过状态机闸门、音效密度有上限、留白钳位；
+        * 写回 ``04_script/script.json`` 与 ``script_readable.md``；
+        * 音频清单与 S5/S6 **不触发**（配音需从 S5 重跑）。
+        """
+        body = payload or CalibrateRequest()
+        located = view.find_episode(episode_id)
+        if located is None:
+            raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
+        series_id, episode_no = located
+        episode_dir = view.episode_dir(series_id, episode_no)
+        script_dir = episode_dir / "04_script"
+        script_path = script_dir / "script.json"
+        if not script_path.is_file():
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 4 剧本")
+
+        script = load_model(NarrationScript, script_path)
+        series_config = load_series_config(view.registry.series_dir(series_id))
+        profile = resolve_series_style_profile(series_config)
+        scenes = []
+        try:
+            from stages import s3b_scenes
+
+            storyboard = s3b_scenes.load_storyboard(
+                s3b_scenes.storyboard_path_for(episode_dir)
+            )
+            if storyboard is not None:
+                scenes = list(storyboard.scenes)
+        except Exception as exc:  # noqa: BLE001 - 缺编排不影响校正
+            print(
+                f"[server] 读镜头编排失败，校正将不带幕信息：{exc}",
+                file=sys.stderr,
+            )
+
+        panel_metas = []
+        try:
+            from stages.s4_scriptwriter import load_episode_panel_metas
+
+            panel_metas = load_episode_panel_metas(episode_dir)
+        except Exception as exc:  # noqa: BLE001 - 缺分镜尺寸不影响校正
+            print(
+                f"[server] 读分镜尺寸失败，校正将不带宽格信息：{exc}",
+                file=sys.stderr,
+            )
+
+        client = None
+        model = ""
+        try:
+            from providers.llm_bailian import BailianClient
+
+            client = BailianClient(config=app.state.config)
+            model = str(body.model or "").strip() or resolve_calibrator_model(
+                app.state.config
+            )
+        except Exception as exc:  # noqa: BLE001 - 没有 LLM 就直接拒绝
+            raise HTTPException(
+                status_code=503, detail=f"AI 校正模型不可用：{exc}"
+            ) from exc
+
+        from stages.s4b_calibrator import calibrate_episode_script
+        from stages.s4_scriptwriter import render_readable_script
+
+        beats, report = await calibrate_episode_script(
+            client,
+            model=model,
+            beats=[beat.model_dump() for beat in script.beats],
+            scenes=scenes,
+            panel_metas=panel_metas,
+            style_profile=profile,
+            fields=body.fields,
+            respect_locks=body.respect_locks,
+        )
+        try:
+            updated = NarrationScript.model_validate(
+                {**script.model_dump(), "beats": [dict(b) for b in beats]}
+            )
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"AI 校正产出非法剧本：{exc}"
+            ) from exc
+        save_model(updated, script_path)
+        (script_dir / "script_readable.md").write_text(
+            render_readable_script(updated), encoding="utf-8"
+        )
+        return {
+            "script": updated.model_dump(),
+            "report": report.to_dict(),
+        }
 
     # ---- Patch v4.5：作品级封页写字 + 双结尾图片包 ----
     @app.get("/api/series/{series_id}/branding")
@@ -4349,6 +4497,10 @@ def create_app(
             models["vision"] = payload.visionModel
         if payload.scriptModel:
             models["script"] = payload.scriptModel
+        if payload.calibratorModel is not None:
+            # Patch v4.47：AI 校正模型。留空字符串 = 显式「沿用脚本模型」，
+            # 所以这里用 ``is not None`` 而不是真值判断。
+            models["calibrator"] = payload.calibratorModel
         if payload.storyModel:
             # Patch v3.3 Patch 15：4A 故事模型可在 Web 端切换（留空则回退 script）。
             models["story_model"] = payload.storyModel
@@ -4470,6 +4622,9 @@ def _config_payload(config: AppConfig) -> dict[str, Any]:
         "storyModel": config.models.story_model,
         "storyModelOptions": list(STORY_MODEL_OPTIONS),
         "scriptModelOptions": list(SCRIPT_MODEL_OPTIONS),
+        # Patch v4.47：AI 校正模型（留空 = 沿用脚本模型）。
+        "calibratorModel": config.models.calibrator,
+        "calibratorModelOptions": list(CALIBRATOR_MODEL_OPTIONS),
         "ttsModel": config.models.tts,
         # Patch v3.4 Patch 16：TTS 模型下拉（百炼 / MiniMax / Edge）。
         "ttsModelOptions": list(TTS_MODEL_OPTIONS),

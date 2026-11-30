@@ -484,6 +484,11 @@ def test_t2s_converter_prefers_tw2sp_and_falls_back(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(normalize_module, "_T2S_CONFIGS", ("tw2sp", "t2s"), raising=False)
     monkeypatch.setattr(normalize_module, "_T2S_CONVERTER", None, raising=False)
+    # 转换器是「一次性惰性初始化」的全局状态：这里把它复位成未初始化，
+    # 否则 monkeypatch 还原后会出现「_T2S_READY=True 但 _T2S_CONVERTER=None」，
+    # 让同一进程里后续用例永久降级为「不转换」（繁体名比对会误报）。
+    monkeypatch.setattr(normalize_module, "_T2S_READY", False, raising=False)
+    monkeypatch.setattr(normalize_module, "_T2S_ACTIVE_CONFIG", None, raising=False)
 
     text = "那時候因為距離事件發生已經過了一段時間。[sfx:heart_thump]"
     simplified = to_simplified_chinese(text)

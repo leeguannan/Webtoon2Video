@@ -81,6 +81,49 @@ export interface BeatVoiceAssignment {
   role_speed?: number;
 }
 
+// ---------------------------------------------------------------------------
+// Patch v4.47：AI 校正（emotion / 声场 / 强度 / 音高 / 锁字段）
+// ---------------------------------------------------------------------------
+/**
+ * MiniMax TTS 支持的情绪枚举（Patch v4.47）。
+ *
+ * - `fluent`：平铺直叙（默认叙述口吻）；
+ * - 其余为带情绪色彩的发声方式。
+ */
+export type MiniMaxEmotion =
+  | 'happy'
+  | 'sad'
+  | 'angry'
+  | 'fearful'
+  | 'disgusted'
+  | 'surprised'
+  | 'calm'
+  | 'fluent';
+
+/**
+ * MiniMax TTS 支持的声场效果（Patch v4.47）。
+ *
+ * null 表示不干预（正常声场）。
+ */
+export type MiniMaxVoiceEffect =
+  | 'lofi_telephone'
+  | 'spacious_echo'
+  | 'auditorium_echo'
+  | 'robotic';
+
+/**
+ * AI 校正可干预的字段集合（Patch v4.47）。
+ *
+ * 同时也是「人工锁定字段」`manual_locks` 的取值域。
+ */
+export type CalibrationField =
+  | 'emotion'
+  | 'voice_effect'
+  | 'tts_text'
+  | 'sfx'
+  | 'pause_after_ms'
+  | 'motion';
+
 export interface ScriptBeat {
   beat_id: string;
   narration_text: string;
@@ -110,6 +153,18 @@ export interface ScriptBeat {
   sfx_position?: SfxPosition;
   /** Patch v4.43：本句的音效建议（模型给的 + 后端上下文规则补的）。 */
   sfx_suggestions?: SfxSuggestion[];
+  /** Patch v4.47：AI 校正后的情绪（null / 缺省 = 不干预）。 */
+  emotion?: MiniMaxEmotion | null;
+  /** Patch v4.47：情绪来源（auto = 规则推断 / llm = 模型校正 / manual = 人工指定）。 */
+  emotion_source?: 'auto' | 'llm' | 'manual';
+  /** Patch v4.47：AI 校正后的声场效果（null / 缺省 = 正常声场）。 */
+  tts_sound_effect?: MiniMaxVoiceEffect | null;
+  /** Patch v4.47：AI 校正后的情绪强度（-100~100；null / 缺省 = 不干预）。 */
+  tts_intensity?: number | null;
+  /** Patch v4.47：AI 校正后的音高（-12~12；null / 缺省 = 不干预）。 */
+  tts_pitch?: number | null;
+  /** Patch v4.47：人工锁定字段（校正时保留原值，不被模型覆盖；去重保序）。 */
+  manual_locks?: CalibrationField[];
 }
 
 // ---------------------------------------------------------------------------
@@ -572,6 +627,10 @@ export interface StudioConfig {
   storyModel?: string;
   storyModelOptions?: string[];
   scriptModelOptions?: string[];
+  /** Patch v4.47：AI 校正模型（空串 = 沿用脚本模型）。 */
+  calibratorModel?: string;
+  /** Patch v4.47：AI 校正模型候选清单（后端下发）。 */
+  calibratorModelOptions?: string[];
   ttsModel: string;
   ttsVoice: string;
   /** Patch v3.4 Patch 16：TTS 模型下拉（百炼 / MiniMax / Edge）。 */
@@ -590,6 +649,37 @@ export interface PronunciationRule {
   source: string;
   replacement: string;
   note: string;
+}
+
+// ---------------------------------------------------------------------------
+// Patch v4.47：AI 校正（POST /api/episodes/{id}/calibrate）
+// ---------------------------------------------------------------------------
+/**
+ * 一次 AI 校正的执行报告（与后端 CalibrateReport 对齐）。
+ */
+export interface CalibrateReport {
+  /** 被校正过的 beat id 列表。 */
+  updated_beats: string[];
+  /** 各字段被改写的条数（缺省字段视为 0）。 */
+  field_counts: Partial<Record<CalibrationField, number>>;
+  /** 新插入的音效条数。 */
+  sfx_inserted: number;
+  /** 因人工锁定而跳过的字段条数。 */
+  skipped_locked: number;
+  /** 实际使用的校正模型（空 = 回退脚本模型）。 */
+  model: string;
+  /** 分批校正的批次数。 */
+  batches: number;
+}
+
+/**
+ * POST /api/episodes/{id}/calibrate 的完整响应。
+ */
+export interface CalibrateResponse {
+  /** 校正后的完整剧本。 */
+  script: { beats: ScriptBeat[] } & Record<string, unknown>;
+  /** 校正报告。 */
+  report: CalibrateReport;
 }
 
 // ---------------------------------------------------------------------------
