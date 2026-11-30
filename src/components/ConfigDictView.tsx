@@ -377,6 +377,24 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
             当前生效：{calibratorValue || '沿用脚本模型'}
           </p>
 
+          {/* Patch v4.47c：AI 校正时机开关，默认关闭，人工改完稿再在审校台手动触发。 */}
+          <label className="flex items-start gap-2.5 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+            <input
+              type="checkbox"
+              checked={draft.autoCalibrateAfterS4 ?? false}
+              onChange={(e) =>
+                setDraft({ ...draft, autoCalibrateAfterS4: e.target.checked })
+              }
+              className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+            />
+            <span className="text-xs text-slate-700 leading-relaxed">
+              S4 出稿后自动运行 AI 校正
+              <span className="block text-[11px] text-slate-400 mt-0.5">
+                默认关闭：建议先人工调整分镜和台词，再在审校台点「AI 一键校正」，复核确认后才进 Stage 5 配音。
+              </span>
+            </span>
+          </label>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">

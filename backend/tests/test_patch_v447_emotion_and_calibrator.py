@@ -32,6 +32,7 @@ from typing import Any, Sequence
 import httpx
 import pytest
 import respx
+import yaml
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -887,3 +888,42 @@ def test_normalize_script_payload_keeps_optional_performance_fields_none() -> No
     assert beats[5]["tts_intensity"] == -40
     assert beats[5]["tts_pitch"] == 7
     assert isinstance(beats[5]["tts_pitch"], int)
+
+
+# ---------------------------------------------------------------------------
+# 7) Patch v4.47c：S4 出稿后自动校正默认关闭 + 配置开关持久化
+# ---------------------------------------------------------------------------
+def test_auto_calibrate_after_s4_defaults_to_off(tmp_path: Path) -> None:
+    """新工程默认不在 S4 出稿后自动跑 AI 校正（人工先调稿，再手动触发）。"""
+    config = AppConfig(workspace=WorkspaceConfig(root=tmp_path / "ws"))
+    assert config.auto_calibrate_after_s4 is False
+
+
+def test_config_api_persists_auto_calibrate_switch(tmp_path: Path) -> None:
+    """``GET/PUT /api/config`` 能读写 ``autoCalibrateAfterS4`` 并落到 yaml 根键。"""
+    workspace = tmp_path / "ws"
+    config = AppConfig(workspace=WorkspaceConfig(root=workspace))
+    with TestClient(create_app(config)) as client:
+        # 默认回显关闭。
+        assert client.get("/api/config").json()["autoCalibrateAfterS4"] is False
+
+        # 打开：响应与再次 GET 都应回显 True。
+        opened = client.put("/api/config", json={"autoCalibrateAfterS4": True})
+        assert opened.status_code == 200
+        assert opened.json()["autoCalibrateAfterS4"] is True
+        assert client.get("/api/config").json()["autoCalibrateAfterS4"] is True
+
+        # 必须持久化到 config.yaml 的根键（job_runner 直接读这个属性）。
+        on_disk = yaml.safe_load(
+            (workspace / "config.yaml").read_text(encoding="utf-8")
+        )
+        assert on_disk["auto_calibrate_after_s4"] is True
+
+        # 再关回去，确认开关可逆、落盘口径一致。
+        closed = client.put("/api/config", json={"autoCalibrateAfterS4": False})
+        assert closed.status_code == 200
+        assert closed.json()["autoCalibrateAfterS4"] is False
+        on_disk = yaml.safe_load(
+            (workspace / "config.yaml").read_text(encoding="utf-8")
+        )
+        assert on_disk["auto_calibrate_after_s4"] is False

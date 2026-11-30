@@ -1348,6 +1348,8 @@ class ConfigUpdateRequest(BaseModel):
     scriptModel: str | None = None
     #: Patch v4.47：AI 校正模型（留空则回退 Stage 4 的脚本模型）。
     calibratorModel: str | None = None
+    #: Patch v4.47c：S4 出稿后是否自动跑 AI 校正（默认关，人工改完再手动触发）。
+    autoCalibrateAfterS4: bool | None = None
     #: Patch v3.3 Patch 15：Stage 4A 说书体模型（qwen4-max / qwen3.8-max …）。
     storyModel: str | None = None
     ttsModel: str | None = None
@@ -4501,6 +4503,9 @@ def create_app(
             # Patch v4.47：AI 校正模型。留空字符串 = 显式「沿用脚本模型」，
             # 所以这里用 ``is not None`` 而不是真值判断。
             models["calibrator"] = payload.calibratorModel
+        if payload.autoCalibrateAfterS4 is not None:
+            # Patch v4.47c：S4 出稿后自动校正开关，落在 config.yaml 根键。
+            data["auto_calibrate_after_s4"] = bool(payload.autoCalibrateAfterS4)
         if payload.storyModel:
             # Patch v3.3 Patch 15：4A 故事模型可在 Web 端切换（留空则回退 script）。
             models["story_model"] = payload.storyModel
@@ -4625,6 +4630,8 @@ def _config_payload(config: AppConfig) -> dict[str, Any]:
         # Patch v4.47：AI 校正模型（留空 = 沿用脚本模型）。
         "calibratorModel": config.models.calibrator,
         "calibratorModelOptions": list(CALIBRATOR_MODEL_OPTIONS),
+        # Patch v4.47c：S4 出稿后是否自动跑 AI 校正（默认关）。
+        "autoCalibrateAfterS4": config.auto_calibrate_after_s4,
         "ttsModel": config.models.tts,
         # Patch v3.4 Patch 16：TTS 模型下拉（百炼 / MiniMax / Edge）。
         "ttsModelOptions": list(TTS_MODEL_OPTIONS),

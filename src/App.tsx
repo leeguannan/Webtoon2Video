@@ -126,6 +126,8 @@ const FALLBACK_CONFIG: StudioConfig = {
     'qwen-plus',
     'deepseek-v4.1-flash-1017',
   ],
+  /** Patch v4.47c：S4 出稿后默认不自动校正，先人工改稿再手动触发。 */
+  autoCalibrateAfterS4: false,
   ttsModel: '',
   ttsVoice: 'Cherry',
   maxImageLongEdge: 1280,
@@ -189,6 +191,8 @@ type RawConfig = {
   /** Patch v4.47：AI 校正模型（空串 = 沿用脚本模型）与候选清单。 */
   calibratorModel?: string;
   calibratorModelOptions?: string[];
+  /** Patch v4.47c：S4 出稿后自动运行 AI 校正（后端默认 false）。 */
+  autoCalibrateAfterS4?: boolean;
   ttsModel: string;
   ttsVoice: string;
   /** Patch v3.4 Patch 16：TTS 模型候选 + 两套供应商的音色清单（供下拉与试听）。 */
@@ -370,6 +374,8 @@ function toStudioConfig(raw: RawConfig): StudioConfig {
     scriptModelOptions: raw.scriptModelOptions,
     calibratorModel: raw.calibratorModel ?? '',
     calibratorModelOptions: raw.calibratorModelOptions,
+    // Patch v4.47c：后端未回显时按默认关闭处理。
+    autoCalibrateAfterS4: raw.autoCalibrateAfterS4 ?? false,
     ttsModel: raw.ttsModel,
     ttsVoice: raw.ttsVoice,
     ttsModelOptions: raw.ttsModelOptions,
@@ -1557,6 +1563,8 @@ export default function App() {
           storyModel: next.storyModel,
           /** Patch v4.47：AI 校正模型（空串 = 沿用脚本模型）。 */
           calibratorModel: next.calibratorModel ?? '',
+          /** Patch v4.47c：S4 出稿后自动校正开关。 */
+          autoCalibrateAfterS4: next.autoCalibrateAfterS4 ?? false,
           ttsModel: next.ttsModel,
           ttsVoice: next.ttsVoice,
           maxImageLongEdge: next.maxImageLongEdge,

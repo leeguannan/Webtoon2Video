@@ -246,7 +246,11 @@ class AppConfig(_StrictModel):
     #: 校正只改情绪 / 声场 / 语气停顿 / 音效落位 / 停顿时长 / 运镜，
     #: **绝不改写 ``narration_text``**；校正失败只打 warning，
     #: 绝不让 S4 任务报错崩掉。
-    auto_calibrate_after_s4: bool = True
+    #:
+    #: Patch v4.47c：默认改为 ``False`` —— S4 出稿保持纯净原始剧本，
+    #: 先让人工调整分镜与台词，再在审校台手动点「AI 一键校正」，
+    #: 复核确认后才进 Stage 5 配音；需要旧行为时在系统配置页打开开关。
+    auto_calibrate_after_s4: bool = False
 
     def workspace_root(self) -> Path:
         """工作区根目录（绝对化，``~`` 展开）。"""

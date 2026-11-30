@@ -631,6 +631,8 @@ export interface StudioConfig {
   calibratorModel?: string;
   /** Patch v4.47：AI 校正模型候选清单（后端下发）。 */
   calibratorModelOptions?: string[];
+  /** Patch v4.47c：S4 出稿后自动运行 AI 校正（默认 false：先人工改稿再手动校正）。 */
+  autoCalibrateAfterS4?: boolean;
   ttsModel: string;
   ttsVoice: string;
   /** Patch v3.4 Patch 16：TTS 模型下拉（百炼 / MiniMax / Edge）。 */

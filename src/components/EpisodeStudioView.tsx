@@ -3306,100 +3306,6 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const [calibrateRerunStage, setCalibrateRerunStage] = useState<StageId | null>(null);
 
   /**
-   * Patch v4.47：跑一次 AI 一键校正。
-   *
-   * 后端写回 ``04_script/script.json``，这里用返回的剧本**原地刷新**审核台，
-   * 不另起草稿、不影响其它交互；配音仍走既有「保存并重配」流程。
-   *
-   * 两道保护与既有「自动节奏留白 / 自动分配动效」一致：
-   * 1. 本地有未保存草稿时先拒绝 —— 后端是按**已落盘**的剧本改写的，
-   *    直接跑会把这批草稿覆盖掉；
-   * 2. 校正动了停顿 / 运镜 / 音效 → 置 needsTimelineRebuild，重跑时自动从 S6 起。
-   */
-  const handleRunCalibrate = useCallback(async () => {
-    if (calibrateBusy) return;
-    if (tableDirtyRef.current || pendingRef.current !== null) {
-      const hint =
-        '本地还有未保存的解说稿改动，请先保存后再执行 AI 一键校正（校正按后端已落盘的剧本改写，会覆盖未保存内容）。';
-      setCalibrateNotice(hint);
-      setSaveHint(hint);
-      return;
-    }
-    setCalibrateBusy(true);
-    setCalibrateNotice('');
-    setCalibrateSummary('');
-    setCalibrateRerunStage(null);
-    try {
-      const response = await calibrateEpisode(episode.episode_id, {
-        fields: calibrateFields,
-        respect_locks: calibrateRespectLocks,
-        // 留空 = 后端沿用配置里的校正模型（config.calibratorModel 为空时回落脚本模型）。
-        model: '',
-      });
-      const beats = (response.script?.beats ?? []) as ScriptBeat[];
-      if (beats.length > 0) {
-        draftBeatsRef.current = beats;
-        setDraftBeats(beats);
-      }
-      const report = response.report;
-      const updated = report.updated_beats?.length ?? 0;
-      const locked = report.skipped_locked ?? 0;
-      const counts = report.field_counts ?? {};
-      const sfxInserted = report.sfx_inserted ?? 0;
-      // 停顿 / 运镜 / 音效由 S6 排时间轴、S7 取素材 → 改过就必须重建时间轴。
-      const timelineTouched =
-        (counts.pause_after_ms ?? 0) > 0 ||
-        (counts.motion ?? 0) > 0 ||
-        (counts.sfx ?? 0) > 0;
-      // 情绪 / 声场 / 送音由 S5 配音生效 → 改过就要提醒重跑配音。
-      const voiceTouched =
-        (counts.emotion ?? 0) > 0 ||
-        (counts.voice_effect ?? 0) > 0 ||
-        (counts.tts_text ?? 0) > 0;
-      if (timelineTouched) {
-        setNeedsTimelineRebuild(true);
-      }
-      // Patch v4.47b：按改动类型决定结果条的重跑起点——
-      // 碰了配音相关字段就从 S5 重跑（否则新情绪 / 声场不会进成片）；
-      // 只碰时间轴字段则从 S6 重跑，0 TTS 费用；都没碰就不显示按钮。
-      if (voiceTouched) {
-        setCalibrateRerunStage('s5_tts');
-      } else if (timelineTouched) {
-        setCalibrateRerunStage('s6_timeline');
-      } else {
-        setCalibrateRerunStage(null);
-      }
-      const detail =
-        `校正完成：${updated} 句被调整，新增句中音效 ${sfxInserted} 个` +
-        (locked > 0 ? `，跳过人工锁定 ${locked} 处` : '');
-      setCalibrateNotice(detail);
-      setCalibrateSummary(
-        `AI 一键校正完成：${updated} 句被调整，新增句中音效 ${sfxInserted} 个` +
-          (locked > 0 ? `，跳过人工锁定 ${locked} 处` : '') +
-          '。已更新，建议重跑配音/合成（情绪 / 声场 / 送音的改动要重跑 Stage 5 配音才生效；停顿 / 运镜 / 音效要重跑 Stage 6 时间轴）。'
-      );
-      if (voiceTouched) {
-        // 走既有「需要重跑 S5/S6」横幅机制（pendingRerunChoice），不另起横幅体系。
-        setRerunNotice(
-          'AI 校正改动了情绪 / 声场 / 送音，重跑成片前请先从 Stage 5 重跑配音。'
-        );
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setCalibrateNotice(`校正失败：${message}`);
-      setSaveHint(`AI 一键校正失败：${message}`);
-    } finally {
-      setCalibrateBusy(false);
-    }
-  }, [
-    calibrateBusy,
-    calibrateFields,
-    calibrateRespectLocks,
-    episode.episode_id,
-    setNeedsTimelineRebuild,
-  ]);
-
-  /**
    * Patch v4.45：全话多音字命中概览。
    *
    * 与行内的 resolveSpokenText 同一口径（送音文本按同一套全局规则替换），
@@ -4240,6 +4146,147 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       runStageRerun,
     ]
   );
+
+  /**
+   * Patch v4.47：真正发起 AI 一键校正请求并把结果原地刷回审核台。
+   *
+   * 后端写回 ``04_script/script.json``，这里用返回的剧本**原地刷新**审核台，
+   * 不另起草稿、不影响其它交互；配音仍走既有「保存并重配」流程。
+   *
+   * 校正动了停顿 / 运镜 / 音效 → 置 needsTimelineRebuild，重跑时自动从 S6 起。
+   */
+  const runCalibrationRequest = useCallback(async () => {
+    setCalibrateBusy(true);
+    setCalibrateNotice('');
+    setCalibrateSummary('');
+    setCalibrateRerunStage(null);
+    try {
+      const response = await calibrateEpisode(episode.episode_id, {
+        fields: calibrateFields,
+        respect_locks: calibrateRespectLocks,
+        // 留空 = 后端沿用配置里的校正模型（config.calibratorModel 为空时回落脚本模型）。
+        model: '',
+      });
+      const beats = (response.script?.beats ?? []) as ScriptBeat[];
+      if (beats.length > 0) {
+        draftBeatsRef.current = beats;
+        setDraftBeats(beats);
+      }
+      const report = response.report;
+      const updated = report.updated_beats?.length ?? 0;
+      const locked = report.skipped_locked ?? 0;
+      const counts = report.field_counts ?? {};
+      const sfxInserted = report.sfx_inserted ?? 0;
+      // 停顿 / 运镜 / 音效由 S6 排时间轴、S7 取素材 → 改过就必须重建时间轴。
+      const timelineTouched =
+        (counts.pause_after_ms ?? 0) > 0 ||
+        (counts.motion ?? 0) > 0 ||
+        (counts.sfx ?? 0) > 0;
+      // 情绪 / 声场 / 送音由 S5 配音生效 → 改过就要提醒重跑配音。
+      const voiceTouched =
+        (counts.emotion ?? 0) > 0 ||
+        (counts.voice_effect ?? 0) > 0 ||
+        (counts.tts_text ?? 0) > 0;
+      if (timelineTouched) {
+        setNeedsTimelineRebuild(true);
+      }
+      // Patch v4.47b：按改动类型决定结果条的重跑起点——
+      // 碰了配音相关字段就从 S5 重跑（否则新情绪 / 声场不会进成片）；
+      // 只碰时间轴字段则从 S6 重跑，0 TTS 费用；都没碰就不显示按钮。
+      if (voiceTouched) {
+        setCalibrateRerunStage('s5_tts');
+      } else if (timelineTouched) {
+        setCalibrateRerunStage('s6_timeline');
+      } else {
+        setCalibrateRerunStage(null);
+      }
+      const detail =
+        `校正完成：${updated} 句被调整，新增句中音效 ${sfxInserted} 个` +
+        (locked > 0 ? `，跳过人工锁定 ${locked} 处` : '');
+      setCalibrateNotice(detail);
+      // Patch v4.47c：明确「先人工复核微调，再手动进 Stage 5 配音」的工作流顺序。
+      setCalibrateSummary(
+        `AI 校正已完成：${updated} 句被调整，新增句中音效 ${sfxInserted} 个` +
+          (locked > 0 ? `，跳过人工锁定 ${locked} 处` : '') +
+          '。请在表格中复核微调后，再点击按钮进入 Stage 5 配音' +
+          '（情绪 / 声场 / 送音的改动要重跑 Stage 5 才生效；停顿 / 运镜 / 音效要重跑 Stage 6 时间轴）。'
+      );
+      if (voiceTouched) {
+        // 走既有「需要重跑 S5/S6」横幅机制（pendingRerunChoice），不另起横幅体系。
+        setRerunNotice(
+          'AI 校正改动了情绪 / 声场 / 送音，重跑成片前请先从 Stage 5 重跑配音。'
+        );
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setCalibrateNotice(`校正失败：${message}`);
+      setSaveHint(`AI 一键校正失败：${message}`);
+    } finally {
+      setCalibrateBusy(false);
+    }
+  }, [
+    calibrateFields,
+    calibrateRespectLocks,
+    episode.episode_id,
+    setNeedsTimelineRebuild,
+  ]);
+
+  /**
+   * Patch v4.47：跑一次 AI 一键校正。
+   *
+   * Patch v4.47c 工作流调整：S4 出稿默认不再自动校正，人工改完分镜与台词后
+   * 在这里手动触发。若本地还有未保存草稿，**先校验并自动落盘，再无缝继续校正**，
+   * 不再要求用户多点一次保存（后端按已落盘剧本改写，先存才能保证不丢草稿）。
+   *
+   * 保护与 ``handleStageRerunClick`` 的自动落盘同口径：
+   * 1. 任一分句 ``narration_text`` 不足 2 字 → 拦截提示（后端会拒收整批）；
+   * 2. 角色名写法告警 → 弹既有确认框，用户确认后接着校正；
+   * 3. 落盘失败 → 中止校正，草稿原样保留在本地；
+   * 4. 校正动了停顿 / 运镜 / 音效 → 置 needsTimelineRebuild，重跑时自动从 S6 起。
+   */
+  const handleRunCalibrate = useCallback(async () => {
+    if (calibrateBusy) return;
+    if (tableDirtyRef.current || pendingRef.current !== null) {
+      const beats = draftBeatsRef.current;
+      const invalid = beats.find((b) => (b.narration_text ?? '').trim().length < 2);
+      if (invalid) {
+        const hint = `「${invalid.beat_id}」的字幕原文为空或不足 2 字，后端会拒收整批，请先补齐再执行 AI 一键校正。`;
+        setCalibrateNotice(hint);
+        setSaveHint(hint);
+        return;
+      }
+      setSaveHint('');
+      // Patch v4.23：先只读检查角色名写法，有告警就停下来让用户确认，
+      // 确认保存后通过 onDone 无缝接着跑校正。
+      const warnings = await checkCharacters(beats);
+      if (warnings.length > 0) {
+        // Patch v4.25：每次弹窗都从「不改档案」开始。
+        setCharSyncChoices({});
+        setCharPrompt({
+          warnings,
+          beats,
+          triggerFromStage5: false,
+          busy: false,
+          onDone: () => {
+            void runCalibrationRequest();
+          },
+        });
+        return;
+      }
+      const ok = await persistBeats(beats, false, false);
+      if (!ok) {
+        const hint = '保存失败：后端拒绝了这次保存，已中止 AI 校正，草稿仍保留在本地。';
+        setCalibrateNotice(hint);
+        return;
+      }
+    }
+    await runCalibrationRequest();
+  }, [
+    calibrateBusy,
+    checkCharacters,
+    persistBeats,
+    runCalibrationRequest,
+  ]);
 
   /** 横幅里的「仍从当前阶段重跑」：放弃重跑配音，继续用旧音频出片。 */
   const handleRerunKeepStage = useCallback(async () => {

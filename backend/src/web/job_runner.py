@@ -773,7 +773,8 @@ class JobRunner:
     ) -> None:
         """S4 之后的自动 AI 校正（Patch v4.47）。
 
-        * 开关：``auto_calibrate_after_s4``（默认开）；
+        * 开关：``auto_calibrate_after_s4``（Patch v4.47c 起默认关，
+          人工先改分镜与台词，再在审校台手动触发校正）；
         * 模型：配置的「AI 校正模型」，缺省沿用脚本模型；
         * **任何异常都只打告警**，S4 的原始剧本原样保留。
         """
