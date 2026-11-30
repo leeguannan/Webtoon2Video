@@ -706,6 +706,34 @@ def coerce_int(
     return number
 
 
+def optional_clamped_int(
+    value: Any,
+    *,
+    low: int,
+    high: int,
+) -> int | None:
+    """Patch v4.47b：表现力数值（力度 / 音高）的可选收敛。
+
+    与 :func:`coerce_int` 的区别：``None`` / 空串 / 布尔 / 不可解析的非数字
+    一律保留 ``None``（语义是「不干预」），只有显式数值才钳位成 ``int``，
+    避免刚出稿的话次因 ``0 != null`` 在前端默认展开表现力面板。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    if isinstance(value, (int, float)):
+        number = int(value)
+    elif isinstance(value, str):
+        try:
+            number = int(float(value.strip()))
+        except ValueError:
+            return None
+    else:
+        return None
+    return max(low, min(high, number))
+
+
 def coerce_float(
     value: Any,
     default: float | None = None,
@@ -1612,8 +1640,11 @@ def normalize_script_payload(
         tts_sound_effect = coerce_str(item.get("tts_sound_effect")).strip().lower()
         if tts_sound_effect not in MINIMAX_SOUND_EFFECTS:
             tts_sound_effect = ""
-        tts_intensity = coerce_int(item.get("tts_intensity"), 0, low=-100, high=100)
-        tts_pitch = coerce_int(item.get("tts_pitch"), 0, low=-12, high=12)
+        # Patch v4.47b：缺省 / 非法值保留 None（不干预），仅显式数值才钳位。
+        tts_intensity = optional_clamped_int(
+            item.get("tts_intensity"), low=-100, high=100
+        )
+        tts_pitch = optional_clamped_int(item.get("tts_pitch"), low=-12, high=12)
         manual_locks: list[str] = []
         for lock in coerce_str_list(item.get("manual_locks")):
             lock = lock.strip().lower()

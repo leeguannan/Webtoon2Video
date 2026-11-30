@@ -3298,6 +3298,12 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const [calibrateNotice, setCalibrateNotice] = useState('');
   /** Patch v4.47：校正完成后的全局提示（走既有 scriptNotices 结果条）。 */
   const [calibrateSummary, setCalibrateSummary] = useState('');
+  /**
+   * Patch v4.47b：校正结果条的重跑起点。
+   * 动过情绪 / 声场 / 送音 → 从 S5 重跑配音；只动停顿 / 运镜 / 音效 → 从 S6 重跑（0 TTS 费用）；
+   * 两者都没动 → null，结果条不渲染重跑按钮。
+   */
+  const [calibrateRerunStage, setCalibrateRerunStage] = useState<StageId | null>(null);
 
   /**
    * Patch v4.47：跑一次 AI 一键校正。
@@ -3322,6 +3328,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     setCalibrateBusy(true);
     setCalibrateNotice('');
     setCalibrateSummary('');
+    setCalibrateRerunStage(null);
     try {
       const response = await calibrateEpisode(episode.episode_id, {
         fields: calibrateFields,
@@ -3351,6 +3358,16 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         (counts.tts_text ?? 0) > 0;
       if (timelineTouched) {
         setNeedsTimelineRebuild(true);
+      }
+      // Patch v4.47b：按改动类型决定结果条的重跑起点——
+      // 碰了配音相关字段就从 S5 重跑（否则新情绪 / 声场不会进成片）；
+      // 只碰时间轴字段则从 S6 重跑，0 TTS 费用；都没碰就不显示按钮。
+      if (voiceTouched) {
+        setCalibrateRerunStage('s5_tts');
+      } else if (timelineTouched) {
+        setCalibrateRerunStage('s6_timeline');
+      } else {
+        setCalibrateRerunStage(null);
       }
       const detail =
         `校正完成：${updated} 句被调整，新增句中音效 ${sfxInserted} 个` +
@@ -5101,19 +5118,37 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       node: (
         <>
           <p>{calibrateSummary}</p>
-          <button
-            type="button"
-            disabled={rerunningStage !== null}
-            onClick={() => void handleStageRerunClick('s6_timeline')}
-            className="mt-1.5 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 rounded hover:bg-emerald-700 transition-colors cursor-pointer disabled:opacity-50"
-          >
-            {rerunningStage === 's6_timeline' ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Film className="w-3.5 h-3.5" />
-            )}
-            立即从 S6 重跑成片（0 TTS 费用）
-          </button>
+          {/* Patch v4.47b：按实际改动类型分流——配音相关改动走 S5（蓝色），仅时间轴改动走 S6（0 TTS 费用），无改动不渲染。 */}
+          {calibrateRerunStage === 's5_tts' && (
+            <button
+              type="button"
+              disabled={rerunningStage !== null}
+              onClick={() => void handleStageRerunClick('s5_tts')}
+              className="mt-1.5 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {rerunningStage === 's5_tts' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5" />
+              )}
+              立即从 S5 重跑配音并出片
+            </button>
+          )}
+          {calibrateRerunStage === 's6_timeline' && (
+            <button
+              type="button"
+              disabled={rerunningStage !== null}
+              onClick={() => void handleStageRerunClick('s6_timeline')}
+              className="mt-1.5 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 rounded hover:bg-emerald-700 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {rerunningStage === 's6_timeline' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Film className="w-3.5 h-3.5" />
+              )}
+              立即从 S6 重跑成片（0 TTS 费用）
+            </button>
+          )}
         </>
       ),
     });

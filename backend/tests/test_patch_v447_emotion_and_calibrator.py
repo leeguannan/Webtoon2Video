@@ -36,9 +36,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from core.config import AppConfig, WorkspaceConfig, resolve_calibrator_model
+from core.normalize import normalize_script_payload
 from core.schemas import (
     EpisodeDigest,
     NarrationScript,
+    PanelMeta,
     ScriptBeat,
     save_model,
 )
@@ -723,3 +725,165 @@ def test_calibrate_endpoint_writes_script_and_returns_report(
 
     saved = json.loads((script_dir / "script.json").read_text(encoding="utf-8"))
     assert saved["beats"][0]["emotion"] == "sad"
+
+
+# ---------------------------------------------------------------------------
+# 6) Patch v4.47b：Code Review 定向修复回归
+# ---------------------------------------------------------------------------
+def test_calibration_falls_back_to_narration_when_tts_text_empty() -> None:
+    """tts_text 缺省时以字幕原文为基准：语气标签与句首音效都落进 tts_text，字幕不动。"""
+    narration = "他推开门，屋里空无一人。"
+    beats = [
+        {
+            "beat_id": "b1",
+            "narration_text": narration,
+            # 真实 S4 剧本常只填 narration_text，tts_text 为 None。
+            "tts_text": None,
+            "speaker_role": "narrator",
+            "target_panel_ids": ["p_001"],
+            "motion": "zoom_in",
+            "scene_id": "s1",
+        }
+    ]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "tts_text": {"insert": [{"after": "推开门", "tag": "(sighs)"}]},
+                # 触发词在句首（position == 0）：v4.47b 起允许句首边缘音效。
+                "sfx": [{"key": "door_open", "anchor": "他"}],
+            },
+        }
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    beat = updated[0]
+    # 字幕原文一个字节都不动。
+    assert beat["narration_text"] == narration
+    tts_text = beat["tts_text"]
+    assert tts_text is not None
+    assert "(sighs)" in tts_text
+    assert "[sfx:door_open]" in tts_text
+    assert tts_text.startswith("[sfx:door_open]")
+    assert report.sfx_inserted == 1
+
+
+def test_render_prompt_uses_real_panel_metas_and_default_sfx_catalog() -> None:
+    """render_calibration_prompt：真实宽格 is_wide=true；sfx_catalog=None 回退生效曲库。"""
+    wide_meta = PanelMeta(
+        panel_id="p_wide",
+        image_path="slices/p_wide.png",
+        width=1200,
+        height=600,
+        aspect_ratio=2.0,
+        source_slice_range=(0, 600),
+        is_tall_panel=False,
+    )
+    beats = [
+        _beat("b1", narration="宽格里两人对峙。", panel_ids=("p_wide",)).model_dump()
+    ]
+    batches = s4b_calibrator.build_calibration_batches(beats)
+    prompt = s4b_calibrator.render_calibration_prompt(
+        batches[0],
+        beats=beats,
+        sfx_catalog=None,
+        panel_metas=[wide_meta],
+    )
+    assert '"is_wide": true' in prompt
+    # 未显式传曲库 → 回退当前生效曲库（内置 40 条，door_open 必在其中）。
+    assert "door_open" in prompt
+
+
+def test_calibrate_episode_script_forwards_panel_metas_to_prompt() -> None:
+    """calibrate_episode_script 必须把 panel_metas 透传进实际发给 LLM 的提示词。"""
+    wide_meta = PanelMeta(
+        panel_id="p_wide",
+        image_path="slices/p_wide.png",
+        width=1200,
+        height=600,
+        aspect_ratio=2.0,
+        source_slice_range=(0, 600),
+        is_tall_panel=False,
+    )
+    beats = [
+        _beat("b1", narration="宽格里两人对峙。", panel_ids=("p_wide",)).model_dump()
+    ]
+    llm = FakeLLM([{"beats": []}])
+    asyncio_run(
+        s4b_calibrator.calibrate_episode_script(
+            llm,
+            model="qwen3.7-plus",
+            beats=beats,
+            panel_metas=[wide_meta],
+        )
+    )
+    assert len(llm.calls) == 1
+    prompt_text = llm.calls[0]["messages"][0].content
+    assert '"is_wide": true' in prompt_text
+
+
+def test_emotion_change_allows_motion_rederivation() -> None:
+    """只改情绪、未点名运镜：状态机按新情绪重推，旧运镜偏好不再被保留。"""
+    # model_dump() 会保留枚举成员，而生产链路从 script.json 读回的 motion 永远是
+    # 字符串（json round-trip 后 CameraMotion.STATIC -> "static"），这里显式还原。
+    beats = [
+        _beat(
+            "b1",
+            narration="他垂下眼，声音发沉。",
+            panel_ids=("p_001",),
+            motion="static",
+        ).model_dump(),
+        _beat(
+            "b2",
+            narration="镜头停在空荡的走廊。",
+            panel_ids=("p_002",),
+            motion="static",
+        ).model_dump(),
+    ]
+    for beat in beats:
+        beat["motion"] = "static"
+    decisions = [{"beat_id": "b1", "fields": {"emotion": "sad"}}]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    # b1 情绪变 sad（MOTION_PUSH_EMOTIONS）→ 状态机推 zoom_in，旧 static 不再被保留。
+    assert updated[0]["emotion"] == "sad"
+    assert updated[0]["motion"] == "zoom_in"
+    # b2 未被点名、情绪未变 → 原运镜 static 保留。
+    assert updated[1]["motion"] == "static"
+    assert report.field_counts.get("motion", 0) >= 1
+
+
+def test_normalize_script_payload_keeps_optional_performance_fields_none() -> None:
+    """力度 / 音高：缺省与非法值保留 None，仅显式数值才钳位成 int。"""
+
+    # 相邻重复对白会被 normalize 去重，每条给不同文案与面板。
+    cases = [
+        {},  # 缺省
+        {"tts_intensity": None, "tts_pitch": None},
+        {"tts_intensity": "", "tts_pitch": True},
+        {"tts_intensity": "not-a-number", "tts_pitch": False},
+        {"tts_intensity": 999, "tts_pitch": 99},
+        {"tts_intensity": "-40", "tts_pitch": "7"},
+    ]
+    raw_beats: list[dict[str, Any]] = []
+    for index, extra in enumerate(cases, start=1):
+        beat: dict[str, Any] = {
+            "narration_text": f"他推开门走进屋里第{index}拍",
+            "target_panel_ids": [f"panel_{index:03d}"],
+        }
+        beat.update(extra)
+        raw_beats.append(beat)
+
+    payload = normalize_script_payload(
+        {"beats": raw_beats},
+        episode_id="wt_95_ep_001",
+        episode_no=1,
+    )
+    beats = payload["beats"]
+    assert len(beats) == 6
+    for beat in beats[:4]:
+        assert beat["tts_intensity"] is None
+        assert beat["tts_pitch"] is None
+    assert beats[4]["tts_intensity"] == 100
+    assert beats[4]["tts_pitch"] == 12
+    assert beats[5]["tts_intensity"] == -40
+    assert beats[5]["tts_pitch"] == 7
+    assert isinstance(beats[5]["tts_pitch"], int)

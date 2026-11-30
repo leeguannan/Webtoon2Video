@@ -53,6 +53,7 @@ from core.style_profiles import StyleProfileSpec, get_style_profile
 from providers.llm_base import ChatMessage, LLMClient, parse_json_response
 from stages.s4_scriptwriter import (
     MOTION_AUTO_ALLOWED,
+    _index_panel_metas,
     apply_auto_motions,
     load_prompt_template,
     render_prompt,
@@ -422,13 +423,21 @@ def render_calibration_prompt(
     style_profile: StyleProfileSpec | None = None,
     sfx_catalog: Sequence[Mapping[str, Any]] | None = None,
     fields: Sequence[str] | None = None,
+    panel_metas: Sequence[PanelMeta] | Mapping[str, PanelMeta] | None = None,
+    assets_dir: str | None = None,
 ) -> str:
-    """渲染一个批次的校正提示词。"""
+    """渲染一个批次的校正提示词。
+
+    Patch v4.47b：``panel_metas`` 由调用方透传（与
+    :func:`apply_calibration_decisions` 同源），让提示词里的 ``is_wide``
+    反映真实分镜宽高比；``sfx_catalog`` 为 ``None`` 时回退当前生效曲库，
+    不再把空曲库喂给 ``{{SFX_CATALOG}}``。
+    """
     profile = style_profile if style_profile is not None else get_style_profile(None)
     wanted = [name for name in (fields or CALIBRATION_FIELDS) if name in CALIBRATION_FIELDS]
 
     wide_ratio = float(profile.motion.wide_pan_ratio) if profile else 1.35
-    panel_metas: dict[str, PanelMeta] = {}
+    panel_index = _index_panel_metas(panel_metas)
     payload_beats: list[dict[str, Any]] = []
     for index, is_context in [
         *[(i, False) for i in batch.beat_indices],
@@ -445,11 +454,18 @@ def render_calibration_prompt(
                 "tts_text": str(beat.get("tts_text") or ""),
                 "pause_after_ms": int(beat.get("pause_after_ms") or 0),
                 "motion": str(beat.get("motion") or ""),
-                "is_wide": _is_wide_panel(beat, panel_metas, wide_ratio),
+                "is_wide": _is_wide_panel(beat, panel_index, wide_ratio),
             }
         )
 
-    catalog = list(sfx_catalog or [])[:SFX_CATALOG_LIMIT]
+    # Patch v4.47b：未显式传曲库时回退当前生效曲库（内置 + 自定义），
+    # 与 apply_calibration_decisions 的回退口径保持一致。
+    effective_catalog = (
+        list(sfx_catalog)
+        if sfx_catalog is not None
+        else get_effective_sfx_catalog(assets_dir)
+    )
+    catalog = effective_catalog[:SFX_CATALOG_LIMIT]
     scene = _scene_info(batch.scene_id, scenes, beats, batch.beat_indices)
 
     return render_prompt(
@@ -644,6 +660,8 @@ def apply_calibration_decisions(
     preferred_motions: dict[str, str] = {}
     locked_motion_ids: set[str] = set()
     changed_ids: list[str] = []
+    #: 本轮通道 1 确实改写了情绪的分句 —— 它们的运镜交回状态机按新情绪重推。
+    emotion_updated_ids: set[str] = set()
 
     for decision in decisions:
         beat_id = str(decision.get("beat_id") or "")
@@ -674,6 +692,7 @@ def apply_calibration_decisions(
             if emotion in EMOTION_WHITELIST and beat.get("emotion") != emotion:
                 beat["emotion"] = emotion
                 beat["emotion_source"] = "llm"
+                emotion_updated_ids.add(beat_id)
                 report.field_counts["emotion"] = report.field_counts.get("emotion", 0) + 1
                 changed = True
 
@@ -704,13 +723,15 @@ def apply_calibration_decisions(
 
         # ---- 3) 送音文本（只加标签） ------------------------------------
         if "tts_text" in raw_fields and not _skip("tts_text"):
-            original = str(beat.get("tts_text") or "")
+            # Patch v4.47b：真实 S4 剧本常只填 narration_text、tts_text 为空，
+            # 此时以字幕原文为基准生成送音文本；narration_text 本身绝不可改。
+            original = str(beat.get("tts_text") or beat.get("narration_text") or "")
             updated = _apply_tts_text_proposal(
                 original,
                 raw_fields.get("tts_text"),
                 sfx_locked=respect_locks and "sfx" in locks,
             )
-            if updated is not None and updated != original:
+            if updated is not None and updated != beat.get("tts_text"):
                 beat["tts_text"] = updated
                 report.field_counts["tts_text"] = (
                     report.field_counts.get("tts_text", 0) + 1
@@ -737,9 +758,13 @@ def apply_calibration_decisions(
                         if not fallback or fallback not in catalog_keys:
                             continue
                         key = fallback
-                    text = str(beat.get("tts_text") or "")
+                    # Patch v4.47b：tts_text 缺省时回退字幕原文作为落点基准，
+                    # 插入结果只写回 tts_text，narration_text 保持原样。
+                    text = str(beat.get("tts_text") or beat.get("narration_text") or "")
                     position = text.find(anchor)
-                    if position <= 0:
+                    # 允许句首（position == 0）：s5_tts 原生支持句首边缘音效；
+                    # 语气 / 停顿标签的句首禁令仍由 _apply_tts_text_* 负责。
+                    if position < 0:
                         continue
                     tag = f"[sfx:{key}]"
                     if tag in text:
@@ -786,9 +811,12 @@ def apply_calibration_decisions(
             locked_motion_ids.add(beat_id)
 
     # 未被模型点名的分句：保留原运镜（避免无谓抖动）；情绪被改写的分句交给
-    # 状态机重新推导（情绪 ↔ 运镜联动）。
+    # 状态机重新推导（情绪 ↔ 运镜联动，Patch v4.47b：跳过原运镜保留）。
     for beat_id, beat in by_id.items():
         if beat_id in preferred_motions or beat_id in locked_motion_ids:
+            continue
+        if beat_id in emotion_updated_ids:
+            # 本轮情绪已变：不保留旧运镜偏好，让 apply_auto_motions 按新情绪重推。
             continue
         current = str(beat.get("motion") or "")
         if current in MOTION_AUTO_ALLOWED:
@@ -853,6 +881,8 @@ async def calibrate_episode_script(
             style_profile=style_profile,
             sfx_catalog=sfx_catalog,
             fields=fields,
+            panel_metas=panel_metas,
+            assets_dir=assets_dir,
         )
         try:
             items, used_model = await _request_batch(client, model=model, prompt=prompt)

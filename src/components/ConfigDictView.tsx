@@ -335,7 +335,11 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
               </label>
               <select
                 value={calibratorSelect}
-                onChange={(e) => setCalibratorSelect(e.target.value)}
+                onChange={(e) => {
+                  // Patch v4.47b：选定下拉模型时清空自定义输入，避免旧自定义值静默覆盖。
+                  setCalibratorSelect(e.target.value);
+                  setCalibratorCustom('');
+                }}
                 className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
               >
                 <option value="">（留空：沿用脚本模型）</option>
@@ -354,7 +358,14 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
               <input
                 type="text"
                 value={calibratorCustom}
-                onChange={(e) => setCalibratorCustom(e.target.value)}
+                onChange={(e) => {
+                  // Patch v4.47b：自定义值非空时清空下拉选中，避免两套取值互相静默覆盖；
+                  // 清空自定义输入时保留下拉选择（最终取值回落到下拉）。
+                  setCalibratorCustom(e.target.value);
+                  if (e.target.value.trim()) {
+                    setCalibratorSelect('');
+                  }
+                }}
                 placeholder="留空则以上方下拉为准，例如 qwen4-max"
                 className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
               />
