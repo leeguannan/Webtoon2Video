@@ -167,6 +167,13 @@ _MASTER_LRA = 9
 _MASTER_LIMIT = "-1.0dB"
 #: 单条音效限幅（整形阶段，防止爆音）。
 _SFX_LIMIT = "-1.5dB"
+#: Patch v4.46：单次触发的最大可播时长（毫秒）——入库标准化只保证「素材本身
+#: 不超档」，但用户上传 / 旧素材仍可能超长，渲染期再兜一刀。句内内联音效与
+#: 人声同段共存，压得更短（1.5s）；整句 beat 触发给 2.4s（与 loop_cue 档对齐）。
+_SFX_MAX_PLAY_INLINE_MS = 1500
+_SFX_MAX_PLAY_BEAT_MS = 2400
+#: 超长音效被裁断时的尾部淡出长度（秒）：硬切会「咔」一声。
+_SFX_PLAY_FADE_OUT_S = 0.180
 #: 双源侧链闪避：触发轨里音效额外抬升量（dB），让强音效也能压住 BGM。
 _DUCK_TRIGGER_SFX_BOOST_DB = 3.0
 #: 双源侧链闪避参数（比旧 _SIDECHAIN_* 略快略狠，因为触发源含音效）。
@@ -1744,7 +1751,7 @@ def _prepare_audio(
         )
 
     # ---- 音效轨（Patch v3.1 Patch 11 B4）----
-    sfx_inputs: list[tuple[Path, int, float]] = []
+    sfx_inputs: list[tuple[Path, int, float, str]] = []
     if enable_sfx:
         for event in sfx_events or []:
             key = str(getattr(event, "sfx_key", "") or "").strip()
@@ -1754,6 +1761,7 @@ def _prepare_audio(
             if asset is None:
                 print(f"[s7] 警告：找不到音效素材 {key!r}，该音效跳过")
                 continue
+            source = str(getattr(event, "source", "beat") or "beat")
             gain = sfx_gain_db
             event_gain = getattr(event, "gain_db", None)
             if (
@@ -1762,7 +1770,7 @@ def _prepare_audio(
             ):
                 # 事件显式给了不同于 schema 默认值的音量就用它，否则以渲染配置为准。
                 gain = float(event_gain)
-            elif str(getattr(event, "source", "beat") or "beat") == "inline":
+            elif source == "inline":
                 # Patch v4.41：句内内联音效降一档——它和人声同段共存。
                 gain = inline_sfx_gain_db
             sfx_inputs.append(
@@ -1770,6 +1778,7 @@ def _prepare_audio(
                     asset,
                     max(0, int(getattr(event, "start_ms", 0) or 0)) + audio_offset_ms,
                     float(gain),
+                    source,
                 )
             )
 
@@ -1799,7 +1808,7 @@ def _prepare_audio(
             # -stream_loop -1 让短 BGM 循环铺满整条片，末尾由 atrim 精确截断。
             args += ["-stream_loop", "-1", "-i", str(bgm_path)]
     sfx_base = len(usable) + (1 if bgm_path is not None else 0)
-    for path, _start, _gain in sfx_inputs:
+    for path, _start, _gain, _source in sfx_inputs:
         args += ["-i", str(path)]
 
     chains: list[str] = []
@@ -1853,7 +1862,7 @@ def _prepare_audio(
 
     sfx_labels: list[str] = []
     lufs_cache: dict[str, float | None] = {}
-    for offset, (path, start, gain) in enumerate(sfx_inputs):
+    for offset, (path, start, gain, source) in enumerate(sfx_inputs):
         # Patch v4.37：SFX 整形链改成「先量有效响度 → 校准 → 叠加配置增益
         # → 淡入保护 → 限幅防爆音 → 最后才 adelay 对齐事件时间点」。
         #
@@ -1883,6 +1892,19 @@ def _prepare_audio(
         if material_ms > 20:
             # 5ms 淡入：去掉数字采样首帧的咔哒声。
             chain += "afade=t=in:st=0:d=0.005,"
+        # Patch v4.46：单次触发时长护栏——超长素材（旧库里的整段录音 /
+        # 用户上传的环境音）在限幅之前先裁断并加尾淡出，避免一个音效播穿
+        # 后面好几句台词、把 BGM 和人声一起压住。
+        max_play_ms = (
+            _SFX_MAX_PLAY_INLINE_MS if source == "inline" else _SFX_MAX_PLAY_BEAT_MS
+        )
+        if material_ms > max_play_ms:
+            trim_s = max_play_ms / 1000.0
+            fade_s = min(_SFX_PLAY_FADE_OUT_S, trim_s * 0.5)
+            chain += (
+                f"atrim=0:{trim_s:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=out:st={max(0.0, trim_s - fade_s):.3f}:d={fade_s:.3f},"
+            )
         chain += (
             f"alimiter=limit={_SFX_LIMIT}:attack=2:release=40,"
             f"adelay={start}|{start},"

@@ -20,6 +20,8 @@ from utils.tts_tags import (
     strip_minimax_tts_tags,
 )
 
+from core.sfx_normalizer import DEFAULT_ENVELOPE_PROFILE
+
 logger = logging.getLogger(__name__)
 
 # 与 ``core.schemas`` 保持一致的契约取值
@@ -56,6 +58,11 @@ PLOT_THREAD_STATUS: tuple[str, ...] = ("open", "resolved")
 #: ``phone_call`` / ``phone_unavailable``），再加 13 个新类（开门、耳光、
 #: 拳击、刀剑交击、衣料摩擦、轰击、掌声、玻璃碎裂、雷声、钟表滴答、翻页、
 #: 快门、鸣笛）。
+#:
+#: Patch v4.46：本轮再补 16 个漫剧高频刚需槽位（回忆闪回、悬疑升调、真相重击、
+#: 吐槽急停、灵光一现、急促心跳、高跟鞋步、打字连音、碰杯、门锁、翻纸张、
+#: 雨打窗、利刃出鞘、重物砸地、众人惊愕、冷风呼啸）→ 共 **40 个**。旧 24 个
+#: 顺序与语义**一字未动**，旧剧本零失效。
 SFX_CUE_KEYS: tuple[str, ...] = (
     "heart_thump",
     "door_slam",
@@ -81,6 +88,23 @@ SFX_CUE_KEYS: tuple[str, ...] = (
     "phone_unavailable",
     "camera_shutter",
     "car_horn",
+    # ---- Patch v4.46 扩充 ----
+    "flashback_chime",
+    "tension_riser",
+    "deep_impact",
+    "record_scratch",
+    "sparkle_ding",
+    "heartbeat_fast",
+    "heel_footstep",
+    "typing_msg",
+    "cup_clink",
+    "door_lock",
+    "paper_rustle",
+    "rain_window",
+    "sword_draw",
+    "heavy_thud",
+    "crowd_gasp",
+    "wind_howl",
 )
 
 #: Patch v4.38：音效曲库目录（前端「音效」下拉与试听面板的数据源）。
@@ -105,30 +129,53 @@ SFX_CUE_KEYS: tuple[str, ...] = (
 SFX_GROUP_CATEGORIES: tuple[str, ...] = ("动作", "环境", "转场", "道具")
 
 SFX_CUE_CATALOG: tuple[dict[str, str], ...] = (
-    {"key": "heart_thump", "label": "心跳", "category": "生理", "group": "动作", "fallback_key": ""},
-    {"key": "gasp", "label": "倒吸一口气", "category": "生理", "group": "转场", "fallback_key": ""},
-    {"key": "door_slam", "label": "摔门", "category": "门", "group": "动作", "fallback_key": "crash"},
-    {"key": "door_open", "label": "开门", "category": "门", "group": "动作", "fallback_key": "whoosh"},
-    {"key": "footstep", "label": "脚步", "category": "脚步", "group": "动作", "fallback_key": ""},
-    {"key": "slap", "label": "耳光", "category": "击打", "group": "动作", "fallback_key": "door_slam"},
-    {"key": "punch", "label": "拳击", "category": "击打", "group": "动作", "fallback_key": "crash"},
-    {"key": "sword_clash", "label": "刀剑交击", "category": "击打", "group": "动作", "fallback_key": "crash"},
-    {"key": "boom_hit", "label": "轰击", "category": "爆炸", "group": "转场", "fallback_key": "crash"},
-    {"key": "crash", "label": "撞击", "category": "爆炸", "group": "环境", "fallback_key": ""},
-    {"key": "glass_shatter", "label": "玻璃碎裂", "category": "碎裂", "group": "环境", "fallback_key": "crash"},
-    {"key": "thunder", "label": "雷声", "category": "爆炸", "group": "环境", "fallback_key": "crash"},
-    {"key": "cloth_rustle", "label": "衣料摩擦", "category": "摩擦", "group": "动作", "fallback_key": "whoosh"},
-    {"key": "whoosh", "label": "破空", "category": "摩擦", "group": "转场", "fallback_key": ""},
-    {"key": "applause", "label": "掌声", "category": "人群", "group": "转场", "fallback_key": "gasp"},
-    {"key": "clock_tick", "label": "钟表滴答", "category": "钟表", "group": "环境", "fallback_key": ""},
-    {"key": "page_turn", "label": "翻页", "category": "纸页", "group": "环境", "fallback_key": "whoosh"},
-    {"key": "camera_shutter", "label": "快门", "category": "相机", "group": "道具", "fallback_key": "whoosh"},
-    {"key": "car_horn", "label": "鸣笛", "category": "交通", "group": "道具", "fallback_key": "whoosh"},
-    {"key": "phone_msg", "label": "短信提示", "category": "通讯", "group": "道具", "fallback_key": ""},
-    {"key": "phone_ringing", "label": "电话铃响", "category": "通讯", "group": "道具", "fallback_key": ""},
-    {"key": "phone_vibrating", "label": "手机震动", "category": "通讯", "group": "道具", "fallback_key": ""},
-    {"key": "phone_call", "label": "通话接通", "category": "通讯", "group": "道具", "fallback_key": "phone_msg"},
-    {"key": "phone_unavailable", "label": "忙音", "category": "通讯", "group": "道具", "fallback_key": "phone_msg"},
+    {"key": "heart_thump", "label": "心跳", "category": "生理", "group": "动作", "fallback_key": "", "envelope_profile": "loop_cue"},
+    {"key": "gasp", "label": "倒吸一口气", "category": "生理", "group": "转场", "fallback_key": "", "envelope_profile": "transient"},
+    {"key": "door_slam", "label": "摔门", "category": "门", "group": "动作", "fallback_key": "crash", "envelope_profile": "transient"},
+    {"key": "door_open", "label": "开门", "category": "门", "group": "动作", "fallback_key": "whoosh", "envelope_profile": "transition"},
+    {"key": "footstep", "label": "脚步", "category": "脚步", "group": "动作", "fallback_key": "", "envelope_profile": "transition"},
+    {"key": "slap", "label": "耳光", "category": "击打", "group": "动作", "fallback_key": "door_slam", "envelope_profile": "transient"},
+    {"key": "punch", "label": "拳击", "category": "击打", "group": "动作", "fallback_key": "crash", "envelope_profile": "transient"},
+    {"key": "sword_clash", "label": "刀剑交击", "category": "击打", "group": "动作", "fallback_key": "crash", "envelope_profile": "transient"},
+    {"key": "boom_hit", "label": "轰击", "category": "爆炸", "group": "转场", "fallback_key": "crash", "envelope_profile": "transient"},
+    {"key": "crash", "label": "撞击", "category": "爆炸", "group": "环境", "fallback_key": "", "envelope_profile": "transient"},
+    {"key": "glass_shatter", "label": "玻璃碎裂", "category": "碎裂", "group": "环境", "fallback_key": "crash", "envelope_profile": "transient"},
+    {"key": "thunder", "label": "雷声", "category": "爆炸", "group": "环境", "fallback_key": "crash", "envelope_profile": "loop_cue"},
+    {"key": "cloth_rustle", "label": "衣料摩擦", "category": "摩擦", "group": "动作", "fallback_key": "whoosh", "envelope_profile": "transition"},
+    {"key": "whoosh", "label": "破空", "category": "摩擦", "group": "转场", "fallback_key": "", "envelope_profile": "transition"},
+    {"key": "applause", "label": "掌声", "category": "人群", "group": "转场", "fallback_key": "gasp", "envelope_profile": "loop_cue"},
+    {"key": "clock_tick", "label": "钟表滴答", "category": "钟表", "group": "环境", "fallback_key": "", "envelope_profile": "loop_cue"},
+    {"key": "page_turn", "label": "翻页", "category": "纸页", "group": "环境", "fallback_key": "whoosh", "envelope_profile": "transient"},
+    {"key": "camera_shutter", "label": "快门", "category": "相机", "group": "道具", "fallback_key": "whoosh", "envelope_profile": "transient"},
+    {"key": "car_horn", "label": "鸣笛", "category": "交通", "group": "道具", "fallback_key": "whoosh", "envelope_profile": "loop_cue"},
+    {"key": "phone_msg", "label": "短信提示", "category": "通讯", "group": "道具", "fallback_key": "", "envelope_profile": "transient"},
+    {"key": "phone_ringing", "label": "电话铃响", "category": "通讯", "group": "道具", "fallback_key": "", "envelope_profile": "loop_cue"},
+    {"key": "phone_vibrating", "label": "手机震动", "category": "通讯", "group": "道具", "fallback_key": "", "envelope_profile": "loop_cue"},
+    {"key": "phone_call", "label": "通话接通", "category": "通讯", "group": "道具", "fallback_key": "phone_msg", "envelope_profile": "loop_cue"},
+    {"key": "phone_unavailable", "label": "忙音", "category": "通讯", "group": "道具", "fallback_key": "phone_msg", "envelope_profile": "loop_cue"},
+    # ------------------------------------------------------------------
+    # Patch v4.46：漫剧高频刚需扩充（16 条）。
+    #
+    # 原有 24 个 key **一字未动、顺序不变**，旧剧本零失效；新条目一律带
+    # ``fallback_key``，盘面暂时没有真实素材时回源到语义最近的老素材，
+    # 不会出现「标了音效但成片没声」。
+    # ------------------------------------------------------------------
+    {"key": "flashback_chime", "label": "回忆闪回", "category": "闪回", "group": "转场", "fallback_key": "whoosh", "envelope_profile": "transition"},
+    {"key": "tension_riser", "label": "悬疑升调", "category": "张力", "group": "转场", "fallback_key": "heart_thump", "envelope_profile": "loop_cue"},
+    {"key": "deep_impact", "label": "真相重击", "category": "爆炸", "group": "转场", "fallback_key": "boom_hit", "envelope_profile": "transition"},
+    {"key": "record_scratch", "label": "吐槽急停", "category": "摩擦", "group": "转场", "fallback_key": "whoosh", "envelope_profile": "transition"},
+    {"key": "sparkle_ding", "label": "灵光一现", "category": "提示", "group": "转场", "fallback_key": "phone_msg", "envelope_profile": "transient"},
+    {"key": "heartbeat_fast", "label": "急促心跳", "category": "生理", "group": "动作", "fallback_key": "heart_thump", "envelope_profile": "loop_cue"},
+    {"key": "heel_footstep", "label": "高跟鞋步", "category": "脚步", "group": "动作", "fallback_key": "footstep", "envelope_profile": "transition"},
+    {"key": "typing_msg", "label": "打字连音", "category": "通讯", "group": "道具", "fallback_key": "phone_msg", "envelope_profile": "loop_cue"},
+    {"key": "cup_clink", "label": "碰杯轻响", "category": "器具", "group": "道具", "fallback_key": "door_open", "envelope_profile": "transient"},
+    {"key": "door_lock", "label": "门锁咔哒", "category": "门", "group": "动作", "fallback_key": "door_open", "envelope_profile": "transient"},
+    {"key": "paper_rustle", "label": "翻动纸张", "category": "纸页", "group": "环境", "fallback_key": "page_turn", "envelope_profile": "transition"},
+    {"key": "rain_window", "label": "雨打窗户", "category": "天气", "group": "环境", "fallback_key": "thunder", "envelope_profile": "loop_cue"},
+    {"key": "sword_draw", "label": "利刃出鞘", "category": "击打", "group": "动作", "fallback_key": "sword_clash", "envelope_profile": "transition"},
+    {"key": "heavy_thud", "label": "重物砸地", "category": "击打", "group": "动作", "fallback_key": "boom_hit", "envelope_profile": "transient"},
+    {"key": "crowd_gasp", "label": "众人惊愕", "category": "人群", "group": "转场", "fallback_key": "gasp", "envelope_profile": "transient"},
+    {"key": "wind_howl", "label": "冷风呼啸", "category": "天气", "group": "环境", "fallback_key": "whoosh", "envelope_profile": "loop_cue"},
 )
 
 #: Patch v4.38：音效键别名（小规模，只收敛**明确同义**的写法）。
@@ -301,17 +348,18 @@ def save_custom_sfx_config(
 def get_effective_sfx_catalog(
     assets_dir: str | Path | None = None,
 ) -> list[dict[str, str]]:
-    """返回**当前生效**的音效曲库（内置 24 条 + 覆盖 + 自定义 − 停用）。
+    """返回**当前生效**的音效曲库（内置 + 覆盖 + 自定义 − 停用）。
 
     生效顺序：
 
-    1. 内置 :data:`SFX_CUE_CATALOG` 24 条；
-    2. 套上 ``overrides`` 里的元数据覆盖（label / group / category / fallback_key）；
+    1. 内置 :data:`SFX_CUE_CATALOG`（v4.46 起 40 条）；
+    2. 套上 ``overrides`` 里的元数据覆盖（label / group / category / fallback_key /
+       envelope_profile）；
     3. 追加 ``custom`` 里的自定义条目（同名覆盖内置条目）；
     4. 剔除 ``hidden`` 里的键（停用的内置音效）。
 
     返回的每个条目形如
-    ``{"key", "label", "category", "group", "fallback_key"}``。
+    ``{"key", "label", "category", "group", "fallback_key", "envelope_profile"}``。
     """
     path = _sfx_config_path(assets_dir)
     try:
@@ -339,6 +387,10 @@ def get_effective_sfx_catalog(
             "category": patch.get("category") or entry["category"],
             "group": patch.get("group") or entry.get("group") or "",
             "fallback_key": patch.get("fallback_key") or entry.get("fallback_key") or "",
+            # Patch v4.46：包络档位（决定上传/重整时的裁剪上限与尾部淡出）。
+            "envelope_profile": patch.get("envelope_profile")
+            or entry.get("envelope_profile")
+            or DEFAULT_ENVELOPE_PROFILE,
         }
         catalog.append(merged)
         seen.add(key)
@@ -351,10 +403,16 @@ def get_effective_sfx_catalog(
             # 自定义条目与内置同名 —— 以自定义为准（后写覆盖先写）。
             for index, item in enumerate(catalog):
                 if item["key"] == key:
-                    catalog[index] = dict(entry)
+                    merged_custom = dict(entry)
+                    merged_custom.setdefault(
+                        "envelope_profile", item.get("envelope_profile") or DEFAULT_ENVELOPE_PROFILE
+                    )
+                    catalog[index] = merged_custom
                     break
             continue
-        catalog.append(dict(entry))
+        appended = dict(entry)
+        appended.setdefault("envelope_profile", DEFAULT_ENVELOPE_PROFILE)
+        catalog.append(appended)
         seen.add(key)
 
     _SFX_REGISTRY_CACHE[str(path)] = (

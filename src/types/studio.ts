@@ -191,7 +191,26 @@ export interface SfxLibraryItem {
   is_builtin?: boolean;
   /** Patch v4.43：用户是否上传过自定义音频（true = 覆盖了仓库默认素材）。 */
   has_custom_audio?: boolean;
+  /** Patch v4.46：包络档位（决定入库裁剪上限与渲染期兜底时长）。 */
+  envelope_profile?: SfxEnvelopeProfile;
+  /** Patch v4.46：实测平均响度（dB；探测失败为 null）。 */
+  mean_volume_db?: number | null;
+  /** Patch v4.46：实测峰值电平（dB；探测失败为 null）。 */
+  max_volume_db?: number | null;
+  /** Patch v4.46：实测积分响度（LUFS；探测失败为 null）。 */
+  lufs?: number | null;
+  /** Patch v4.46：体检告警（too_long / too_short / too_quiet / clipping_risk）。 */
+  warnings?: string[];
 }
+
+/**
+ * Patch v4.46：音效包络档位——决定入库标准化的裁剪上限与淡出长度。
+ *
+ * - `transient`：瞬态打击（slap / punch / door_slam …），≤1.4s；
+ * - `loop_cue`：节奏信号（phone_* / heart_thump / clock_tick …），≤2.4s；
+ * - `transition`：转场（whoosh / flashback_chime …），≤2.0s。
+ */
+export type SfxEnvelopeProfile = 'transient' | 'loop_cue' | 'transition';
 
 /**
  * Patch v4.43：一句解说的**音效建议**（审核台「AI 音效建议栏」）。

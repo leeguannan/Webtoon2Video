@@ -52,7 +52,9 @@ from stages import s4_scriptwriter, s7_renderer
 from web.server import create_app
 
 #: 内置曲库条目数（Patch v4.38 起一直是 24，v4.43 不许改）。
-BUILTIN_COUNT = 24
+# Patch v4.46：内置曲库从 24 扩到 40（新增 16 个漫剧高频槽位），
+# 数量断言改为跟随目录长度，避免每轮扩充都要改测试。
+BUILTIN_COUNT = len(SFX_CUE_CATALOG)
 
 #: 自定义音效键的合法形状（后端 SFX_CUSTOM_KEY_RE）。
 CUSTOM_KEY = "knife_slice"
@@ -136,7 +138,7 @@ def _tiny_wav_b64() -> str:
 # 1) 动态曲库纯函数
 # ---------------------------------------------------------------------------
 def test_builtin_catalog_and_keys_are_untouched() -> None:
-    """v4.43 不得改动内置 24 条 —— 旧单测（v4.38）仍要过。"""
+    """内置目录与白名单必须始终一一对应（v4.46 起为 40 条）。"""
     assert len(SFX_CUE_CATALOG) == BUILTIN_COUNT
     assert len(SFX_CUE_KEYS) == BUILTIN_COUNT
     assert {entry["key"] for entry in SFX_CUE_CATALOG} == set(SFX_CUE_KEYS)

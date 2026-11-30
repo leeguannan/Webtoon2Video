@@ -32,7 +32,6 @@ import binascii
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -108,6 +107,12 @@ from core.style_profiles import (
     list_style_profiles,
     resolve_series_style_profile,
     suggest_style_profile_from_url_or_genre,
+)
+from core.sfx_normalizer import (
+    DEFAULT_ENVELOPE_PROFILE,
+    is_known_envelope_profile,
+    normalize_sfx_audio,
+    probe_sfx_health,
 )
 from core.schemas import (
     ArcSummary,
@@ -1353,11 +1358,13 @@ class BgmUploadRequest(BaseModel):
 #: Patch v4.7 曲库上传限制：30MB、仅四种音频后缀（与 s7 ASSET_SUFFIX_PRIORITY 对齐）。
 BGM_UPLOAD_MAX_BYTES = 30 * 1024 * 1024
 class SfxUploadRequest(BaseModel):
-    """音效素材上传（Patch v4.38）。"""
+    """音效素材上传（Patch v4.38 / v4.46 加包络档）。"""
 
     sfx_key: str
     filename: str = ""
     content_base64: str
+    # Patch v4.46：用户在弹窗里选的「音效类型」，决定入库裁剪上限。
+    envelope_profile: str = ""
 
 
 BGM_ALLOWED_SUFFIXES = (".mp3", ".m4a", ".wav", ".ogg")
@@ -1388,6 +1395,8 @@ class SfxCreateRequest(BaseModel):
     fallback_key: str = ""
     filename: str = ""
     content_base64: str = ""
+    # Patch v4.46：包络档位（瞬态打击 / 节奏信号 / 转场）。
+    envelope_profile: str = ""
 
 
 class SfxUpdateRequest(BaseModel):
@@ -1397,6 +1406,8 @@ class SfxUpdateRequest(BaseModel):
     group: str | None = None
     category: str | None = None
     fallback_key: str | None = None
+    # Patch v4.46：包络档位。
+    envelope_profile: str | None = None
 
 
 #: Patch v4.43：音效上传体积上限（单个音效文件本来都很小，给 30MB 余量）。
@@ -1411,6 +1422,13 @@ SFX_SOURCES_FILENAME = "SOURCES_CC0.json"
 #: 会让这个接口明显变慢。素材是静态资产，按 (mtime, size) 做键缓存即可，
 #: 文件一旦被替换（重新采编 / 用户上传）缓存自然失效。
 _SFX_DURATION_CACHE: dict[tuple[str, float, int], int] = {}
+
+#: Patch v4.46：音效体检报告缓存 —— key = (路径, mtime, size)，value = 体检字典。
+#:
+#: 曲库接口要给每条素材报 ``mean_volume_db`` / ``max_volume_db`` / ``warnings``，
+#: 而体检要跑 loudnorm + volumedetect（每条两三次 ffmpeg）。素材是静态资产，
+#: 按 (mtime, size) 缓存即可；重新采编 / 用户上传后缓存自动失效。
+_SFX_HEALTH_CACHE: dict[tuple[str, float, int], dict[str, Any]] = {}
 
 
 def _sfx_sources_index() -> dict[str, dict[str, Any]]:
@@ -1455,6 +1473,28 @@ def _sfx_duration_ms(path: Path | None) -> int | None:
     return duration
 
 
+def _sfx_health_report(
+    path: Path | None, *, ffmpeg_bin: str = "ffmpeg"
+) -> dict[str, Any] | None:
+    """量一条素材的体检指标（带 (mtime, size) 缓存）；没有素材返回 ``None``。"""
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    cache_key = (str(path), stat.st_mtime, stat.st_size)
+    cached = _SFX_HEALTH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        report = probe_sfx_health(path, ffmpeg_bin=str(ffmpeg_bin or "ffmpeg"))
+    except Exception:  # noqa: BLE001 —— 体检失败只影响这一条的展示
+        return None
+    _SFX_HEALTH_CACHE[cache_key] = report
+    return report
+
+
 def _sfx_custom_audio_dir() -> Path:
     """用户上传 / 自定义音效的存放目录（``<assets>/sfx/custom/``）。"""
     return (
@@ -1486,68 +1526,56 @@ def _remove_sfx_custom_audio(sfx_key: str) -> list[str]:
     return removed
 
 
-def _sfx_preprocess_audio(src: Path, dst: Path, *, ffmpeg_bin: str = "ffmpeg") -> bool:
-    """用 FFmpeg 预处理音效（去首尾静音 + 归一到 -16 LUFS / 44.1kHz）。
+def _sfx_envelope_profile(sfx_key: str) -> str:
+    """取某个音效键的包络档位（曲库里没有就退回默认瞬态档）。"""
+    for entry in get_effective_sfx_catalog():
+        if entry["key"] == sfx_key:
+            profile = str(entry.get("envelope_profile") or DEFAULT_ENVELOPE_PROFILE)
+            return profile if is_known_envelope_profile(profile) else DEFAULT_ENVELOPE_PROFILE
+    return DEFAULT_ENVELOPE_PROFILE
+
+
+def _sfx_preprocess_audio(
+    src: Path,
+    dst: Path,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    profile: str = DEFAULT_ENVELOPE_PROFILE,
+) -> bool:
+    """按包络档位预处理音效（去前导静音 → 档位裁剪 + 尾淡出 → -16 LUFS / 44.1kHz）。
+
+    Patch v4.46：改走 :func:`core.sfx_normalizer.normalize_sfx_audio`——时长上限
+    与淡出长度由该条目曲库里的 ``envelope_profile`` 决定（瞬态 1.4s / 节奏信号
+    2.4s / 转场 2.0s），不再用一条通用滤镜链切所有素材。
 
     预处理失败（没有 FFmpeg / 编码器不支持 / 文件损坏）时返回 ``False``，
     调用方**安全直存原始文件**——音效差一点处理总比整条音效用不了强。
     """
-    ffmpeg_bin = str(ffmpeg_bin or "ffmpeg")
-    suffix = dst.suffix.lower()
-    codec = {
-        ".mp3": ["-c:a", "libmp3lame", "-b:a", "192k"],
-        ".wav": ["-c:a", "pcm_s16le"],
-        ".m4a": ["-c:a", "aac", "-b:a", "192k"],
-        ".ogg": ["-c:a", "libvorbis", "-b:a", "160k"],
-    }.get(suffix)
-    if codec is None:
+    if dst.suffix.lower() not in SFX_ALLOWED_SUFFIXES:
         return False
-    filters = (
-        "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-50dB:"
-        "detection=peak,areverse,"
-        "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-50dB:"
-        "detection=peak,areverse,"
-        "loudnorm=I=-16:TP=-1.5:LRA=11"
+    return normalize_sfx_audio(
+        src,
+        dst,
+        category_profile=profile,
+        ffmpeg_bin=str(ffmpeg_bin or "ffmpeg"),
     )
-    command = [
-        ffmpeg_bin,
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(src),
-        "-af",
-        filters,
-        "-ar",
-        "44100",
-        "-ac",
-        "2",
-        *codec,
-        str(dst),
-    ]
-    try:
-        result = subprocess.run(  # noqa: S603 —— 参数全部由本进程拼装，无 shell
-            command,
-            check=False,
-            capture_output=True,
-            timeout=60,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if result.returncode != 0 or not dst.is_file() or dst.stat().st_size <= 0:
-        return False
-    return True
 
 
 def _sfx_store_uploaded_audio(
-    sfx_key: str, filename: str, content_base64: str, *, ffmpeg_bin: str = "ffmpeg"
+    sfx_key: str,
+    filename: str,
+    content_base64: str,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    profile: str | None = None,
 ) -> Path:
     """把用户上传的音效音频落盘到 ``assets/sfx/custom/<key>.<ext>``。
 
     * 先删同 key 的旧扩展名文件（避免留下两份同名素材）；
-    * 有 FFmpeg 时做「去首尾静音 + -16 LUFS / 44.1kHz」预处理，
-      预处理不可用（没装 FFmpeg / 编码失败）时**安全直存原始文件**。
+    * 有 FFmpeg 时做「去前导静音 + 档位裁剪 + -16 LUFS / 44.1kHz」预处理，
+      预处理不可用（没装 FFmpeg / 编码失败）时**安全直存原始文件**；
+    * Patch v4.46：``profile`` 允许调用方显式指定包络档（用户在弹窗里选的
+      「音效类型」），缺省才回落到曲库里该 key 的档位。
     """
     raw_name = Path(str(filename or "")).name
     suffix = Path(raw_name).suffix.lower() if raw_name else ".mp3"
@@ -1570,7 +1598,12 @@ def _sfx_store_uploaded_audio(
     # 临时文件保留正确后缀，FFmpeg 才能识别容器格式。
     tmp = directory / f".tmp_{sfx_key}{suffix}"
     tmp.write_bytes(raw_bytes)
-    if _sfx_preprocess_audio(tmp, target, ffmpeg_bin=ffmpeg_bin):
+    if _sfx_preprocess_audio(
+        tmp,
+        target,
+        ffmpeg_bin=ffmpeg_bin,
+        profile=profile or _sfx_envelope_profile(sfx_key),
+    ):
         try:
             tmp.unlink()
         except OSError:
@@ -1579,6 +1612,28 @@ def _sfx_store_uploaded_audio(
         tmp.replace(target)
     _SFX_DURATION_CACHE.clear()
     return target
+
+
+def _remember_sfx_envelope_profile(sfx_key: str, profile: str) -> None:
+    """把用户选的包络档位记进自定义音效配置（Patch v4.46）。
+
+    内置音效写 ``overrides``，自定义音效改自己的条目——两者都在
+    ``get_effective_sfx_catalog`` 的合并链里生效，重复上传不会越写越多。
+    """
+    config = load_custom_sfx_config()
+    for item in config["custom"]:
+        if item.get("key") == sfx_key:
+            item["envelope_profile"] = profile
+            save_custom_sfx_config(config)
+            return
+    builtin_keys = {entry["key"] for entry in SFX_CUE_CATALOG}
+    if sfx_key in builtin_keys:
+        overrides = dict(config["overrides"])
+        merged = dict(overrides.get(sfx_key) or {})
+        merged["envelope_profile"] = profile
+        overrides[sfx_key] = merged
+        config["overrides"] = overrides
+        save_custom_sfx_config(config)
 
 
 def _sfx_library_payload() -> dict[str, Any]:
@@ -1607,6 +1662,7 @@ def _sfx_library_payload() -> dict[str, Any]:
         custom_asset = _sfx_custom_audio_path(key)
         resolved = custom_asset or s7_renderer.resolve_sfx_asset(key)
         resolved_name = resolved.name if resolved is not None else ""
+        health = _sfx_health_report(resolved)
 
         source = sources.get(key)
         duration_ms = _sfx_duration_ms(resolved)
@@ -1655,6 +1711,13 @@ def _sfx_library_payload() -> dict[str, Any]:
                 # Patch v4.43：内置 / 自定义归属与「是否被用户音频覆盖」。
                 "is_builtin": key in builtin_keys,
                 "has_custom_audio": custom_asset is not None,
+                # Patch v4.46：包络档位 + 体检指标（前端据此标「偏长 / 音量偏低」）。
+                "envelope_profile": entry.get("envelope_profile")
+                or DEFAULT_ENVELOPE_PROFILE,
+                "mean_volume_db": (health or {}).get("mean_volume_db"),
+                "max_volume_db": (health or {}).get("max_volume_db"),
+                "lufs": (health or {}).get("lufs"),
+                "warnings": list((health or {}).get("warnings") or []),
             }
         )
     return {
@@ -3836,12 +3899,20 @@ def create_app(
                 status_code=400, detail=f"兜底音效键不存在：{fallback_key}"
             )
 
+        # Patch v4.46：包络档位决定这条音效入库时能留多长，非法值直接拒。
+        profile = str(payload.envelope_profile or "").strip()
+        if profile and not is_known_envelope_profile(profile):
+            raise HTTPException(
+                status_code=400, detail=f"不是合法的音效类型：{profile}"
+            )
+
         if str(payload.filename or "").strip() and str(payload.content_base64 or "").strip():
             _sfx_store_uploaded_audio(
                 key,
                 payload.filename,
                 payload.content_base64,
                 ffmpeg_bin=view.config.render.ffmpeg_bin,
+                profile=profile or None,
             )
 
         config = load_custom_sfx_config()
@@ -3852,6 +3923,7 @@ def create_app(
                 "category": str(payload.category or "").strip() or "自定义",
                 "group": str(payload.group or "").strip() or "道具",
                 "fallback_key": fallback_key,
+                "envelope_profile": profile or DEFAULT_ENVELOPE_PROFILE,
             }
         )
         save_custom_sfx_config(config)
@@ -3877,6 +3949,14 @@ def create_app(
                     status_code=400, detail=f"兜底音效键不存在：{fallback}"
                 )
             patch["fallback_key"] = fallback
+        if payload.envelope_profile is not None:
+            profile = str(payload.envelope_profile).strip()
+            if profile and not is_known_envelope_profile(profile):
+                raise HTTPException(
+                    status_code=400, detail=f"不是合法的音效类型：{profile}"
+                )
+            if profile:
+                patch["envelope_profile"] = profile
         if not patch:
             raise HTTPException(status_code=400, detail="没有要修改的字段")
 
@@ -3907,12 +3987,21 @@ def create_app(
         key = Path(str(payload.sfx_key or "")).name.strip().lower()
         if not is_valid_sfx_key(key):
             raise HTTPException(status_code=400, detail=f"不是合法的音效键：{payload.sfx_key}")
+        profile = str(payload.envelope_profile or "").strip()
+        if profile and not is_known_envelope_profile(profile):
+            raise HTTPException(
+                status_code=400, detail=f"不是合法的音效类型：{profile}"
+            )
         _sfx_store_uploaded_audio(
             key,
             payload.filename,
             payload.content_base64,
             ffmpeg_bin=view.config.render.ffmpeg_bin,
+            profile=profile or None,
         )
+        if profile:
+            # 用户这次选的类型要记住，后续「一键标准化」按同一档位重整。
+            _remember_sfx_envelope_profile(key, profile)
         return _sfx_library_payload()
 
     @app.delete("/api/sfx-library/{sfx_key}")
@@ -3981,6 +4070,66 @@ def create_app(
         config["hidden"] = [item for item in config["hidden"] if item != key]
         save_custom_sfx_config(config)
         return {**_sfx_library_payload(), "message": f"已恢复音效：{key}"}
+
+    @app.post("/api/sfx-library/{sfx_key}/normalize")
+    def normalize_sfx_asset(sfx_key: str) -> dict[str, Any]:
+        """按包络档位重新标准化一个（或全部）音效素材（Patch v4.46）。
+
+        ``sfx_key="all"`` 时对当前生效曲库里**盘面有素材**的条目逐条重整：
+        去前导静音 → 档位裁剪 + 尾淡出 → ``-16 LUFS`` / ``TP=-1.5`` /
+        ``44.1kHz``。直接覆盖原文件，返回里带 ``normalized`` 明细方便前端提示。
+        """
+        key = Path(str(sfx_key or "")).name.strip().lower()
+        if key != "all" and not is_valid_sfx_key(key):
+            raise HTTPException(status_code=400, detail=f"不是合法的音效键：{sfx_key}")
+        ffmpeg_bin = view.config.render.ffmpeg_bin
+        if key == "all":
+            keys = [entry["key"] for entry in get_effective_sfx_catalog()]
+        else:
+            if not any(entry["key"] == key for entry in get_effective_sfx_catalog()):
+                raise HTTPException(status_code=404, detail=f"音效不存在：{key}")
+            keys = [key]
+
+        results: list[dict[str, Any]] = []
+        for item_key in keys:
+            asset = _sfx_custom_audio_path(item_key) or s7_renderer.resolve_sfx_asset(
+                item_key
+            )
+            if asset is None or not asset.is_file():
+                results.append(
+                    {"key": item_key, "normalized": False, "reason": "missing"}
+                )
+                continue
+            profile = _sfx_envelope_profile(item_key)
+            tmp = asset.with_name(f".{asset.stem}.normalized{asset.suffix}")
+            if not _sfx_preprocess_audio(
+                asset, tmp, ffmpeg_bin=ffmpeg_bin, profile=profile
+            ):
+                tmp.unlink(missing_ok=True)
+                results.append(
+                    {"key": item_key, "normalized": False, "reason": "ffmpeg_failed"}
+                )
+                continue
+            try:
+                tmp.replace(asset)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                results.append(
+                    {"key": item_key, "normalized": False, "reason": "write_failed"}
+                )
+                continue
+            results.append(
+                {"key": item_key, "normalized": True, "profile": profile}
+            )
+
+        _SFX_DURATION_CACHE.clear()
+        _SFX_HEALTH_CACHE.clear()
+        payload = _sfx_library_payload()
+        payload["normalized"] = results
+        payload["message"] = (
+            f"已标准化 {sum(1 for item in results if item['normalized'])} 条音效"
+        )
+        return payload
 
     @app.delete("/api/series/{series_id}/bgm-library/{filename}")
     def delete_bgm_track(series_id: str, filename: str) -> dict[str, Any]:

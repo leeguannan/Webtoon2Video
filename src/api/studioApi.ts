@@ -8,6 +8,7 @@
 import type {
   CompressMontageResponse,
   SeriesStyleProfileResponse,
+  SfxEnvelopeProfile,
   SfxLibraryResponse,
   StyleProfileSummary,
 } from '../types/studio';
@@ -45,6 +46,7 @@ export async function uploadSfxAsset(
   sfxKey: string,
   filename: string,
   contentBase64: string,
+  envelopeProfile?: SfxEnvelopeProfile,
 ): Promise<SfxLibraryResponse> {
   return request<SfxLibraryResponse>('/sfx-library/upload', {
     method: 'POST',
@@ -52,8 +54,24 @@ export async function uploadSfxAsset(
       sfx_key: sfxKey,
       filename,
       content_base64: contentBase64,
+      /* Patch v4.46：用户选的「音效类型」决定入库裁剪上限。 */
+      envelope_profile: envelopeProfile ?? '',
     }),
   });
+}
+
+/**
+ * Patch v4.46：按包络档位重新标准化一条（或全部）音效素材。
+ *
+ * `sfxKey='all'` 时逐条重整整个曲库；返回刷新后的曲库 + 逐 key 明细。
+ */
+export async function normalizeSfxAsset(
+  sfxKey: string,
+): Promise<SfxLibraryResponse & { message?: string }> {
+  return request<SfxLibraryResponse & { message?: string }>(
+    `/sfx-library/${encodeURIComponent(sfxKey)}/normalize`,
+    { method: 'POST' },
+  );
 }
 
 /** 音效试听地址（浏览器 <audio> / new Audio() 直接用）。 */
@@ -81,6 +99,8 @@ export interface SfxAssetDraft {
   filename?: string;
   /** 音频内容的 base64（可空）。 */
   content_base64?: string;
+  /** Patch v4.46：音效类型（包络档位，决定自动裁剪上限）。 */
+  envelope_profile?: SfxEnvelopeProfile;
 }
 
 /** 可修改的元数据字段（全部可选，只传要改的）。 */
@@ -89,6 +109,8 @@ export interface SfxAssetMetaPatch {
   group?: string;
   category?: string;
   fallback_key?: string;
+  /** Patch v4.46：音效类型（包络档位）。 */
+  envelope_profile?: SfxEnvelopeProfile;
 }
 
 /** 新增一个自定义音效，返回刷新后的曲库。 */

@@ -94,9 +94,10 @@ def _normalize_sfx(raw: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 # 1) 白名单与目录
 # ---------------------------------------------------------------------------
-def test_sfx_cue_keys_are_exactly_the_24_spec_keys() -> None:
-    assert len(SFX_CUE_KEYS) == 24
-    assert set(SFX_CUE_KEYS) == set(EXPECTED_24_KEYS)
+def test_sfx_cue_keys_cover_the_24_spec_keys() -> None:
+    """Patch v4.46：白名单从 24 扩到 40，旧 24 个 key 必须原样保留。"""
+    assert set(EXPECTED_24_KEYS).issubset(set(SFX_CUE_KEYS))
+    assert len(SFX_CUE_KEYS) == len(SFX_CUE_CATALOG)
     assert len(set(SFX_CUE_KEYS)) == len(SFX_CUE_KEYS), "白名单不允许重复"
 
 
@@ -277,7 +278,7 @@ def test_sfx_library_endpoint_lists_all_keys(client: TestClient) -> None:
     data = resp.json()
     keys = [item["key"] for item in data["items"]]
     assert set(keys) == set(SFX_CUE_KEYS)
-    assert len(keys) == 24
+    assert len(keys) == len(SFX_CUE_CATALOG)
     for item in data["items"]:
         assert item["label"]
         assert item["category"]
@@ -395,7 +396,8 @@ def test_fetch_tool_curated_queries_cover_the_13_new_keys() -> None:
         "camera_shutter",
         "car_horn",
     }
-    assert set(module.CURATED_SFX_QUERIES) == expected
+    # Patch v4.46：另补了 footstep 的连续脚步检索词，旧 13 个必须仍在。
+    assert expected.issubset(set(module.CURATED_SFX_QUERIES))
     for key, queries in module.CURATED_SFX_QUERIES.items():
         assert queries, f"{key} 缺检索词"
         assert all(isinstance(q, str) and q.strip() for q in queries)

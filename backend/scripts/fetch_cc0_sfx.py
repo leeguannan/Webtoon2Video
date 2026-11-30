@@ -105,6 +105,9 @@ CURATED_SFX_QUERIES: dict[str, tuple[str, ...]] = {
     "page_turn": ("page turn", "turning pages", "paper page"),
     "camera_shutter": ("camera shutter", "shutter click", "photo camera"),
     "car_horn": ("car horn", "horn honk", "car honk"),
+    # Patch v4.46：0.35s 的单步素材太短（一响就没，中景以上根本听不出「走过来」），
+    # 规范要求换成 2~3 步的连续脚步（约 1.0s）。
+    "footstep": ("footsteps walking", "footsteps on floor", "walking steps"),
 }
 
 

@@ -36,7 +36,9 @@ from core.normalize import (
 from stages import s7_renderer
 from web.server import create_app
 
-#: Patch v4.42 规格里的一级大类划分（key 集合按规格书写顺序）。
+#: 一级大类划分（key 集合按规格书写顺序）。
+#:
+#: Patch v4.46：新增 16 个高频槽位，按语义并入四大类（总数 40）。
 EXPECTED_GROUPS: dict[str, tuple[str, ...]] = {
     "动作": (
         "heart_thump",
@@ -47,9 +49,34 @@ EXPECTED_GROUPS: dict[str, tuple[str, ...]] = {
         "punch",
         "sword_clash",
         "cloth_rustle",
+        "heartbeat_fast",
+        "heel_footstep",
+        "door_lock",
+        "sword_draw",
+        "heavy_thud",
     ),
-    "转场": ("whoosh", "gasp", "boom_hit", "applause"),
-    "环境": ("crash", "glass_shatter", "thunder", "clock_tick", "page_turn"),
+    "转场": (
+        "whoosh",
+        "gasp",
+        "boom_hit",
+        "applause",
+        "flashback_chime",
+        "tension_riser",
+        "deep_impact",
+        "record_scratch",
+        "sparkle_ding",
+        "crowd_gasp",
+    ),
+    "环境": (
+        "crash",
+        "glass_shatter",
+        "thunder",
+        "clock_tick",
+        "page_turn",
+        "paper_rustle",
+        "rain_window",
+        "wind_howl",
+    ),
     "道具": (
         "phone_msg",
         "phone_ringing",
@@ -58,6 +85,8 @@ EXPECTED_GROUPS: dict[str, tuple[str, ...]] = {
         "phone_unavailable",
         "camera_shutter",
         "car_horn",
+        "typing_msg",
+        "cup_clink",
     ),
 }
 
@@ -156,13 +185,14 @@ def test_group_counts_match_spec() -> None:
     for entry in SFX_CUE_CATALOG:
         group = entry["group"]
         counts[group] = counts.get(group, 0) + 1
-    assert counts == {"动作": 8, "转场": 4, "环境": 5, "道具": 7}
+    # 计数从 EXPECTED_GROUPS 派生，扩充时只在上面加 key，不用改两处。
+    assert counts == {group: len(keys) for group, keys in EXPECTED_GROUPS.items()}
 
 
 def test_groups_partition_all_keys() -> None:
     grouped = [key for keys in EXPECTED_GROUPS.values() for key in keys]
     assert sorted(grouped) == sorted(SFX_CUE_KEYS)
-    assert len(grouped) == len(set(grouped)) == 24
+    assert len(grouped) == len(set(grouped)) == len(SFX_CUE_CATALOG)
 
 
 def test_group_does_not_break_existing_catalog_fields() -> None:
@@ -180,7 +210,7 @@ def test_sfx_group_of_unknown_key_returns_empty() -> None:
 
 def test_library_endpoint_exposes_group_per_item(client: TestClient) -> None:
     items = _items(client.get("/api/sfx-library"))
-    assert len(items) == 24
+    assert len(items) == len(SFX_CUE_CATALOG)
     for item in items:
         assert item["group"] in SFX_GROUP_CATEGORIES
 
@@ -190,7 +220,8 @@ def test_library_endpoint_group_counts_match_spec(client: TestClient) -> None:
     counts: dict[str, int] = {}
     for item in items:
         counts[item["group"]] = counts.get(item["group"], 0) + 1
-    assert counts == {"动作": 8, "转场": 4, "环境": 5, "道具": 7}
+    # 计数从 EXPECTED_GROUPS 派生，扩充时只在上面加 key，不用改两处。
+    assert counts == {group: len(keys) for group, keys in EXPECTED_GROUPS.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -329,7 +360,7 @@ def test_library_endpoint_survives_missing_sources_file(
     _use_assets(monkeypatch, assets)
     assert not (assets / s7_renderer.SFX_DIR_NAME / "SOURCES_CC0.json").exists()
     items = _items(client.get("/api/sfx-library"))
-    assert len(items) == 24
+    assert len(items) == len(SFX_CUE_CATALOG)
     assert all(item["source_type"] == "builtin_cc0" for item in items)
 
 
@@ -341,7 +372,7 @@ def test_library_endpoint_survives_broken_sources_file(
         "{not json at all", encoding="utf-8"
     )
     items = _items(client.get("/api/sfx-library"))
-    assert len(items) == 24
+    assert len(items) == len(SFX_CUE_CATALOG)
     assert all(item["cc0_source"] is None for item in items)
 
 
@@ -353,7 +384,7 @@ def test_library_endpoint_survives_sources_file_with_wrong_shape(
         json.dumps(["not", "a", "dict"]), encoding="utf-8"
     )
     items = _items(client.get("/api/sfx-library"))
-    assert len(items) == 24
+    assert len(items) == len(SFX_CUE_CATALOG)
 
 
 def test_library_endpoint_survives_partial_sources_file(

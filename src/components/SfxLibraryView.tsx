@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Loader2,
   Pencil,
@@ -9,12 +10,19 @@ import {
   Trash2,
   Upload,
   Volume2,
+  Wand2,
   X,
 } from 'lucide-react';
-import type { SfxGroupCategory, SfxLibraryItem, SfxLibraryResponse } from '../types/studio';
+import type {
+  SfxEnvelopeProfile,
+  SfxGroupCategory,
+  SfxLibraryItem,
+  SfxLibraryResponse,
+} from '../types/studio';
 import {
   createSfxAsset,
   deleteSfxAsset,
+  normalizeSfxAsset,
   restoreSfxAsset,
   updateSfxAsset,
   uploadSfxAsset,
@@ -36,6 +44,28 @@ const SOURCE_LABELS: Record<string, string> = {
   custom: '自定义（未上传音频）',
 };
 
+/**
+ * Patch v4.46：音效类型 = 包络档位。
+ *
+ * 选它等于告诉后端「这条音效最长能留多久、尾巴怎么淡出」：
+ * 瞬态打击要短促、节奏信号可以铺 2s 多、转场要留淡出。
+ */
+const ENVELOPE_PROFILES: SfxEnvelopeProfile[] = ['transient', 'loop_cue', 'transition'];
+
+const ENVELOPE_PROFILE_LABELS: Record<SfxEnvelopeProfile, string> = {
+  transient: '瞬态打击（≤1.4s）',
+  loop_cue: '节奏信号（≤2.4s）',
+  transition: '转场（≤2.0s）',
+};
+
+/** 体检告警 → 中文短标签（后端 core.sfx_normalizer.probe_sfx_health 产出）。 */
+const WARNING_LABELS: Record<string, string> = {
+  too_long: '偏长',
+  too_short: '偏短',
+  too_quiet: '音量偏低',
+  clipping_risk: '削波风险',
+};
+
 /** 新增自定义音效时的表单初值。 */
 const EMPTY_DRAFT = {
   key: '',
@@ -43,6 +73,7 @@ const EMPTY_DRAFT = {
   group: '动作' as SfxGroupCategory,
   category: '',
   fallback_key: '',
+  envelope_profile: 'transient' as SfxEnvelopeProfile,
 };
 
 /**
@@ -70,7 +101,13 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
   const [showCreate, setShowCreate] = useState(false);
   const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [editMeta, setEditMeta] = useState({ label: '', group: '动作', category: '', fallback_key: '' });
+  const [editMeta, setEditMeta] = useState({
+    label: '',
+    group: '动作',
+    category: '',
+    fallback_key: '',
+    envelope_profile: 'transient' as SfxEnvelopeProfile,
+  });
   const [uploadTarget, setUploadTarget] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingUploadKeyRef = useRef<string>('');
@@ -148,6 +185,7 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
               fallback_key: draft.fallback_key.trim(),
               filename,
               content_base64: contentBase64,
+              envelope_profile: draft.envelope_profile,
             }),
           `已新增音效 ${label}（${key}）。`
         );
@@ -170,15 +208,29 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
 
   const handleUpload = useCallback(
     (sfxKey: string, file: File) => {
+      const profile =
+        items.find((item) => item.key === sfxKey)?.envelope_profile ?? undefined;
       const reader = new FileReader();
       reader.onload = () => {
         void run(
-          () => uploadSfxAsset(sfxKey, file.name, String(reader.result ?? '')),
-          `已替换 ${sfxKey} 的音频。`
+          () =>
+            uploadSfxAsset(sfxKey, file.name, String(reader.result ?? ''), profile),
+          `已替换 ${sfxKey} 的音频（按音效类型自动裁剪）。`
         );
       };
       reader.onerror = () => setError('文件读取失败。');
       reader.readAsDataURL(file);
+    },
+    [items, run]
+  );
+
+  /** Patch v4.46：按当前档位把一条（或全部）音效重新标准化。 */
+  const handleNormalize = useCallback(
+    (sfxKey: string, label: string) => {
+      void run(
+        () => normalizeSfxAsset(sfxKey),
+        sfxKey === 'all' ? '已按音效类型重整全部音效。' : `已标准化 ${label}（${sfxKey}）。`
+      );
     },
     [run]
   );
@@ -223,6 +275,7 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
             group: editMeta.group,
             category: editMeta.category.trim(),
             fallback_key: editMeta.fallback_key.trim(),
+            envelope_profile: editMeta.envelope_profile,
           }),
         `已更新 ${sfxKey} 的信息。`
       );
@@ -242,18 +295,30 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
             <code className="px-1 rounded bg-slate-100 text-slate-700">[sfx:key]</code> 标签决定，本页只管曲库。
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            setShowCreate((v) => !v);
-            setError('');
-          }}
-          className="shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-50"
-          disabled={busy}
-        >
-          {showCreate ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-          {showCreate ? '取消' : '新增自定义音效'}
-        </button>
+        <div className="shrink-0 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleNormalize('all', '全部音效')}
+            disabled={busy}
+            title="按各自的音效类型重整整个曲库：去前导静音 / 裁剪到档位上限 / 统一 -16 LUFS"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-blue-400 disabled:opacity-50"
+          >
+            {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+            全部标准化
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowCreate((v) => !v);
+              setError('');
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-50"
+            disabled={busy}
+          >
+            {showCreate ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+            {showCreate ? '取消' : '新增自定义音效'}
+          </button>
+        </div>
       </div>
 
       {notice && (
@@ -312,6 +377,25 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
                 placeholder="例如 击打"
                 className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
               />
+            </label>
+            <label className="text-[11px] text-slate-600 space-y-1">
+              <span>音效类型（决定自动裁剪上限）</span>
+              <select
+                value={draft.envelope_profile}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    envelope_profile: e.target.value as SfxEnvelopeProfile,
+                  })
+                }
+                className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              >
+                {ENVELOPE_PROFILES.map((profile) => (
+                  <option key={profile} value={profile}>
+                    {ENVELOPE_PROFILE_LABELS[profile]}
+                  </option>
+                ))}
+              </select>
             </label>
           </div>
           <div className="flex items-center gap-2">
@@ -461,6 +545,23 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
                           placeholder="细类"
                           className="w-24 px-1.5 py-1 text-[11px] bg-white border border-slate-200 rounded"
                         />
+                        <select
+                          value={editMeta.envelope_profile}
+                          onChange={(e) =>
+                            setEditMeta({
+                              ...editMeta,
+                              envelope_profile: e.target.value as SfxEnvelopeProfile,
+                            })
+                          }
+                          className="w-28 px-1.5 py-1 text-[11px] bg-white border border-slate-200 rounded"
+                          title="音效类型（决定自动裁剪上限）"
+                        >
+                          {ENVELOPE_PROFILES.map((profile) => (
+                            <option key={profile} value={profile}>
+                              {ENVELOPE_PROFILE_LABELS[profile]}
+                            </option>
+                          ))}
+                        </select>
                       </div>
                     ) : (
                       <>
@@ -470,7 +571,24 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
                     )}
                   </td>
                   <td className="px-3 py-2 text-[11px] text-slate-600 font-mono-tabular">
-                    {item.duration_ms ? `${(item.duration_ms / 1000).toFixed(2)}s` : '—'}
+                    <div>{item.duration_ms ? `${(item.duration_ms / 1000).toFixed(2)}s` : '—'}</div>
+                    {typeof item.lufs === 'number' && (
+                      <div className="text-[10px] text-slate-400">{item.lufs.toFixed(1)} LUFS</div>
+                    )}
+                    {item.warnings && item.warnings.length > 0 && (
+                      <div className="mt-0.5 flex flex-wrap gap-1">
+                        {item.warnings.map((warning) => (
+                          <span
+                            key={warning}
+                            title={warning}
+                            className="inline-flex items-center gap-0.5 rounded bg-amber-50 px-1 py-0.5 text-[10px] text-amber-700"
+                          >
+                            <AlertTriangle className="w-3 h-3" />
+                            {WARNING_LABELS[warning] ?? warning}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-2 text-[11px] text-slate-600">
                     {SOURCE_LABELS[item.source_type ?? 'builtin_cc0'] ?? item.source_type}
@@ -515,6 +633,15 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
                         <>
                           <button
                             type="button"
+                            onClick={() => handleNormalize(item.key, item.label)}
+                            disabled={busy || !item.available}
+                            title="按音效类型重新标准化（去静音 / 裁剪 / 统一响度）"
+                            className="w-6 h-6 flex items-center justify-center rounded border border-slate-200 text-slate-500 hover:border-blue-400 hover:text-blue-700 disabled:opacity-40"
+                          >
+                            <Wand2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => {
                               setEditingKey(item.key);
                               setEditMeta({
@@ -522,6 +649,7 @@ export const SfxLibraryView: React.FC<SfxLibraryViewProps> = ({
                                 group: item.group || '动作',
                                 category: item.category || '',
                                 fallback_key: item.fallback_key || '',
+                                envelope_profile: item.envelope_profile ?? 'transient',
                               });
                             }}
                             title="编辑信息"
