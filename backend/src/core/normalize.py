@@ -1136,6 +1136,236 @@ def is_psychological_lead(text: Any) -> bool:
     return bool(_PSYCHOLOGICAL_LEAD_RE.search(coerce_str(text)))
 
 
+#: Patch v4.45：跨 Beat 话轮状态（三态状态机）。
+#:
+#: * ``narration``——纯旁白 / 引导句，旁白声线朗读；
+#: * ``thought``——内心活动 / 回忆，固定 ``speaker_role="narrator"``、
+#:   ``speaker_gender="unknown"``，并且**不参与**连续开口说话人继承；
+#: * ``speech``——角色开口，绑定具体说话人。
+TURN_STATE_NARRATION = "narration"
+TURN_STATE_THOUGHT = "thought"
+TURN_STATE_SPEECH = "speech"
+
+DIALOGUE_TURN_STATES: tuple[str, ...] = (
+    TURN_STATE_NARRATION,
+    TURN_STATE_THOUGHT,
+    TURN_STATE_SPEECH,
+)
+
+#: 引导句以这些标点收尾时，它后面**紧邻**的纯引号 Beat 才归它管辖。
+TURN_LEAD_ENDINGS: tuple[str, ...] = ("：", ":", "——")
+
+#: 通用「说话动词」语义集合（Patch v4.45）。
+#:
+#: 状态机只做「这句话是不是角色开口」的结构判断，不认任何具体作品的角色名；
+#: 命中本集合且能从引导句里识别出明确说话人时，才把下一条纯引号 Beat 绑到
+#: 该角色的 ``SPEECH`` 态。
+SPEECH_LEAD_KEYWORDS: tuple[str, ...] = (
+    "说道",
+    "说",
+    "开口",
+    "问道",
+    "问",
+    "答道",
+    "回答",
+    "回应",
+    "喊道",
+    "喊",
+    "叫道",
+    "叫",
+    "吼道",
+    "吼",
+    "骂道",
+    "骂",
+    "低语",
+    "低声",
+    "喃喃",
+    "嘟囔",
+    "嘀咕",
+    "念道",
+    "笑道",
+    "冷笑",
+    "叹道",
+    "插嘴",
+    "补充",
+    "吩咐",
+    "命令",
+    "宣布",
+)
+
+#: 引导句开头这些字说的是「某个人」，不是角色名（不能硬猜）。
+_TURN_NAME_STOP_HEADS: frozenset[str] = frozenset(
+    {"他", "她", "它", "我", "你", "咱", "众", "有", "两", "三", "旁白", "解说", "声音"}
+)
+
+#: 从引导句里抽角色名时允许的汉字长度（2~4 字）。
+_TURN_NAME_HEAD_RE = re.compile(r"^[\u4e00-\u9fff]{2,4}")
+
+
+def _turn_character_tables(
+    characters: Any = (),
+) -> tuple[dict[str, str], dict[str, str]]:
+    """把角色档案拆成 ``(姓名/别名 → 规范名, 规范名 → 性别)`` 两张表。
+
+    用 ``getattr`` 读取，兼容 ``CharacterProfile`` 与任何带同名属性的鸭子对象，
+    避免 ``core.normalize`` 反向依赖 ``core.schemas``。
+    """
+    alias_to_name: dict[str, str] = {}
+    gender_by_name: dict[str, str] = {}
+    for character in characters or ():
+        name = coerce_str(getattr(character, "name", ""))
+        if not name:
+            continue
+        gender = coerce_str(getattr(character, "gender", "unknown")).lower()
+        if gender not in SPEAKER_GENDERS:
+            gender = "unknown"
+        gender_by_name.setdefault(name, gender)
+        alias_to_name.setdefault(name, name)
+        for alias in getattr(character, "aliases", None) or ():
+            alias_text = coerce_str(alias)
+            if alias_text:
+                alias_to_name.setdefault(alias_text, name)
+    return alias_to_name, gender_by_name
+
+
+def _turn_speaker_from_lead(
+    lead: str,
+    alias_to_name: Mapping[str, str],
+) -> str:
+    """从引导句里识别「明确说话人」；识别不出时返回 ``""``。
+
+    判据（Patch v4.45）：
+
+    1. 引导句里出现了已登记角色的本名 / 别名 → 直接返回规范名；
+    2. 否则取引导句开头的 2~3 个汉字（不以代词开头）作为名字候选，
+       且候选之后出现说话动词 → 返回该候选（性别未知，交给下游补）。
+    """
+    text = coerce_str(lead).strip()
+    if not text:
+        return ""
+    hits = [
+        (text.find(alias), alias, canonical)
+        for alias, canonical in alias_to_name.items()
+        if alias and alias in text
+    ]
+    if hits:
+        hits.sort(key=lambda item: (item[0], -len(item[1])))
+        return hits[0][2]
+    head_match = _TURN_NAME_HEAD_RE.match(text)
+    if not head_match:
+        return ""
+    head = head_match.group(0)
+    for size in (2, 3, 4):
+        if len(head) < size:
+            break
+        candidate = head[:size]
+        if candidate in _TURN_NAME_STOP_HEADS:
+            continue
+        if candidate[0] in _TURN_NAME_STOP_HEADS:
+            continue
+        if any(verb in text[size:] for verb in SPEECH_LEAD_KEYWORDS):
+            return candidate
+    return ""
+
+
+def apply_dialogue_turn_state_machine(
+    beats: Sequence[dict[str, Any]],
+    *,
+    characters: Any = (),
+) -> list[dict[str, Any]]:
+    """跨 Beat 话轮状态机（Patch v4.45）。
+
+    模型是「一句一句」写的，单看一条 Beat 永远分不清下面这三种情况：
+
+    * 旁白念出一句引导语（``他心想：`` / ``恩彗说：``），真正的台词在**下一条**；
+    * 下一条纯引号 Beat 是**内心活动**（该留在旁白声线，不能被当成角色开口）；
+    * 下一条纯引号 Beat 是**角色开口**但没有标说话人（该绑到引导句里的角色）。
+
+    这里按顺序维护「上一条是哪种引导」的状态，把引导意图**传递**到下一条紧邻
+    纯引号 Beat 上：
+
+    * 上一条为 narrator、以 :data:`TURN_LEAD_ENDINGS` 收尾、且命中心理引导语义
+      → 下一条纯引号 Beat 强制 ``THOUGHT``（``speaker_role="narrator"``、
+      ``speaker_gender="unknown"``），并清零连续开口说话人状态；
+    * 上一条为 narrator、以引导标点收尾、且识别出明确说话人 → 下一条未标说话人
+      的纯引号 Beat 进入该角色 ``SPEECH`` 态并绑定说话人；
+    * 其余情况保持 ``NARRATION`` / 已有 ``SPEECH`` 归属不变。
+
+    写回的 ``turn_state`` 是**内部字段**：:func:`normalize_script_payload` 只按
+    白名单取键，不会把它落进剧本契约；它只用于让后续的
+    :func:`apply_dialogue_speaker_inheritance` 识别「心理独白已被锁死」。
+    """
+    alias_to_name, gender_by_name = _turn_character_tables(characters)
+    result: list[dict[str, Any]] = []
+
+    # 上一条是不是「带引导标点的 narrator 引导句」，以及它携带的意图。
+    prev_is_lead = False
+    prev_is_thought_lead = False
+    prev_speaker = ""
+
+    for raw in beats:
+        if not isinstance(raw, dict):
+            continue
+        beat = dict(raw)
+        narration = coerce_str(beat.get("narration_text"))
+        quoted = extract_quoted_text(narration)
+        role = coerce_str(beat.get("speaker_role"))
+        is_narrator = not role or role.strip().lower() in NARRATOR_ROLE_NAMES
+
+        if quoted is not None:
+            if is_narrator and prev_is_lead and prev_is_thought_lead:
+                # 心理 / 回忆引导：内心话留在旁白声线，且打断连续对话序列。
+                beat["speaker_role"] = "narrator"
+                beat["speaker_gender"] = "unknown"
+                beat["turn_state"] = TURN_STATE_THOUGHT
+                prev_speaker = ""
+            elif is_narrator and prev_is_lead and prev_speaker:
+                # 显式开口引导（「某某说：」）→ 绑定到该角色的开口态。
+                beat["speaker_role"] = prev_speaker
+                beat["speaker_gender"] = gender_by_name.get(prev_speaker, "unknown")
+                beat["turn_state"] = TURN_STATE_SPEECH
+            elif not is_narrator:
+                beat["turn_state"] = TURN_STATE_SPEECH
+                prev_speaker = role
+            else:
+                # 没有引导句可依据的纯引号 Beat：状态留给后续继承决定。
+                beat["turn_state"] = TURN_STATE_SPEECH
+            result.append(beat)
+            # 纯引号 Beat 不是引导句，但它本身可以是「带括号引号的引导」之外的
+            # 普通话轮：下一条同类 Beat 不再沿用这个引导意图。
+            prev_is_lead = False
+            prev_is_thought_lead = False
+            if beat["turn_state"] == TURN_STATE_THOUGHT:
+                prev_speaker = ""
+            continue
+
+        # 非纯引号 Beat：旁白 / 引导句。
+        beat["turn_state"] = TURN_STATE_NARRATION
+        lead_text = narration.strip()
+        ends_with_lead_punct = any(
+            lead_text.endswith(punct) for punct in TURN_LEAD_ENDINGS
+        )
+        if not is_narrator:
+            # 角色自己念引导语时，同样把意图带给下一句。
+            prev_speaker = role
+            prev_is_lead = ends_with_lead_punct
+            prev_is_thought_lead = is_psychological_lead(lead_text)
+        elif ends_with_lead_punct:
+            prev_is_thought_lead = is_psychological_lead(lead_text)
+            prev_speaker = (
+                ""
+                if prev_is_thought_lead
+                else _turn_speaker_from_lead(lead_text, alias_to_name)
+            )
+            prev_is_lead = True
+        else:
+            prev_is_lead = False
+            prev_is_thought_lead = False
+            prev_speaker = ""
+        result.append(beat)
+    return result
+
+
 def resolve_dialogue_speaker_inheritance(
     beats: Sequence[Mapping[str, Any]],
     *,
@@ -1159,6 +1389,13 @@ def resolve_dialogue_speaker_inheritance(
 
     for beat in beats:
         if not isinstance(beat, Mapping):
+            continue
+        # Patch v4.45：心理独白已被话轮状态机锁定，既不被上一句角色覆盖，
+        # 也不作为「连续开口」的起点污染后面的纯引号 Beat。
+        if coerce_str(beat.get("turn_state")).lower() == TURN_STATE_THOUGHT:
+            last_speaker = ""
+            last_gender = ""
+            last_panel_index = None
             continue
         quoted = extract_quoted_text(beat.get("narration_text"))
         role = coerce_str(beat.get("speaker_role"))

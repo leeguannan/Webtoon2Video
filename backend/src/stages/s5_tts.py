@@ -169,7 +169,10 @@ _SLOT_GENDER: dict[str, str] = {
     "male_antagonist": "male",
     # Patch v4.27：Stage 4 也会写这两个槽位，缺一项就会按「未知性别」兜底。
     "male_mature": "male",
+    # Patch v4.45：未登记角色的性别化通用声线槽位。
+    "male_supporting": "male",
     "female": "female",
+    "female_supporting": "female",
     "female_lead": "female",
     "female_mature": "female",
     "female_antagonist": "female",

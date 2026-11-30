@@ -661,7 +661,10 @@ def segment_episode(
     blocks = merge_standalone_text_boxes(blocks, canvas, img_width=canvas_width)
     # Patch v4.44：动作风格把孤立拟声字 / 特效碎片并入紧邻的主动作画面。
     if segment_spec is not None and segment_spec.merge_sfx_fragments:
-        blocks = merge_sfx_fragment_blocks(blocks, img_width=canvas_width)
+        # Patch v4.45：传完整画布，让闭合外框的独立格受保护、合并后统一重裁边距。
+        blocks = merge_sfx_fragment_blocks(
+            blocks, img_width=canvas_width, image=canvas
+        )
 
     def slice_numbers(top: int, bottom: int) -> tuple[int, int]:
         """面板覆盖的原始切片区间（1 起）。"""
@@ -1184,6 +1187,30 @@ def _split_oversized(
     return pieces
 
 
+def _cluster_cut_points(cuts: list[int], *, min_distance: int) -> list[int]:
+    """把同一道分隔带上的近邻切点并成一刀（Patch v4.45）。
+
+    多路切缝信号（白留白带、单色均匀带、暗色过渡带）会各自报出同一条带子的
+    中点；带子比 ``min_gap`` 更宽时，同一条带子还可能被报两次。这些切点彼此
+    距离小于最小缝宽，属于**同一道缝**，只保留一个（取组内均值）——否则同一处
+    会被切两刀，夹出一个薄片废格。
+
+    参数 ``min_distance`` 传最小缝宽（``min_gap_px(width)``）：距离小于它
+    的切点一定落在同一条分隔带里。
+    """
+    if not cuts:
+        return []
+    cluster_gap = max(1, int(min_distance))
+    ordered = sorted({int(cut) for cut in cuts})
+    groups: list[list[int]] = [[ordered[0]]]
+    for cut in ordered[1:]:
+        if cut - groups[-1][-1] < cluster_gap:
+            groups[-1].append(cut)
+        else:
+            groups.append([cut])
+    return [int(round(sum(group) / len(group))) for group in groups]
+
+
 def cut_atomic_blocks(
     image: np.ndarray,
     *,
@@ -1201,6 +1228,8 @@ def cut_atomic_blocks(
       过渡带」（黑底漫画的画格分隔带），并对每条带子做
       :func:`_has_local_structure` 保护——深黑底 + 高亮对白框的高潮格绝不能
       被当成过渡带切开；
+    * **Patch v4.45**：多路信号报出的近邻切点（彼此距离 < ``min_gap``）先一维
+      聚类合并，同一条分隔带只切一刀，避免切出薄片废格；
     * 每块首尾的纯色边距被裁掉（每侧保留 ``margin`` 像素）；
     * 单块仍超过 ``max_height`` 时由 :func:`_split_oversized` 兜底切分。
 
@@ -1225,7 +1254,8 @@ def cut_atomic_blocks(
             if _has_local_structure(band):
                 continue
             cuts.append((start + end) // 2)
-    cuts = sorted(set(cuts))
+    # Patch v4.45：多路信号可能对同一条分隔带各报一个切点，先按最小缝宽聚类。
+    cuts = _cluster_cut_points(cuts, min_distance=gap)
     bounds = [0, *cuts, height]
     blocks: list[tuple[int, int]] = []
     for index in range(len(bounds) - 1):
@@ -1535,6 +1565,7 @@ def merge_sfx_fragment_blocks(
     blocks: list[tuple[int, int]],
     *,
     img_width: int,
+    image: np.ndarray | None = None,
     fragment_height_ratio: float = SFX_FRAGMENT_MAX_HEIGHT_RATIO,
     gap_ratio: float = SFX_FRAGMENT_MAX_GAP_RATIO,
     max_height_ratio: float = TEXT_BOX_MERGE_MAX_HEIGHT_RATIO,
@@ -1554,10 +1585,31 @@ def merge_sfx_fragment_blocks(
     合并方向：优先并入**上方**已合并的块（那通常是主动作画面）；若首块就是
     碎片，则并入紧随其后的动作画面。合并后保留中间间距（与
     :func:`merge_standalone_text_boxes` 的口径一致）。
+
+    **Patch v4.45**：传入 ``image``（完整画布）时启用形态学保护——
+
+    * 具备闭合漫画外框的独立格（``has_closed_border_frame`` 为真）无论多矮都
+      受保护：它既不会被当碎片吸收，也不会被当成其他碎片的合并目标；
+    * 合并结束后对每块统一跑一次 :func:`_trim_uniform_edges`，消除合并引入的
+      多余纯色边距。
+
+    ``image=None``（旧调用）时行为与 v4.44 完全一致。
     """
     if len(blocks) < 2:
         return list(blocks)
     width = max(1, int(img_width))
+    gray: np.ndarray | None = None
+    if image is not None:
+        gray = image if image.ndim == 2 else to_gray(image)
+
+    def _is_protected(block: tuple[int, int]) -> bool:
+        if gray is None:
+            return False
+        top = max(0, int(block[0]))
+        bottom = min(int(gray.shape[0]), int(block[1]))
+        if bottom - top <= 0:
+            return False
+        return has_closed_border_frame(gray[top:bottom])
     fragment_max_height = width * float(fragment_height_ratio)
     gap_limit = width * float(gap_ratio)
     max_merged_height = min(MAX_ATOMIC_BLOCK_HEIGHT, int(width * float(max_height_ratio)))
@@ -1571,24 +1623,28 @@ def merge_sfx_fragment_blocks(
 
     index = 0
     while index < total:
-        if not _is_fragment(pending[index]):
+        if _is_protected(pending[index]) or not _is_fragment(pending[index]):
             merged.append(pending[index])
             index += 1
             continue
-        # 收集连续碎片段 [index, end)
+        # 收集连续碎片段 [index, end)（画了闭合外框的格子不算碎片）
         end = index
-        while end < total and _is_fragment(pending[end]):
+        while (
+            end < total
+            and _is_fragment(pending[end])
+            and not _is_protected(pending[end])
+        ):
             end += 1
         run_top = pending[index][0]
         run_bottom = pending[end - 1][1]
         # 上方主动作画面 / 下方主动作画面，谁更近就并谁（上方优先）。
         target: tuple[int, tuple[int, int]] | None = None
-        if merged:
+        if merged and not _is_protected(merged[-1]):
             prev = merged[-1]
             gap_up = run_top - prev[1]
             if 0 <= gap_up < gap_limit:
                 target = (0, (prev[0], run_bottom))
-        if target is None and end < total:
+        if target is None and end < total and not _is_protected(pending[end]):
             nxt = pending[end]
             gap_down = nxt[0] - run_bottom
             if 0 <= gap_down < gap_limit:
@@ -1603,4 +1659,17 @@ def merge_sfx_fragment_blocks(
             continue
         merged.extend(pending[index:end])
         index = end
+
+    if gray is not None and merged:
+        # Patch v4.45：任何跨块合并完成后统一重裁一次纯色边距。
+        retrimmed: list[tuple[int, int]] = []
+        for top, bottom in merged:
+            local_top, local_bottom = _trim_uniform_edges(
+                gray[top:bottom], margin=PANEL_WHITE_MARGIN_PX
+            )
+            if local_bottom - local_top <= 0:
+                retrimmed.append((top, bottom))
+                continue
+            retrimmed.append((top + local_top, top + local_bottom))
+        merged = retrimmed
     return merged

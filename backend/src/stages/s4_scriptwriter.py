@@ -33,6 +33,7 @@ from core.normalize import (
     MIN_DIALOGUE_CHARS,
     MIN_SPEED_OVERRIDE,
     apply_dialogue_speaker_inheritance,
+    apply_dialogue_turn_state_machine,
     coerce_float,
     coerce_str,
     coerce_str_list,
@@ -835,6 +836,125 @@ def _build_story_context_panels(
         reference_only_ids &= kept_ids
         story_context = kept
     return story_context, reference_only_ids
+
+
+#: Patch v4.45：被剔除纯字卡的**画外语义**通道。
+#:
+#: 视觉池与语义通道解耦后，纯排版剧情字卡（白底/黑底旁白卡、系统弹窗卡）
+#: 不再进入画面渲染池，但它**写着剧情**——直接丢掉会把剧情剪断。所以把它的
+#: 文字按分镜序号区间收集起来，以「画外参考」的身份回灌给 4A / 4B：可以
+#: 自然融进相邻镜头的解说，但绝不能把它的 panel_id 写进 ``target_panel_ids``。
+OFF_CAMERA_NOTE_HEADER = (
+    "【画外转场/系统文字参考（已从画面剔除，请自然融入相邻镜头解说，"
+    "严禁把其 panel_id 写入 target_panel_ids）】"
+)
+
+#: 场景摘要里「文字内容」的引导片段：命中时只取其后内容，避免把
+#: 「纯黑背景上写着」这类画面描述念进解说。
+_TEXT_CARD_CONTENT_MARKERS: tuple[str, ...] = (
+    "写着",
+    "写有",
+    "显示",
+    "内容为",
+    "文字为",
+    "文案为",
+    "上写",
+)
+
+#: 画外参考单条文本的长度上限（防止整段摘要灌进提示词）。
+_OFF_CAMERA_TEXT_MAX_CHARS = 160
+
+#: 平台噪声类型：既不进画面，也不进语义（与 ``exclude_pure_text_cards`` 同口径）。
+_PLATFORM_NOISE_TYPES: frozenset[str] = frozenset(
+    {"copyright_notice", "promo_banner"}
+)
+
+
+def _text_card_text_content(panel: Any) -> str:
+    """抽出一张纯字卡「写着的那句话」（Patch v4.45）。"""
+    parts: list[str] = []
+    for bubble in getattr(panel, "dialogues", ()) or ():
+        text = coerce_str(getattr(bubble, "text", "")).strip()
+        if text:
+            parts.append(text)
+    summary = coerce_str(getattr(panel, "scene_summary", "")).strip()
+    if not parts and summary:
+        content = summary
+        for marker in _TEXT_CARD_CONTENT_MARKERS:
+            position = content.find(marker)
+            if position >= 0:
+                tail = content[position + len(marker) :].strip(" ：:，,。")
+                if tail:
+                    content = tail
+                break
+        parts.append(content)
+    text = "；".join(part for part in parts if part).strip()
+    if len(text) > _OFF_CAMERA_TEXT_MAX_CHARS:
+        text = text[:_OFF_CAMERA_TEXT_MAX_CHARS].rstrip() + "…"
+    return text
+
+
+def collect_off_camera_text_notes(
+    all_panels: Sequence[PanelVisionInfo],
+    ordered_panel_ids: Sequence[str],
+) -> dict[str, list[str]]:
+    """收集被剔除纯字卡的文字，按「相邻分镜」归位（Patch v4.45）。
+
+    返回 ``{anchor_panel_id: [text, ...]}``：
+
+    * 平台噪声（版权声明 / 推广尾页）**不进语义**，直接跳过；
+    * 其余「画面上只有文字」的格子在视觉池里被剔除，但它的文字挂到画布顺序上
+      **之前最近的有效分镜**；前面没有有效分镜时挂到之后最近的；
+    * 锚点只可能是 ``ordered_panel_ids`` 里的分镜，保证拿到画外参考的幕
+      一定能把它融进自己的解说。
+    """
+    ordered = [str(panel_id) for panel_id in ordered_panel_ids]
+    index_of = {panel_id: index for index, panel_id in enumerate(ordered)}
+    if not index_of:
+        return {}
+
+    notes: dict[str, list[str]] = {}
+    last_anchor: str = ""
+    pending: list[str] = []
+    for panel in all_panels:
+        panel_id = str(getattr(panel, "panel_id", ""))
+        non_story_type = coerce_str(getattr(panel, "non_story_type", "none")) or "none"
+        if non_story_type in _PLATFORM_NOISE_TYPES:
+            continue
+        is_card = bool(getattr(panel, "is_pure_text_card", False)) or is_text_only_card(
+            panel
+        )
+        if not is_card:
+            if panel_id in index_of:
+                last_anchor = panel_id
+                if pending:
+                    notes.setdefault(panel_id, []).extend(pending)
+                    pending = []
+            continue
+        text = _text_card_text_content(panel)
+        if not text:
+            continue
+        if last_anchor:
+            notes.setdefault(last_anchor, []).append(text)
+        else:
+            pending.append(text)
+    if pending and ordered:
+        notes.setdefault(ordered[0], []).extend(pending)
+    return notes
+
+
+def _off_camera_notes_block(
+    notes: Mapping[str, Sequence[str]],
+    panel_ids: Sequence[str],
+) -> str:
+    """把某个分镜窗口内的画外参考渲染成提示词片段（空则返回 ``""``）。"""
+    lines: list[str] = []
+    for panel_id in panel_ids:
+        for text in notes.get(str(panel_id), ()):
+            lines.append(f"- 与 {panel_id} 相邻、已从画面剔除的文字：{text}")
+    if not lines:
+        return ""
+    return OFF_CAMERA_NOTE_HEADER + "\n" + "\n".join(lines)
 
 
 def _chapter_panel_span(
@@ -2837,12 +2957,103 @@ _QUOTED_SPEECH_RE = re.compile(r"“([^”]+)”")
 #: 角色槽位 → 性别（``speaker_role`` 填的是槽位名而不是人名时用）。
 _GENDER_BY_ROLE_SLOT: dict[str, str] = {
     "male_lead": "male",
+    "male_supporting": "male",
     "male_antagonist": "male",
+    "male_mature": "male",
     "male": "male",
     "female_lead": "female",
+    "female_supporting": "female",
+    "female_antagonist": "female",
     "female_mature": "female",
     "female": "female",
 }
+
+#: Patch v4.45：开放世界实体识别产出的**匿名占位**说话人标记。
+#:
+#: Stage 3b 被要求「身份未确认时写匿名占位，不得套用已有角色名」，
+#: 这些占位会原样流进 ``speaker_role``。它们绝不能当成角色本名去命中
+#: 主角专属音色，必须按性别路由到通用声线槽位。
+_ANONYMOUS_SPEAKER_MARKERS: tuple[str, ...] = (
+    "未登记",
+    "未注册",
+    "未识别",
+    "未确认",
+    "神秘角色",
+    "未知角色",
+    "匿名角色",
+    "unknown_role",
+    "anonymous",
+)
+
+#: 匿名占位 → 通用声线槽位（按性别）。
+_ANONYMOUS_ROLE_SLOTS: dict[str, str] = {
+    "male": "male_supporting",
+    "female": "female_supporting",
+}
+
+
+def is_anonymous_speaker_role(role: Any) -> bool:
+    """``speaker_role`` 是不是「身份未确认」的匿名占位（Patch v4.45）。"""
+    text = coerce_str(role).strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    if any(marker in text for marker in _ANONYMOUS_SPEAKER_MARKERS):
+        return True
+    if any(marker in lowered for marker in _ANONYMOUS_SPEAKER_MARKERS):
+        return True
+    # 「未登记男性 / 未登记女性 / 神秘男性」这类占位必须命中；但真正的角色名
+    # （「路人甲」被登记成角色时不算）交给角色表判断。
+    return False
+
+
+def _anonymous_role_gender(role: str) -> str:
+    """从匿名占位字面里读出性别（读不出返回 ``""``）。"""
+    text = coerce_str(role)
+    if "女" in text:
+        return "female"
+    if "男" in text:
+        return "male"
+    return ""
+
+
+def route_anonymous_speaker_beats(
+    beats: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """匿名说话人安全路由（Patch v4.45）。
+
+    开放世界实体识别要求「未知角色用匿名占位」，但匿名占位如果原样留在
+    ``speaker_role`` 里，Stage 5 会把它当「一个没配音色的角色」处理，最后
+    退回旁白；更糟的是被强行套用某个主角名时，会直接借用主角专属音色。
+
+    这里把匿名占位**确定性**地收敛到性别化通用声线槽位：
+
+    * 字面带「男」→ ``male_supporting``；
+    * 字面带「女」→ ``female_supporting``；
+    * 字面看不出性别但 ``speaker_gender`` 有值 → 按该性别走对应槽位；
+    * 仍然判不出 → 退回 ``narrator``（旁白声线），绝不借用主角音色。
+    """
+    result: list[dict[str, Any]] = []
+    for raw in beats:
+        if not isinstance(raw, dict):
+            continue
+        beat = dict(raw)
+        role = coerce_str(beat.get("speaker_role")).strip()
+        if is_anonymous_speaker_role(role):
+            gender = _anonymous_role_gender(role)
+            declared = coerce_str(beat.get("speaker_gender")).lower()
+            if not gender and declared in ("male", "female"):
+                gender = declared
+            slot = _ANONYMOUS_ROLE_SLOTS.get(gender)
+            if slot:
+                beat["speaker_role"] = slot
+                beat["speaker_gender"] = gender
+            else:
+                beat["speaker_role"] = "narrator"
+                beat["speaker_gender"] = "unknown"
+        result.append(beat)
+    return result
+
 
 #: 说话引导动词（用于从引号外文本推断说话人）。
 _SPEECH_VERBS: tuple[str, ...] = (
@@ -3670,6 +3881,7 @@ async def _write_narration_chapter(
     scene_directives: str = "",
     character_lock: str = "",
     style_profile: StyleProfileSpec | None = None,
+    off_camera_notes: str = "",
 ) -> list[dict]:
     """Step 4B：对一章故事做一次拆拍调用，产出这一章的解说句草稿。
 
@@ -3713,6 +3925,7 @@ async def _write_narration_chapter(
                     beat_budget=chunk_budget,
                     scene_directives=scene_directives,
                     character_lock=character_lock,
+                    off_camera_notes=off_camera_notes,
                     style_profile=style_profile,
                 )
             )
@@ -3734,7 +3947,12 @@ async def _write_narration_chapter(
             "PREVIOUS_TAIL": previous_tail or "（本话开头，没有上一句需要衔接）",
             "ALIGNMENT_FEEDBACK": alignment_feedback or "（首轮，没有需要修正的问题）",
             "BEAT_BUDGET": beat_budget or "按故事节奏自行决定条数",
-            "SCENE_DIRECTIVES": scene_directives or "（本幕没有额外约束）",
+            # Patch v4.45：画外参考（被剔除纯字卡上的剧情文字）跟着本幕一起给，
+            # 让模型把它自然融进相邻镜头，而不是因为「画面被剔除」丢掉剧情。
+            "SCENE_DIRECTIVES": "\n".join(
+                part for part in (scene_directives, off_camera_notes) if part
+            )
+            or "（本幕没有额外约束）",
             "STYLE_GUIDANCE": load_style_guidance(style_profile)
             or "（本作品按标准剧情言情风格撰写）",
         },
@@ -3777,6 +3995,7 @@ async def _write_narration_chapter(
             beat_budget=half_budgets[0],
             scene_directives=scene_directives,
             character_lock=character_lock,
+            off_camera_notes=off_camera_notes,
             style_profile=style_profile,
         )
         right = await _write_narration_chapter(
@@ -3796,6 +4015,7 @@ async def _write_narration_chapter(
             beat_budget=half_budgets[1],
             scene_directives=scene_directives,
             character_lock=character_lock,
+            off_camera_notes=off_camera_notes,
             style_profile=style_profile,
         )
         return left + right
@@ -4139,6 +4359,18 @@ async def write_episode_script(
             file=sys.stderr,
         )
 
+    # Patch v4.45：视觉池与语义通道解耦——被剔除的纯字卡不进画面，但它写着的
+    # 剧情文字按「相邻分镜」收集成画外参考，回灌 4A / 4B，剧情不断。
+    off_camera_notes_by_panel = collect_off_camera_text_notes(
+        all_panels, ordered_panel_ids
+    )
+    if off_camera_notes_by_panel:
+        print(
+            "[s4_scriptwriter] 画外语义参考已收集："
+            + "、".join(sorted(off_camera_notes_by_panel)),
+            file=sys.stderr,
+        )
+
     # Patch v3.2 Patch 12：纯字卡（白底黑字 PPT）从撰稿上下文里硬剔除，
     # overview / 4A 故事反写 / 4B 候选池都看不到它，避免被念成 PPT 朗读。
     overview = await _write_overview(
@@ -4163,6 +4395,15 @@ async def write_episode_script(
         active_scenes if scene_mode else [],
         reference_only_ids,
     )
+    # Patch v4.45：4A 也拿到画外语义参考（整话范围），被剔除字卡上的剧情
+    # 仍在故事反写里被讲出来，只是不会成为画面。
+    off_camera_notes_text = _off_camera_notes_block(
+        off_camera_notes_by_panel, ordered_panel_ids
+    )
+    if off_camera_notes_text:
+        storyboard_constraints = (
+            f"{storyboard_constraints}\n{off_camera_notes_text}".strip()
+        )
 
     # ------------------------------------------------------------------
     # Stage 4A：整话通读 → 故事反写（章节稿）
@@ -4404,6 +4645,9 @@ async def write_episode_script(
                 scene_directives=_scene_directives_block(scene),
                 character_lock=canonicalizer_lock(canonicalizer),
                 style_profile=style_profile,
+                off_camera_notes=_off_camera_notes_block(
+                    off_camera_notes_by_panel, window
+                ),
             )
             if not raw_beats:
                 chapter_errors.append(
@@ -4434,6 +4678,11 @@ async def write_episode_script(
         # Patch v3.4 Patch 17：相邻重复对白去重（同一句连说两遍）+ 连续对白
         # 说话人继承（没写「XX说：」的纯引号对白继承上一句的说话人）。
         merged_beats = deduplicate_adjacent_beats(merged_beats)
+        # Patch v4.45：跨 Beat 话轮状态机——先锁心理 THOUGHT，再让连续开口
+        # 对白继承说话人。顺序不能反：继承会把心理独白当成「同一人接着说」。
+        merged_beats = apply_dialogue_turn_state_machine(
+            merged_beats, characters=context.characters
+        )
         merged_beats = apply_dialogue_speaker_inheritance(merged_beats)
         for index, beat in enumerate(merged_beats, start=1):
             beat["beat_id"] = f"b{index}"
@@ -4551,6 +4800,9 @@ async def write_episode_script(
                     scene_directives=_scene_directives_block(scene),
                     character_lock=canonicalizer_lock(canonicalizer),
                     style_profile=style_profile,
+                    off_camera_notes=_off_camera_notes_block(
+                        off_camera_notes_by_panel, window
+                    ),
                 )
                 if not new_beats:
                     continue
@@ -4567,6 +4819,10 @@ async def write_episode_script(
                 merged_beats, characters=context.characters
             )
             merged_beats = deduplicate_adjacent_beats(merged_beats)
+            # Patch v4.45：同主流程——状态机先于说话人继承。
+            merged_beats = apply_dialogue_turn_state_machine(
+                merged_beats, characters=context.characters
+            )
             merged_beats = apply_dialogue_speaker_inheritance(merged_beats)
             # Patch v4.39：补写是「整幕重讲」，补进来的句子必须回到本幕的
             # 位置上，否则会挂在别的幕的句子中间（画面是对的、位置是错的）。
@@ -4697,6 +4953,11 @@ async def write_episode_script(
             extra_names=[name for name in extra_names if name],
             extra_texts=extra_texts,
         )
+
+    # Patch v4.45：匿名说话人安全路由——开放世界占位（未登记男性 / 神秘角色…）
+    # 收敛到性别化通用声线槽位，绝不借用主角专属音色。
+    merged_beats = route_anonymous_speaker_beats(merged_beats)
+    payload["beats"] = merged_beats
 
     normalized = normalize_script_payload(
         payload,

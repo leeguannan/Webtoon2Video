@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from core import normalize
 from core.config import AppConfig, WorkspaceConfig
 from core.normalize import (
     SFX_CUE_ALIASES,
@@ -242,8 +243,30 @@ def test_resolve_sfx_asset_returns_none_when_nothing_available(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 # 5) Web API
 # ---------------------------------------------------------------------------
+def _isolate_assets(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    """把整条链路的「盘面」都指到临时目录（Patch v4.45）。
+
+    要同时改三处，少一处就会漏读真实素材：
+
+    * ``s7_renderer.assets_root`` —— 解析素材文件时用；
+    * ``web.server.assets_root`` —— 读 ``SOURCES_CC0.json`` 用；
+    * ``core.config.assets_root`` —— ``core.normalize`` 在函数内
+      ``from core.config import assets_root``，只改前两处它照样读真实目录，
+      本机的自定义音效注册表就会被带进 ``/api/sfx-library``（24 → 26）。
+
+    另外清一次自定义音效注册表缓存（键为配置路径 + mtime），避免换盘面后
+    命中上一轮留下的缓存。
+    """
+    monkeypatch.setattr(s7_renderer, "assets_root", lambda: root)
+    monkeypatch.setattr("web.server.assets_root", lambda: root)
+    monkeypatch.setattr("core.config.assets_root", lambda: root)
+    monkeypatch.setattr(normalize, "_SFX_REGISTRY_CACHE", {})
+
+
 @pytest.fixture()
-def client(tmp_path: Path) -> TestClient:
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """默认把盘面隔离到空的临时目录（Patch v4.45）。"""
+    _isolate_assets(monkeypatch, tmp_path / "assets")
     config = AppConfig(workspace=WorkspaceConfig(root=tmp_path / "ws"))
     return TestClient(create_app(config))
 

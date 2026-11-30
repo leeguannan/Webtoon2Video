@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Download,
   Eye,
@@ -517,6 +518,14 @@ const SCRIPT_FILTER_LABELS: Record<ScriptFilterKey, string> = {
   custom_tts: '自定义送音',
   voice_tuned: '改过音色/语速',
 };
+
+/**
+ * Patch v4.45：批量说话人批改里「未标记」的哨兵值。
+ *
+ * 用哨兵而不是空字符串，是因为 `<select>` 的空值同时代表「没选」——
+ * 两者必须区分开，否则用户选「未标记」会被当成没选择而拒绝执行。
+ */
+const BULK_ROLE_UNMARKED = '__unmarked_speaker__';
 
 /** 筛选档位的展示顺序（与命令栏从左到右一致）。 */
 const SCRIPT_FILTER_ORDER: ScriptFilterKey[] = [
@@ -2994,6 +3003,130 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   );
 
   /**
+   * Patch v4.45：全话批量核查与替换的状态。
+   *
+   * 一话两三百句时，逐行改错词、改误标角色是纯体力活。这里给三件事：
+   * ① 多音字命中概览（多少句命中 / 命中几条规则 / 一键跳到第一处）；
+   * ② 全话字面量查找替换（作用域：仅字幕 / 仅送音 / 字幕+送音）；
+   * ③ 全话说话人批改（把误标的角色一次改对）。
+   *
+   * 作用范围只有 draftBeats：只改草稿、不落盘，也不碰 [sfx:key] 编辑器的
+   * 其它交互；保存与从 S5 重跑配音仍走命令栏既有的「保存并重配」流程。
+   */
+  const [bulkBarOpen, setBulkBarOpen] = useState(false);
+  const [bulkFind, setBulkFind] = useState('');
+  const [bulkReplace, setBulkReplace] = useState('');
+  const [bulkScope, setBulkScope] = useState<'narration' | 'tts' | 'both'>('narration');
+  const [bulkRoleFrom, setBulkRoleFrom] = useState('');
+  const [bulkRoleTo, setBulkRoleTo] = useState('');
+  const [bulkNotice, setBulkNotice] = useState('');
+
+  /**
+   * Patch v4.45：全话多音字命中概览。
+   *
+   * 与行内的 resolveSpokenText 同一口径（送音文本按同一套全局规则替换），
+   * 统计「命中句数 / 命中的规则条数 / 第一处命中的句子」，供一键定位。
+   */
+  const pronunciationHits = useMemo(() => {
+    const ruleKeys = new Set<string>();
+    let beatCount = 0;
+    let firstBeatId: string | null = null;
+    for (const beat of draftBeats) {
+      const { matchedRules } = resolveSpokenText(beat, rules);
+      if (matchedRules.length === 0) continue;
+      beatCount += 1;
+      matchedRules.forEach((rule) => {
+        ruleKeys.add(`${rule.source}\u0000${rule.replacement}`);
+      });
+      if (firstBeatId === null) firstBeatId = beat.beat_id;
+    }
+    return { beatCount, ruleCount: ruleKeys.size, firstBeatId };
+  }, [draftBeats, rules]);
+
+  /**
+   * Patch v4.45：全话字面量查找替换。
+   *
+   * 字幕与送音必须分离：选「仅字幕」时绝不改 tts_text，选「仅送音」时绝不改
+   * narration_text。替换按字面量（split/join），不需要转义正则元字符。
+   */
+  const applyBulkReplace = useCallback(() => {
+    const find = bulkFind;
+    if (!find) {
+      setBulkNotice('请先输入要查找的文字');
+      return;
+    }
+    const fields: Array<'narration_text' | 'tts_text'> =
+      bulkScope === 'narration'
+        ? ['narration_text']
+        : bulkScope === 'tts'
+          ? ['tts_text']
+          : ['narration_text', 'tts_text'];
+    let changed = 0;
+    const next = draftBeatsRef.current.map((beat) => {
+      let patch: Partial<ScriptBeat> | null = null;
+      for (const field of fields) {
+        const value = field === 'narration_text' ? beat.narration_text : (beat.tts_text ?? '');
+        if (!value.includes(find)) continue;
+        patch = patch ?? {};
+        patch[field] = value.split(find).join(bulkReplace);
+      }
+      if (!patch) return beat;
+      changed += 1;
+      return { ...beat, ...patch };
+    });
+    if (changed === 0) {
+      setBulkNotice(`全话没有找到「${find}」`);
+      return;
+    }
+    draftBeatsRef.current = next;
+    setDraftBeats(next);
+    markTableDirty();
+    const scopeLabel =
+      bulkScope === 'narration' ? '字幕' : bulkScope === 'tts' ? '送音' : '字幕与送音';
+    setBulkNotice(
+      `已替换 ${changed} 句的${scopeLabel}；点命令栏「保存并重配」从 S5 重跑配音后生效。`
+    );
+  }, [bulkFind, bulkReplace, bulkScope, markTableDirty]);
+
+  /**
+   * Patch v4.45：全话说话人批改。
+   *
+   * 把 speaker_role 等于「原角色」的句子一次改成「新角色」（原角色可留空，
+   * 表示批改所有没标说话人的句子）。角色换了，逐句音色是照着旧角色挑的，
+   * 一并清掉，避免串味。
+   */
+  const applyBulkSpeaker = useCallback(() => {
+    const to = bulkRoleTo.trim();
+    if (!bulkRoleFrom) {
+      setBulkNotice('请先选择要批改的原角色（可选「未标记」）');
+      return;
+    }
+    if (!to) {
+      setBulkNotice('请填写批改后的说话角色');
+      return;
+    }
+    const from = bulkRoleFrom === BULK_ROLE_UNMARKED ? '' : bulkRoleFrom;
+    let changed = 0;
+    let voicesCleared = 0;
+    const next = draftBeatsRef.current.map((beat) => {
+      if ((beat.speaker_role ?? '') !== from) return beat;
+      changed += 1;
+      if ((beat.voice_override ?? '').trim()) voicesCleared += 1;
+      return { ...beat, speaker_role: to, voice_override: '' };
+    });
+    if (changed === 0) {
+      setBulkNotice(`没有说话人是「${from || '未标记'}」的句子`);
+      return;
+    }
+    draftBeatsRef.current = next;
+    setDraftBeats(next);
+    markTableDirty();
+    setBulkNotice(
+      `已批改 ${changed} 句说话人${voicesCleared > 0 ? `（顺带清掉 ${voicesCleared} 句逐句音色）` : ''}；点「保存并重配」从 S5 重跑配音后生效。`
+    );
+  }, [bulkRoleFrom, bulkRoleTo, markTableDirty]);
+
+  /**
    * Patch v4.13：表格行里的紧凑语速微调（-/+ 步进）。
    *
    * 只改这一句的 speed_override，不动角色默认语速；「恢复默认」写回 null。
@@ -5085,10 +5218,154 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
 
         </div>
           {activeTab === 'script' && (
-            /* Patch v4.35：吸顶双区命令栏。
+            <>
+            {/* Patch v4.45：全话批量核查与替换（轻量可折叠，默认收起）。
+                只改草稿：保存与从 S5 重跑配音仍走下面命令栏的「保存并重配」。
+                刻意不碰行内 [sfx:key] 编辑器与音效资源库页的交互。 */}
+            <div className="border-b border-slate-200 bg-slate-50/70">
+              <button
+                type="button"
+                onClick={() => setBulkBarOpen((open) => !open)}
+                aria-expanded={bulkBarOpen}
+                className="w-full px-5 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-left cursor-pointer hover:bg-slate-100/70"
+              >
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
+                  <Wand2 className="w-3.5 h-3.5" />
+                  全话批量核查与替换
+                </span>
+                <span className="text-[11px] text-slate-500">
+                  多音字命中 {pronunciationHits.beatCount} 句 ·{' '}
+                  {pronunciationHits.ruleCount} 条规则
+                </span>
+                <span className="ml-auto text-[11px] text-slate-400">
+                  {bulkBarOpen ? '收起' : '展开'}
+                </span>
+                {bulkBarOpen ? (
+                  <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                )}
+              </button>
+              {bulkBarOpen && (
+                <div className="px-5 pb-3 space-y-2">
+                  {/* ① 多音字命中概览 + 一键定位 */}
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                    <span className="font-medium text-slate-700">多音字命中概览</span>
+                    <span className="font-mono-tabular">
+                      {pronunciationHits.beatCount} 句 / {pronunciationHits.ruleCount} 条规则
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!pronunciationHits.firstBeatId}
+                      onClick={() => {
+                        if (pronunciationHits.firstBeatId) {
+                          jumpToBeatInScript(pronunciationHits.firstBeatId);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <Search className="w-3 h-3" />
+                      跳到第一处
+                    </button>
+                    <span className="text-slate-400">
+                      口径与行内送音一致（只影响送音，不改字幕）
+                    </span>
+                  </div>
+
+                  {/* ② 全话查找替换（作用域可选） */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-medium text-slate-700">查找替换</span>
+                    <input
+                      value={bulkFind}
+                      onChange={(event) => setBulkFind(event.target.value)}
+                      placeholder="查找（按字面量匹配）"
+                      aria-label="全话查找文字"
+                      className="w-[180px] px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                    />
+                    <input
+                      value={bulkReplace}
+                      onChange={(event) => setBulkReplace(event.target.value)}
+                      placeholder="替换为（可留空 = 删除）"
+                      aria-label="全话替换文字"
+                      className="w-[180px] px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                    />
+                    <select
+                      value={bulkScope}
+                      onChange={(event) =>
+                        setBulkScope(event.target.value as 'narration' | 'tts' | 'both')
+                      }
+                      aria-label="替换作用域"
+                      className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg cursor-pointer"
+                    >
+                      <option value="narration">仅字幕</option>
+                      <option value="tts">仅送音</option>
+                      <option value="both">字幕+送音</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={applyBulkReplace}
+                      disabled={!bulkFind}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      全话替换
+                    </button>
+                  </div>
+
+                  {/* ③ 全话说话人批改 */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-medium text-slate-700">说话人批改</span>
+                    <select
+                      value={bulkRoleFrom}
+                      onChange={(event) => setBulkRoleFrom(event.target.value)}
+                      aria-label="要批改的原角色"
+                      className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg cursor-pointer"
+                    >
+                      <option value="">原角色…</option>
+                      <option value={BULK_ROLE_UNMARKED}>（未标记）</option>
+                      {roleNames.map((name) => (
+                        <option key={name} value={name}>
+                          {name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      value={bulkRoleTo}
+                      onChange={(event) => setBulkRoleTo(event.target.value)}
+                      placeholder="批改为…"
+                      aria-label="批改后的说话角色"
+                      list="bulk-speaker-role-options"
+                      className="w-[140px] px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                    />
+                    <datalist id="bulk-speaker-role-options">
+                      {roleNames.map((name) => (
+                        <option key={name} value={name} />
+                      ))}
+                    </datalist>
+                    <button
+                      type="button"
+                      onClick={applyBulkSpeaker}
+                      disabled={!bulkRoleFrom || !bulkRoleTo.trim()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      批改说话人
+                    </button>
+                    <span className="text-slate-400 text-[11px]">
+                      改角色会同时清掉这句的逐句音色，避免串味
+                    </span>
+                  </div>
+
+                  {bulkNotice && (
+                    <p className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1">
+                      {bulkNotice}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+            {/* Patch v4.35：吸顶双区命令栏。
                左区＝定位（搜索 / 筛选 / 展开折叠），右区＝落盘（未保存计数 + 两个保存按钮），
                第二行＝批量处理与辅助入口。sticky 让长表格滚动时命令栏始终在手边，
-               也修掉了 v4.34「按钮全挤成图标、标题看不出功能」的可用性问题。 */
+               也修掉了 v4.34「按钮全挤成图标、标题看不出功能」的可用性问题。 */}
             <div className="sticky top-0 z-20 px-5 py-2.5 bg-white/95 backdrop-blur border-b border-slate-200">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                 {/* 左区：即时搜索 */}
@@ -5346,6 +5623,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                 </span>
               </div>
             </div>
+            </>
           )}
 
         {activeTab === 'script' && scriptNotices.length > 0 && (

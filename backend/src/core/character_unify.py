@@ -77,10 +77,14 @@ _GENERIC_ROLE_NAMES: frozenset[str] = frozenset(
         # Patch v4.27：Stage 4 还会写这两个槽位，漏掉就会在保存时误报
         # 「未登记的角色」。
         "male_mature",
+        # Patch v4.45：未登记角色的性别化通用声线槽位（Stage 4 匿名说话人
+        # 安全路由的产物），它们不是角色本名。
+        "male_supporting",
         "female",
         "female_lead",
         "female_mature",
         "female_antagonist",
+        "female_supporting",
         "unknown",
         "未知",
         "众人",

@@ -242,6 +242,28 @@ _NO_SPEECH_BALLOON_MARKERS: tuple[str, ...] = (
     "未画气泡", "并非气泡",
 )
 
+#: Patch v4.45：**喊话载体**（爆炸框 / 锯齿框 / 放射线框）是漫画画出来的内容载体。
+#: 「无人物 + 只有一句怒吼」这种格子是正式画面，不能按排版字卡剔除——旧判据只
+#: 认气泡，把这类喊话格当成标题条砍掉，剧情里的关键吼叫就丢了。
+_TEXT_CARD_SHOUT_CARRIER_MARKERS: tuple[str, ...] = (
+    "爆炸框", "爆炸气泡", "爆炸状", "爆炸形", "锯齿框", "锯齿状边缘", "锯齿气泡",
+    "喊叫框", "呐喊框", "吼叫框", "尖刺框", "放射线", "放射状线条", "冲击框",
+    "强调框", "喊话气泡", "拟声框",
+)
+
+#: Patch v4.45：**绘制分格边框**（闭合画框 / 分格线）说明这是漫画里的一格，
+#: 哪怕格内只有文字，也是正式画面而不是整幅排版字卡。
+_TEXT_CARD_DRAWN_FRAME_MARKERS: tuple[str, ...] = (
+    "分格线", "分格边框", "分镜边框", "格线", "画框", "绘制边框", "手绘边框",
+    "粗黑边框", "粗边框", "黑色边框", "闭合边框",
+)
+
+#: 摘要明说「没有画框 / 没有分格」——否定出现时不再算绘制载体。
+_NO_DRAWN_FRAME_MARKERS: tuple[str, ...] = (
+    "无边框", "没有边框", "无画框", "无分格线", "没有分格", "未绘制边框",
+    "无外框", "没有外框",
+)
+
 #: 「一整块底色 + 上面写着字」的平面文字帧（章节标题条 / 字幕条 / 出版方标识）。
 _FLAT_BACKGROUND_MARKERS: tuple[str, ...] = (
     "纯黑背景", "纯白背景", "粉色背景", "浅粉背景", "白色背景", "黑色背景",
@@ -1358,8 +1380,25 @@ def is_on_screen_text_speaker(speaker_guess: str) -> bool:
     return any(marker in text for marker in ("字幕", "文字", "标题", "文案", "旁白"))
 
 
+def _has_drawn_panel_carrier(summary: str) -> bool:
+    """摘要里是否画出了「内容载体」（Patch v4.45）。
+
+    载体包括：对话气泡、喊话载体（爆炸框 / 锯齿框 / 放射线）、绘制分格边框。
+    只要画出了载体，这一格就是漫画里的正式画面，不是排版字卡——哪怕格内没有人物。
+    """
+    if any(marker in summary for marker in _TEXT_CARD_SHOUT_CARRIER_MARKERS):
+        return True
+    if not any(marker in summary for marker in _NO_DRAWN_FRAME_MARKERS) and any(
+        marker in summary for marker in _TEXT_CARD_DRAWN_FRAME_MARKERS
+    ):
+        return True
+    if any(marker in summary for marker in _NO_SPEECH_BALLOON_MARKERS):
+        return False
+    return any(marker in summary for marker in _TEXT_CARD_SPEECH_BALLOON_MARKERS)
+
+
 def is_text_only_card(panel: Any) -> bool:
-    """这一格是不是「画面上只有文字」的纯文字卡（Patch v4.20）。
+    """这一格是不是「画面上只有文字」的纯文字卡（Patch v4.20 / v4.45）。
 
     判定只依据 ``scene_summary``，**不看**模型给的 ``is_pure_text_card``
     （那个标记正是「暗黑高潮格护栏」要推翻的，拿它当输入会误伤深黑底火光格）。
@@ -1374,6 +1413,7 @@ def is_text_only_card(panel: Any) -> bool:
     两种情况**不算**纯文字卡（必须保留，否则会砍掉真正的剧情画面）：
 
     - 画面上画了对话气泡（圆/椭圆/带尾巴的气球）——哪怕整格只有气泡；
+    - 画面上画了喊话载体（爆炸框 / 锯齿框 / 放射线）或闭合分格边框（v4.45）；
     - 画面上的字有明确角色归属（角色台词、角色内心独白）。
     """
     summary = coerce_str(getattr(panel, "scene_summary", ""))
@@ -1385,11 +1425,9 @@ def is_text_only_card(panel: Any) -> bool:
     # 2) 摘要压根没提「文字 / 标题 / 字幕……」→ 不是字卡。
     if not any(marker in summary for marker in _TEXT_CARD_SUMMARY_KEYWORDS):
         return False
-    # 3) 画了对话气泡 → 这一话的正式画面，保留（摘要明说「无气泡」时不算）。
-    if (
-        any(marker in summary for marker in _TEXT_CARD_SPEECH_BALLOON_MARKERS)
-        and not any(marker in summary for marker in _NO_SPEECH_BALLOON_MARKERS)
-    ):
+    # 3) 画了内容载体（气泡 / 喊话框 / 绘制分格边框）→ 正式画面，保留。
+    #    Patch v4.45：不再只认气泡，无人物但有爆炸喊话框的格子同样保留。
+    if _has_drawn_panel_carrier(summary):
         return False
     # 4) 画面里有真实的人 / 动作 / 场景 → 是插画，不是字卡（哪怕角落有个文字框）。
     if _has_dramatic_evidence(summary):
