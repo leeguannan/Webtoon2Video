@@ -3425,15 +3425,21 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     let changed = 0;
     const next = draftBeatsRef.current.map((beat) => {
       let patch: Partial<ScriptBeat> | null = null;
+      let touchedTts = false;
       for (const field of fields) {
         const value = field === 'narration_text' ? beat.narration_text : (beat.tts_text ?? '');
         if (!value.includes(find)) continue;
         patch = patch ?? {};
         patch[field] = value.split(find).join(bulkReplace);
+        if (field === 'tts_text') touchedTts = true;
       }
       if (!patch) return beat;
       changed += 1;
-      return { ...beat, ...patch };
+      if (!touchedTts) return { ...beat, ...patch };
+      // Patch v4.47：人工批量改过送音文本 → 锁住 tts_text，AI 一键校正不再覆盖这些句子。
+      const locks = new Set<CalibrationField>(beat.manual_locks ?? []);
+      locks.add('tts_text');
+      return { ...beat, ...patch, manual_locks: Array.from(locks) };
     });
     if (changed === 0) {
       setBulkNotice(`全话没有找到「${find}」`);
@@ -3534,6 +3540,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       if (!isPauseTag) {
         const next = `${snippet} ${base}`;
         updateBeatField(beat.beat_id, 'tts_text', next);
+        lockBeatFields(beat.beat_id, ['tts_text']);
         focusAfterTag(beat.beat_id, snippet.length + 1);
         return;
       }
@@ -3543,6 +3550,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         const insertAt = mark.index + mark.text.length;
         const next = `${base.slice(0, insertAt)}${snippet}${base.slice(insertAt)}`;
         updateBeatField(beat.beat_id, 'tts_text', next);
+        lockBeatFields(beat.beat_id, ['tts_text']);
         focusAfterTag(beat.beat_id, insertAt + snippet.length);
         setSaveHint(`已把停顿标签插在「${mark.text}」后面，可继续微调位置。`);
         return;
@@ -3550,6 +3558,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       // 没有句中标点：先把字幕原文铺底，光标停在句中，等用户确认位置后再点一次插入。
       const mid = Math.floor(base.length / 2);
       updateBeatField(beat.beat_id, 'tts_text', base);
+      lockBeatFields(beat.beat_id, ['tts_text']);
       ttsSelections.current[beat.beat_id] = { start: mid, end: mid };
       focusAfterTag(beat.beat_id, mid);
       setSaveHint(
@@ -3579,8 +3588,9 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     }
     const next = `${head}${snippet}${tail}`;
     updateBeatField(beat.beat_id, 'tts_text', next);
+    lockBeatFields(beat.beat_id, ['tts_text']);
     focusAfterTag(beat.beat_id, head.length + snippet.length);
-  }, [updateBeatField, focusAfterTag]);
+  }, [updateBeatField, focusAfterTag, lockBeatFields]);
 
   /** 浮层打开时，点面板外部即关闭（Esc 由 TtsTagPicker 内部处理）。 */
   useEffect(() => {
@@ -5082,6 +5092,32 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       node: <span>{multiPanelHint}</span>,
     });
   }
+  // Patch v4.47：AI 一键校正结果（成功提示同时出现在浮层内与这条全局结果条）。
+  // 放在成功组最前面：结果条最多同时显示 2 条，校正提示是用户最需要看到的那条。
+  if (calibrateSummary) {
+    scriptNotices.push({
+      key: 'calibrateSummary',
+      tone: 'success',
+      node: (
+        <>
+          <p>{calibrateSummary}</p>
+          <button
+            type="button"
+            disabled={rerunningStage !== null}
+            onClick={() => void handleStageRerunClick('s6_timeline')}
+            className="mt-1.5 inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 rounded hover:bg-emerald-700 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {rerunningStage === 's6_timeline' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Film className="w-3.5 h-3.5" />
+            )}
+            立即从 S6 重跑成片（0 TTS 费用）
+          </button>
+        </>
+      ),
+    });
+  }
   if (autoPacingSummary) {
     scriptNotices.push({
       key: 'autoPacingSummary',
@@ -5149,14 +5185,6 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   }
   if (bgmHint) {
     scriptNotices.push({ key: 'bgmHint', tone: 'success', node: <span>{bgmHint}</span> });
-  }
-  // Patch v4.47：AI 一键校正结果（成功提示同时出现在浮层内与这条全局结果条）。
-  if (calibrateSummary) {
-    scriptNotices.push({
-      key: 'calibrateSummary',
-      tone: 'success',
-      node: <span>{calibrateSummary}</span>,
-    });
   }
   return (
     <div className="space-y-6">
