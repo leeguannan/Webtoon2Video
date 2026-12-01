@@ -549,6 +549,38 @@ const SCRIPT_FILTER_LABELS: Record<ScriptFilterKey, string> = {
 const BULK_ROLE_UNMARKED = '__unmarked_speaker__';
 
 /**
+ * Patch v4.47e：旁白类说话人（与后端 s4b_calibrator._NARRATOR_ROLES 同口径）。
+ *
+ * 旁白只作客观叙述，禁止配置情绪与声场；空 speaker_role 也按旁白处理。
+ */
+const NARRATOR_ROLE_NAMES = ['', 'narrator', '旁白', '解说', '讲解者'];
+
+const isNarratorRole = (role: string | null | undefined): boolean => {
+  const normalized = (role ?? '').trim().toLowerCase();
+  return NARRATOR_ROLE_NAMES.includes(normalized);
+};
+
+/**
+ * Patch v4.47e：句子切回旁白时要清掉的表现力字段。
+ *
+ * 情绪 / 情绪来源 / 声场 / 力度全部回安全缺省，并从 manual_locks 摘掉
+ * emotion 与 voice_effect（旁白上这两把锁没有意义）；音高 tts_pitch 保留 ——
+ * 后端旁白护栏只清情绪 / 声场 / 力度，不拦音高。
+ */
+const narratorPerformancePatch = (beat: ScriptBeat): Partial<ScriptBeat> => {
+  const manualLocks = (beat.manual_locks ?? []).filter(
+    (field) => field !== 'emotion' && field !== 'voice_effect'
+  );
+  return {
+    emotion: null,
+    emotion_source: 'auto',
+    tts_sound_effect: null,
+    tts_intensity: null,
+    manual_locks: manualLocks,
+  };
+};
+
+/**
  * Patch v4.47：情绪档位（与后端 `MINIMAX_STABLE_EMOTIONS` 同口径）。
  *
  * 第一项「自动」= 不写 emotion，交给 AI 校正模型或后端默认推断。
@@ -1291,6 +1323,8 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
    * 其余只给一个折叠按钮，避免一话 120 行全展开把审核台压垮。
    */
   const lockedFields = useMemo(() => beat.manual_locks ?? [], [beat.manual_locks]);
+  // Patch v4.47e：旁白句不展示情绪 / 声场 / 力度控件（后端也会强制清空）。
+  const isNarrator = isNarratorRole(beat.speaker_role);
   const [performanceOpen, setPerformanceOpen] = useState(
     () =>
       !!beat.emotion ||
@@ -1867,57 +1901,73 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
             </div>
             {performanceOpen && (
               <div className="space-y-1">
-                <div>
-                  <div className="text-[10px] text-slate-400">情绪</div>
-                  <select
-                    value={beat.emotion ?? ''}
-                    onChange={(e) => onChangeEmotion?.(beat.beat_id, e.target.value)}
-                    aria-label={`${beat.beat_id} 情绪`}
-                    className="w-full px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                  >
-                    {EMOTION_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <div className="text-[10px] text-slate-400">声场</div>
-                  <select
-                    value={beat.tts_sound_effect ?? ''}
-                    onChange={(e) =>
-                      onChangeVoiceEffect?.(beat.beat_id, e.target.value, beat.tts_intensity ?? null)
-                    }
-                    aria-label={`${beat.beat_id} 声场特效`}
-                    className="w-full px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                  >
-                    {VOICE_EFFECT_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {isNarrator ? (
+                  /* Patch v4.47e：旁白仅作客观叙述，不配置情绪与声场；音高仍可调。 */
+                  <p className="rounded-lg bg-slate-50 px-2 py-1.5 text-[10px] leading-relaxed text-slate-400">
+                    旁白仅作客观叙述，不配置情绪与声场
+                  </p>
+                ) : (
+                  <>
+                    <div>
+                      <div className="text-[10px] text-slate-400">情绪</div>
+                      <select
+                        value={beat.emotion ?? ''}
+                        onChange={(e) => onChangeEmotion?.(beat.beat_id, e.target.value)}
+                        aria-label={`${beat.beat_id} 情绪`}
+                        className="w-full px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                      >
+                        {EMOTION_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-400">声场</div>
+                      <select
+                        value={beat.tts_sound_effect ?? ''}
+                        onChange={(e) =>
+                          // 选回「正常」（空值）时连力度一起清空，避免残留失效力度。
+                          onChangeVoiceEffect?.(
+                            beat.beat_id,
+                            e.target.value,
+                            e.target.value === '' ? null : (beat.tts_intensity ?? null)
+                          )
+                        }
+                        aria-label={`${beat.beat_id} 声场特效`}
+                        className="w-full px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                      >
+                        {VOICE_EFFECT_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <span className="text-[10px] text-slate-400 shrink-0">力度</span>
+                      <input
+                        type="number"
+                        min={-100}
+                        max={100}
+                        step={1}
+                        value={beat.tts_intensity ?? ''}
+                        onChange={(e) =>
+                          onChangeVoiceEffect?.(
+                            beat.beat_id,
+                            beat.tts_sound_effect ?? '',
+                            e.target.value === '' ? null : Number(e.target.value)
+                          )
+                        }
+                        aria-label={`${beat.beat_id} 表现力度`}
+                        placeholder="自动"
+                        className="w-16 px-1.5 py-0.5 text-[11px] bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-600"
+                      />
+                    </div>
+                  </>
+                )}
                 <div className="flex items-center gap-1">
-                  <span className="text-[10px] text-slate-400 shrink-0">力度</span>
-                  <input
-                    type="number"
-                    min={-100}
-                    max={100}
-                    step={1}
-                    value={beat.tts_intensity ?? ''}
-                    onChange={(e) =>
-                      onChangeVoiceEffect?.(
-                        beat.beat_id,
-                        beat.tts_sound_effect ?? '',
-                        e.target.value === '' ? null : Number(e.target.value)
-                      )
-                    }
-                    aria-label={`${beat.beat_id} 表现力度`}
-                    placeholder="自动"
-                    className="w-16 px-1.5 py-0.5 text-[11px] bg-white border border-slate-200 rounded focus:outline-none focus:border-blue-600"
-                  />
                   <span className="text-[10px] text-slate-400 shrink-0">音高</span>
                   <input
                     type="number"
@@ -3420,13 +3470,18 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       return;
     }
     const from = bulkRoleFrom === BULK_ROLE_UNMARKED ? '' : bulkRoleFrom;
+    // Patch v4.47e：批量批改到旁白时，同步清情绪 / 声场残留并摘锁。
+    const toNarrator = isNarratorRole(to);
     let changed = 0;
     let voicesCleared = 0;
     const next = draftBeatsRef.current.map((beat) => {
       if ((beat.speaker_role ?? '') !== from) return beat;
       changed += 1;
       if ((beat.voice_override ?? '').trim()) voicesCleared += 1;
-      return { ...beat, speaker_role: to, voice_override: '' };
+      const retargeted: ScriptBeat = { ...beat, speaker_role: to, voice_override: '' };
+      return toNarrator
+        ? { ...retargeted, ...narratorPerformancePatch(beat) }
+        : retargeted;
     });
     if (changed === 0) {
       setBulkNotice(`没有说话人是「${from || '未标记'}」的句子`);
@@ -3653,7 +3708,11 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const handleZoomRoleChange = (beatId: string, role: string) => {
     const beat = draftBeatsRef.current.find((b) => b.beat_id === beatId);
     if (!beat) return;
-    const patch = speakerRolePatch(beat, role);
+    const rolePatch = speakerRolePatch(beat, role);
+    // Patch v4.47e：弹窗内切回旁白同样清情绪 / 声场残留并摘锁。
+    const patch = isNarratorRole(role)
+      ? { ...rolePatch, ...narratorPerformancePatch(beat) }
+      : rolePatch;
     (Object.keys(patch) as Array<keyof ScriptBeat>).forEach((key) => {
       updateZoomBeat(beatId, key, patch[key] as ScriptBeat[typeof key]);
     });
@@ -4612,7 +4671,11 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     (beatId: string, nextRole: string) => {
       const beat = draftBeatsRef.current.find((b) => b.beat_id === beatId);
       if (!beat) return;
-      const patch = speakerRolePatchOf(beat, nextRole, seriesTts);
+      const rolePatch = speakerRolePatchOf(beat, nextRole, seriesTts);
+      // Patch v4.47e：切回旁白 → 清情绪 / 声场残留并摘掉对应人工锁。
+      const patch = isNarratorRole(nextRole)
+        ? { ...rolePatch, ...narratorPerformancePatch(beat) }
+        : rolePatch;
       (Object.keys(patch) as Array<keyof ScriptBeat>).forEach((key) => {
         updateBeatField(beatId, key, patch[key] as ScriptBeat[typeof key]);
       });
@@ -6256,6 +6319,10 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                       <p className="text-[11px] text-slate-500 leading-relaxed">
                         用「AI 校正模型」把这一话统一精修一遍：情绪、声场、语气停顿、句中音效、留白与运镜一次过完。
                         字幕正文不会被改，人工锁定的字段也不会被覆盖。
+                      </p>
+                      <p className="text-[10px] text-slate-400 leading-relaxed">
+                        三分类口径：旁白句不给情绪 / 声场；带引号对白按台词给情绪，电话 / 广播 / 机械语境才用对应声场；
+                        回忆与内心独白优先回忆回声。
                       </p>
                       <div className="grid grid-cols-2 gap-1">
                         {CALIBRATION_FIELD_OPTIONS.map((option) => {

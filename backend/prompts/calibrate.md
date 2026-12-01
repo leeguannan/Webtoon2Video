@@ -30,6 +30,21 @@
   `pan_right` / `shake`。**不要**写 `pan_up` / `pan_down`（竖扫）。
   只在画面张力明显变化处给，普通句子留空。
 
+## 分句三分类（`speech_kind`）
+
+每条分句都带 `speech_kind`，按它决定情绪 / 声场能不能给：
+
+- `narrator`（旁白 / 解说，含 `speaker_role` 为空或 narrator 的句子）：
+  **禁止**给 `emotion` 与 `voice_effect`，给了也会被引擎直接丢弃并清理。
+  旁白是客观叙述，不扮演任何角色；`tts_text` 语气停顿、`sfx`、`pause_after_ms`、
+  `motion` 仍可正常建议。
+- `dialogue`（角色开口对白，正文带引号）：`emotion` 按台词语气正常给。
+  `voice_effect` 只在**明确**的电话 / 广播 / 机械音语境才用
+  `lofi_telephone` / `auditorium_echo` / `robotic`；普通对白不要误给回忆回声。
+- `flashback_or_thought`（回忆 / 内心独白等非旁白无引号句）：
+  优先用 `spacious_echo`（`intensity` 约 -25 ~ -15）表达时空距离感，
+  `emotion` 按语境正常给。
+
 ## 铁律
 
 1. **绝不允许改写 `narration_text`**（字幕正文一个字都不能动）。
@@ -37,7 +52,8 @@
 3. 上下文句（`context: true`）只用于理解语气，**不要**给它们任何字段。
 4. 声场、留白、运镜仍要克制 —— 一段话里最多一两处重锤，其余留白；
    情绪按上面的口径正常给，不要该动不动。
-5. 只输出 JSON，不要任何解释文字。
+5. `speech_kind=narrator` 的分句**一律不给** `emotion` / `voice_effect`。
+6. 只输出 JSON，不要任何解释文字。
 
 ## 当前幕背景
 

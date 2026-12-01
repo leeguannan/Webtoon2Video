@@ -151,6 +151,18 @@ const MOTION_OPTIONS: { value: CameraMotion; label: string }[] = [
 ];
 
 /**
+ * Patch v4.47e：旁白类说话人（与 EpisodeStudioView / 后端 s4b_calibrator 同口径）。
+ *
+ * 旁白只作客观叙述，禁止配置情绪与声场；空 speaker_role 也按旁白处理。
+ */
+const NARRATOR_ROLE_NAMES = ['', 'narrator', '旁白', '解说', '讲解者'];
+
+const isNarratorRole = (role: string | null | undefined): boolean => {
+  const normalized = (role ?? '').trim().toLowerCase();
+  return NARRATOR_ROLE_NAMES.includes(normalized);
+};
+
+/**
  * Patch v4.47：情绪档位（与后端 `MINIMAX_STABLE_EMOTIONS` 同口径）。
  *
  * 第一项「自动」= 不写 emotion，交给 AI 校正模型或后端默认推断。
@@ -397,6 +409,8 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
         : '情绪来源：自动';
   // Patch v4.47：本句被人工锁定的字段（人工改动会自动追加进 manual_locks）。
   const lockedFields = beat.manual_locks ?? [];
+  // Patch v4.47e：旁白句不展示情绪 / 声场 / 力度控件（后端也会强制清空）。
+  const isNarrator = isNarratorRole(beat.speaker_role);
 
   return (
     <div
@@ -908,123 +922,136 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
                   </span>
                 </div>
 
-                {onChangeEmotion && (
-                  <div>
-                    <label
-                      htmlFor="zoom-emotion-select"
-                      className="mb-1.5 block text-[10px] text-slate-400"
-                    >
-                      情绪（emotion · MiniMax 情绪）
-                    </label>
-                    <select
-                      id="zoom-emotion-select"
-                      aria-label="本句情绪"
-                      value={beat.emotion ?? ''}
-                      onChange={(event) =>
-                        onChangeEmotion(beat.beat_id, event.target.value)
-                      }
-                      className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
-                    >
-                      {EMOTION_OPTIONS.map((option) => (
-                        <option key={option.value} value={option.value}>
-                          {option.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                {isNarrator ? (
+                  /* Patch v4.47e：旁白仅作客观叙述，不配置情绪与声场；音高仍可调。 */
+                  <p className="rounded-lg bg-slate-50 px-2 py-1.5 text-[10px] leading-relaxed text-slate-400">
+                    旁白仅作客观叙述，不配置情绪与声场
+                  </p>
+                ) : (
+                  <>
+                    {onChangeEmotion && (
+                      <div>
+                        <label
+                          htmlFor="zoom-emotion-select"
+                          className="mb-1.5 block text-[10px] text-slate-400"
+                        >
+                          情绪（emotion · MiniMax 情绪）
+                        </label>
+                        <select
+                          id="zoom-emotion-select"
+                          aria-label="本句情绪"
+                          value={beat.emotion ?? ''}
+                          onChange={(event) =>
+                            onChangeEmotion(beat.beat_id, event.target.value)
+                          }
+                          className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                        >
+                          {EMOTION_OPTIONS.map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {onChangeVoiceEffect && (
+                      <div>
+                        <label
+                          htmlFor="zoom-voice-effect-select"
+                          className="mb-1.5 block text-[10px] text-slate-400"
+                        >
+                          声场（tts_sound_effect · 音色特效）
+                        </label>
+                        <select
+                          id="zoom-voice-effect-select"
+                          aria-label="本句声场特效"
+                          value={beat.tts_sound_effect ?? ''}
+                          onChange={(event) =>
+                            // 选回「正常」（空值）时连力度一起清空，避免残留失效力度。
+                            onChangeVoiceEffect(
+                              beat.beat_id,
+                              event.target.value,
+                              event.target.value === ''
+                                ? null
+                                : (beat.tts_intensity ?? null)
+                            )
+                          }
+                          className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
+                        >
+                          {VOICE_EFFECT_OPTIONS.map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {onChangeVoiceEffect && (
+                      <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <label
+                            htmlFor="zoom-intensity-input"
+                            className="text-[10px] text-slate-400 shrink-0"
+                          >
+                            力度
+                          </label>
+                          <input
+                            id="zoom-intensity-input"
+                            type="number"
+                            min={-100}
+                            max={100}
+                            step={1}
+                            value={beat.tts_intensity ?? ''}
+                            onChange={(event) =>
+                              onChangeVoiceEffect(
+                                beat.beat_id,
+                                beat.tts_sound_effect ?? '',
+                                event.target.value === ''
+                                  ? null
+                                  : Number(event.target.value)
+                              )
+                            }
+                            aria-label="本句表现力度"
+                            placeholder="自动"
+                            className="hide-spinner w-16 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-mono-tabular text-slate-900 focus:border-blue-600 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
 
-                {onChangeVoiceEffect && (
-                  <div>
+                {onChangePitch && (
+                  <div className="flex items-center gap-1.5">
                     <label
-                      htmlFor="zoom-voice-effect-select"
-                      className="mb-1.5 block text-[10px] text-slate-400"
+                      htmlFor="zoom-pitch-input"
+                      className="text-[10px] text-slate-400 shrink-0"
                     >
-                      声场（tts_sound_effect · 音色特效）
+                      音高
                     </label>
-                    <select
-                      id="zoom-voice-effect-select"
-                      aria-label="本句声场特效"
-                      value={beat.tts_sound_effect ?? ''}
+                    <input
+                      id="zoom-pitch-input"
+                      type="number"
+                      min={-12}
+                      max={12}
+                      step={1}
+                      value={beat.tts_pitch ?? ''}
                       onChange={(event) =>
-                        onChangeVoiceEffect(
+                        onChangePitch(
                           beat.beat_id,
-                          event.target.value,
-                          beat.tts_intensity ?? null
+                          event.target.value === ''
+                            ? null
+                            : Number(event.target.value)
                         )
                       }
-                      className="w-full cursor-pointer rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-blue-600 focus:outline-none"
-                    >
-                      {VOICE_EFFECT_OPTIONS.map((option) => (
-                        <option key={option.value} value={option.value}>
-                          {option.label}
-                        </option>
-                      ))}
-                    </select>
+                      aria-label="本句音高"
+                      placeholder="自动"
+                      className="hide-spinner w-16 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-mono-tabular text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
                   </div>
                 )}
-
-                <div className="flex items-center gap-2">
-                  {onChangeVoiceEffect && (
-                    <div className="flex items-center gap-1.5">
-                      <label
-                        htmlFor="zoom-intensity-input"
-                        className="text-[10px] text-slate-400 shrink-0"
-                      >
-                        力度
-                      </label>
-                      <input
-                        id="zoom-intensity-input"
-                        type="number"
-                        min={-100}
-                        max={100}
-                        step={1}
-                        value={beat.tts_intensity ?? ''}
-                        onChange={(event) =>
-                          onChangeVoiceEffect(
-                            beat.beat_id,
-                            beat.tts_sound_effect ?? '',
-                            event.target.value === ''
-                              ? null
-                              : Number(event.target.value)
-                          )
-                        }
-                        aria-label="本句表现力度"
-                        placeholder="自动"
-                        className="hide-spinner w-16 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-mono-tabular text-slate-900 focus:border-blue-600 focus:outline-none"
-                      />
-                    </div>
-                  )}
-                  {onChangePitch && (
-                    <div className="flex items-center gap-1.5">
-                      <label
-                        htmlFor="zoom-pitch-input"
-                        className="text-[10px] text-slate-400 shrink-0"
-                      >
-                        音高
-                      </label>
-                      <input
-                        id="zoom-pitch-input"
-                        type="number"
-                        min={-12}
-                        max={12}
-                        step={1}
-                        value={beat.tts_pitch ?? ''}
-                        onChange={(event) =>
-                          onChangePitch(
-                            beat.beat_id,
-                            event.target.value === ''
-                              ? null
-                              : Number(event.target.value)
-                          )
-                        }
-                        aria-label="本句音高"
-                        placeholder="自动"
-                        className="hide-spinner w-16 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-mono-tabular text-slate-900 focus:border-blue-600 focus:outline-none"
-                      />
-                    </div>
-                  )}
-                </div>
 
                 {onResetPerformanceField && lockedFields.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1">

@@ -39,7 +39,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from core.normalize import get_effective_sfx_catalog, sfx_fallback_key
 from core.schemas import (
@@ -117,6 +117,44 @@ INTENSITY_MAX = 100
 
 #: 提示词里给出的音效曲库精简条目上限。
 SFX_CATALOG_LIMIT = 40
+
+#: 旁白类说话人（Patch v4.47e）：空串也按旁白处理。
+#: 旁白只作客观叙述，**禁止**配置情绪与声场 —— 历史残留会在校正时被清掉。
+_NARRATOR_ROLES: frozenset[str] = frozenset(
+    {"", "narrator", "旁白", "解说", "讲解者"}
+)
+
+#: 角色开口对白的引号标记（中文弯引号 / 英文直引号 / 直角引号）。
+_DIALOGUE_QUOTE_CHARS: tuple[str, ...] = ("\u201c", "\u201d", '"', "「", "」")
+
+#: 分句三分类取值（与提示词 ``speech_kind`` 字段一一对应）。
+SPEECH_KIND_NARRATOR = "narrator"
+SPEECH_KIND_DIALOGUE = "dialogue"
+SPEECH_KIND_FLASHBACK = "flashback_or_thought"
+
+
+def is_narrator_role(speaker_role: Any) -> bool:
+    """判定一个 ``speaker_role`` 是否属于旁白（空串 / 中英文旁白称呼）。"""
+    role = str(speaker_role or "").strip().lower()
+    return role in _NARRATOR_ROLES
+
+
+def classify_beat_speech_kind(
+    beat: Mapping[str, Any],
+) -> Literal["narrator", "dialogue", "flashback_or_thought"]:
+    """把分句分成旁白 / 对白 / 回忆或内心独白三类（Patch v4.47e）。
+
+    * ``narrator``：``speaker_role`` 是旁白类（含空串）；
+    * ``dialogue``：非旁白且字幕正文含引号（角色明确开口）；
+    * ``flashback_or_thought``：其余非旁白句，按回忆 / 内心独白处理。
+    """
+    if is_narrator_role(beat.get("speaker_role")):
+        return SPEECH_KIND_NARRATOR
+    text = str(beat.get("narration_text") or "")
+    if any(mark in text for mark in _DIALOGUE_QUOTE_CHARS):
+        return SPEECH_KIND_DIALOGUE
+    return SPEECH_KIND_FLASHBACK
+
 
 _INTERJECTION_ALT = "|".join(re.escape(tag) for tag in MINIMAX_INTERJECTION_TAGS)
 _TAG_SPLIT_RE = re.compile(
@@ -451,6 +489,8 @@ def render_calibration_prompt(
                 "beat_id": str(beat.get("beat_id") or ""),
                 "context": is_context,
                 "speaker_role": str(beat.get("speaker_role") or "narrator"),
+                # Patch v4.47e：三分类提示，旁白禁配情绪 / 声场，回忆句优先回声。
+                "speech_kind": classify_beat_speech_kind(beat),
                 "narration_text": str(beat.get("narration_text") or ""),
                 "tts_text": str(beat.get("tts_text") or ""),
                 "pause_after_ms": int(beat.get("pause_after_ms") or 0),
@@ -678,6 +718,9 @@ def apply_calibration_decisions(
             }
         locks = _locks_of(beat)
         changed = False
+        # Patch v4.47e：旁白句不接受 AI 情绪 / 声场建议，未锁定的历史残留统一清理；
+        # tts_text / sfx / pause / motion 四条通道对旁白照常生效，不受影响。
+        narrator_beat = is_narrator_role(beat.get("speaker_role"))
 
         def _skip(field_name: str) -> bool:
             if field_name not in wanted:
@@ -688,7 +731,22 @@ def apply_calibration_decisions(
             return False
 
         # ---- 1) 情绪 ----------------------------------------------------
-        if "emotion" in raw_fields and not _skip("emotion"):
+        if narrator_beat:
+            # 旁白禁配情绪：本次建议直接丢弃；字段开放且未锁定时清掉历史残留。
+            if "emotion" in wanted:
+                if respect_locks and "emotion" in locks:
+                    # 人工锁定优先：保持原值，并计入锁定跳过（与普通通道同口径）。
+                    report.skipped_locked += 1
+                elif beat.get("emotion") not in (None, "") or beat.get(
+                    "emotion_source"
+                ) not in (None, "auto"):
+                    beat["emotion"] = None
+                    beat["emotion_source"] = "auto"
+                    report.field_counts["emotion"] = (
+                        report.field_counts.get("emotion", 0) + 1
+                    )
+                    changed = True
+        elif "emotion" in raw_fields and not _skip("emotion"):
             emotion = str(raw_fields.get("emotion") or "").strip().lower()
             if emotion in EMOTION_WHITELIST and beat.get("emotion") != emotion:
                 beat["emotion"] = emotion
@@ -698,7 +756,21 @@ def apply_calibration_decisions(
                 changed = True
 
         # ---- 2) 声场特效（含力度） --------------------------------------
-        if "voice_effect" in raw_fields and not _skip("voice_effect"):
+        if narrator_beat:
+            # 旁白禁配音效场：字段开放且未锁定时，连力度一起清回 None。
+            if "voice_effect" in wanted:
+                if respect_locks and "voice_effect" in locks:
+                    report.skipped_locked += 1
+                elif beat.get("tts_sound_effect") not in (None, "") or beat.get(
+                    "tts_intensity"
+                ) is not None:
+                    beat["tts_sound_effect"] = None
+                    beat["tts_intensity"] = None
+                    report.field_counts["voice_effect"] = (
+                        report.field_counts.get("voice_effect", 0) + 1
+                    )
+                    changed = True
+        elif "voice_effect" in raw_fields and not _skip("voice_effect"):
             proposal = raw_fields.get("voice_effect")
             effect = proposal
             intensity: Any = None

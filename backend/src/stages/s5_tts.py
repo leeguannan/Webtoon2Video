@@ -182,7 +182,8 @@ _SLOT_GENDER: dict[str, str] = {
 }
 
 #: 旁白角色名（大小写无关）。
-_NARRATOR_ROLES = frozenset({"narrator", "旁白", "解说"})
+# Patch v4.47e：纳入「讲解者」，与 s4b_calibrator 的旁白口径对齐。
+_NARRATOR_ROLES = frozenset({"narrator", "旁白", "解说", "讲解者"})
 
 
 def normalize_speed(speed: float | int | None) -> float:
@@ -1777,6 +1778,14 @@ def _resolve_beat_synth_plan(
     intensity = _normalize_beat_intensity(getattr(beat, "tts_intensity", None))
     pitch = _normalize_beat_pitch(getattr(beat, "tts_pitch", None))
     pronunciation_tones = collect_pronunciation_tones(spoken, overrides)
+
+    # Patch v4.47e：旁白只作客观叙述，情绪 / 声场 / 力度强制不下发
+    # （不进指纹、不进合成请求）；音高 tts_pitch 不在此列，仍按显式配置走。
+    _plan_role = str(getattr(beat, "speaker_role", "") or "").strip()
+    if _plan_role.lower() in _NARRATOR_ROLES or _plan_role in _NARRATOR_ROLES:
+        emotion = None
+        sound_effect = None
+        intensity = None
 
     # 显式指定的音色优先（命令行 ``--voice`` / Web 单音覆盖）。
     # 没有作品级模板（series_tts=None）时保留 Patch v3.1 旧契约：只查

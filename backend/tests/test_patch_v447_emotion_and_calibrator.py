@@ -375,7 +375,10 @@ def test_emotion_change_only_invalidates_its_own_beat() -> None:
     other = _plan(_beat("b2"))
     assert plain is not None and other is not None
 
-    with_emotion = _plan(_beat("b1", emotion="sad", emotion_source="manual"))
+    # Patch v4.47e：旁白禁配情绪，这里显式给角色名才能测情绪进指纹。
+    with_emotion = _plan(
+        _beat("b1", speaker_role="林澈", emotion="sad", emotion_source="manual")
+    )
     assert with_emotion is not None
     assert with_emotion.fingerprint["emotion"] == "sad"
     assert with_emotion.synth_hash != plain.synth_hash
@@ -395,8 +398,15 @@ def test_emotion_instruction_does_not_change_fingerprint() -> None:
 
 def test_acoustic_kwargs_skipped_for_providers_without_support() -> None:
     """百炼 / Edge 这类 provider 签名里没有表现力参数 —— 一个都不能传。"""
+    # Patch v4.47e：旁白的情绪 / 声场会被强制清空，显式给角色名测透传。
     plan = _plan(
-        _beat("b1", emotion="angry", tts_sound_effect="lofi_telephone", tts_intensity=20)
+        _beat(
+            "b1",
+            speaker_role="林澈",
+            emotion="angry",
+            tts_sound_effect="lofi_telephone",
+            tts_intensity=20,
+        )
     )
     assert plan is not None
     assert s5_tts.acoustic_synth_kwargs(FakeTTS(), plan) == {}
@@ -427,7 +437,14 @@ def test_pinyin_tones_reach_plan_and_fingerprint() -> None:
 # ---------------------------------------------------------------------------
 def test_calibration_never_touches_narration_text() -> None:
     """字幕正文一个字节都不能被改。"""
-    beats = [_beat("b1", narration="他推开门，屋里空无一人。").model_dump()]
+    # Patch v4.47e：旁白禁配情绪，显式给角色名才能测 emotion 写入链路。
+    beats = [
+        _beat(
+            "b1",
+            speaker_role="林澈",
+            narration="他推开门，屋里空无一人。",
+        ).model_dump()
+    ]
     decisions = [
         {
             "beat_id": "b1",
@@ -451,7 +468,8 @@ def test_calibration_respects_manual_locks() -> None:
     """人工锁定的字段整项跳过（且计入 skipped_locked）。"""
     beats = [
         _beat("b1", manual_locks=["emotion"]).model_dump(),
-        _beat("b2", manual_locks=["tts_text"]).model_dump(),
+        # b2 显式给角色名：v4.47e 起旁白不吃情绪，锁定语义必须在角色句上验证。
+        _beat("b2", speaker_role="林澈", manual_locks=["tts_text"]).model_dump(),
     ]
     decisions = [
         {"beat_id": "b1", "fields": {"emotion": "angry"}},
@@ -515,7 +533,8 @@ def test_calibration_sfx_lock_keeps_existing_inline_sfx() -> None:
 
 def test_calibration_ignores_unknown_emotion_and_effect() -> None:
     """白名单外的情绪 / 声场一律丢弃。"""
-    beats = [_beat("b1").model_dump()]
+    # 显式角色名：v4.47e 起旁白会被另一套规则直接拦掉，这里要测的是白名单本身。
+    beats = [_beat("b1", speaker_role="林澈").model_dump()]
     decisions = [
         {
             "beat_id": "b1",
@@ -588,7 +607,8 @@ def test_calibrate_episode_script_uses_model_and_survives_bad_batch() -> None:
     """单批失败只跳过该批，其余批照常校正（不整话失败）。"""
     beats = [
         _beat("b1", scene_id="s1").model_dump(),
-        _beat("b2", scene_id="s2").model_dump(),
+        # v4.47e：旁白不吃情绪，b2 显式给角色名才能验证 calm 写入。
+        _beat("b2", speaker_role="林澈", scene_id="s2").model_dump(),
     ]
 
     class _FlakyLLM:
@@ -660,8 +680,14 @@ def test_put_config_persists_calibrator_model(tmp_path: Path) -> None:
         assert client.get("/api/config").json()["calibratorModel"] == "qwen4-max"
 
 
-def _seed_episode(client: TestClient, workspace: Path) -> tuple[str, Path]:
-    """登记一部作品并落一份 Stage 4 剧本，返回 ``(series_id, script_dir)``。"""
+def _seed_episode(
+    client: TestClient, workspace: Path, *, speaker_role: str = "narrator"
+) -> tuple[str, Path]:
+    """登记一部作品并落一份 Stage 4 剧本，返回 ``(series_id, script_dir)``。
+
+    Patch v4.47e：``speaker_role`` 可覆盖，需要验证情绪写入的用例传角色名，
+    因为旁白句的情绪 / 声场建议会被校正器直接拦截。
+    """
     source = workspace / "src"
     source.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (400, 600), (30, 60, 90)).save(source / "001.png")
@@ -673,7 +699,7 @@ def _seed_episode(client: TestClient, workspace: Path) -> tuple[str, Path]:
         NarrationScript(
             episode_id=f"{series_id}_ep_001",
             hook_title="钩子",
-            beats=[_beat("b1", scene_id="")],
+            beats=[_beat("b1", scene_id="", speaker_role=speaker_role)],
             episode_digest=EpisodeDigest(
                 episode_no=1, one_line_hook="钩子", summary="摘要"
             ),
@@ -714,7 +740,10 @@ def test_calibrate_endpoint_writes_script_and_returns_report(
     monkeypatch.setattr("providers.llm_bailian.BailianClient", _FakeBailian)
 
     with TestClient(create_app(config)) as client:
-        series_id, script_dir = _seed_episode(client, workspace)
+        # v4.47e：旁白禁配情绪，用角色句验证 endpoint 的情绪写回。
+        series_id, script_dir = _seed_episode(
+            client, workspace, speaker_role="林澈"
+        )
         response = client.post(
             f"/api/episodes/{series_id}_ep_001/calibrate",
             json={"fields": ["emotion"], "respect_locks": True},
@@ -827,15 +856,18 @@ def test_emotion_change_allows_motion_rederivation() -> None:
     """只改情绪、未点名运镜：状态机按新情绪重推，旧运镜偏好不再被保留。"""
     # model_dump() 会保留枚举成员，而生产链路从 script.json 读回的 motion 永远是
     # 字符串（json round-trip 后 CameraMotion.STATIC -> "static"），这里显式还原。
+    # v4.47e：旁白不吃情绪，两句都显式给角色名才能验证情绪→运镜联动。
     beats = [
         _beat(
             "b1",
+            speaker_role="林澈",
             narration="他垂下眼，声音发沉。",
             panel_ids=("p_001",),
             motion="static",
         ).model_dump(),
         _beat(
             "b2",
+            speaker_role="苏晚",
             narration="镜头停在空荡的走廊。",
             panel_ids=("p_002",),
             motion="static",
@@ -1099,3 +1131,166 @@ def test_calibrate_progress_endpoint_empty_then_finished(
         assert finished["finished"] is True
         assert finished["done"] is True
         assert finished["error"] is None
+
+
+# ---------------------------------------------------------------------------
+# 9) Patch v4.47e：旁白去情绪 / 声场 + 对白引号与回忆判定
+# ---------------------------------------------------------------------------
+def test_is_narrator_role_aliases() -> None:
+    """空串与中英文旁白称呼都判旁白，角色名不判。"""
+    for role in ("", "narrator", "NARRATOR", "旁白", "解说", "讲解者", " 旁白 "):
+        assert s4b_calibrator.is_narrator_role(role) is True
+    assert s4b_calibrator.is_narrator_role("林澈") is False
+    assert s4b_calibrator.is_narrator_role(None) is True
+    # s5_tts 的旁白集合同步纳入「讲解者」。
+    assert "讲解者" in s5_tts._NARRATOR_ROLES
+
+
+def test_classify_beat_speech_kind_three_ways() -> None:
+    """三分类：旁白 / 带引号对白 / 回忆或内心独白。"""
+    narrator = {"speaker_role": "narrator", "narration_text": "他推开门。"}
+    assert s4b_calibrator.classify_beat_speech_kind(narrator) == "narrator"
+
+    dialogue_cn = {"speaker_role": "林澈", "narration_text": "他说：“我来了。”"}
+    assert s4b_calibrator.classify_beat_speech_kind(dialogue_cn) == "dialogue"
+    dialogue_en = {"speaker_role": "林澈", "narration_text": 'He said "go".'}
+    assert s4b_calibrator.classify_beat_speech_kind(dialogue_en) == "dialogue"
+
+    flashback = {"speaker_role": "林澈", "narration_text": "那段回忆又浮上心头。"}
+    assert (
+        s4b_calibrator.classify_beat_speech_kind(flashback)
+        == "flashback_or_thought"
+    )
+
+
+def test_render_prompt_contains_speech_kind() -> None:
+    """提示词每条 beat 都带 speech_kind，模型据此决定能否给情绪 / 声场。"""
+    beats = [
+        _beat("b1", narration="屋外下起了雨。").model_dump(),
+        _beat(
+            "b2",
+            speaker_role="林澈",
+            narration="他低声说：“走吧。”",
+        ).model_dump(),
+    ]
+    batches = s4b_calibrator.build_calibration_batches(beats)
+    prompt = s4b_calibrator.render_calibration_prompt(batches[0], beats=beats)
+    assert '"speech_kind": "narrator"' in prompt
+    assert '"speech_kind": "dialogue"' in prompt
+
+
+def test_calibration_drops_emotion_and_effect_for_narrator() -> None:
+    """旁白句：LLM 给的情绪 / 声场一律丢弃，且不计入变更。"""
+    beats = [_beat("b1").model_dump()]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "emotion": "sad",
+                "voice_effect": {"effect": "spacious_echo", "intensity": -20},
+            },
+        }
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert updated[0].get("emotion") is None
+    assert updated[0].get("tts_sound_effect") is None
+    assert updated[0].get("tts_intensity") is None
+    assert "emotion" not in report.field_counts
+    assert "voice_effect" not in report.field_counts
+
+
+def test_calibration_clears_legacy_residue_for_narrator() -> None:
+    """旁白句历史残留的情绪 / 声场：未锁定则清理，锁定则保留并计 skipped_locked。"""
+    beats = [
+        _beat(
+            "b1",
+            emotion="sad",
+            emotion_source="manual",
+            tts_sound_effect="spacious_echo",
+            tts_intensity=-20,
+        ).model_dump(),
+        _beat(
+            "b2",
+            emotion="angry",
+            manual_locks=["emotion", "voice_effect"],
+            tts_sound_effect="robotic",
+            tts_intensity=10,
+        ).model_dump(),
+    ]
+    decisions = [
+        {"beat_id": "b1", "fields": {"emotion": "calm"}},
+        {"beat_id": "b2", "fields": {"emotion": "calm", "voice_effect": None}},
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    # b1：残留被清回安全缺省。
+    assert updated[0].get("emotion") is None
+    assert updated[0].get("emotion_source") == "auto"
+    assert updated[0].get("tts_sound_effect") is None
+    assert updated[0].get("tts_intensity") is None
+    # b2：人工锁定优先，原值不动，跳过计数 +2（emotion + voice_effect）。
+    assert updated[1].get("emotion") == "angry"
+    assert updated[1].get("tts_sound_effect") == "robotic"
+    assert updated[1].get("tts_intensity") == 10
+    assert report.skipped_locked == 2
+
+
+def test_narrator_keeps_tts_sfx_pause_motion_channels() -> None:
+    """旁白只禁情绪 / 声场：语气标签、句中音效、留白、运镜四条通道照常生效。"""
+    beats = [_beat("b1").model_dump()]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "emotion": "sad",  # 被丢弃
+                "tts_text": {"insert": [{"after": "推开门", "tag": "(sighs)"}]},
+                "sfx": [{"key": "door_open", "anchor": "他"}],
+                "pause_after_ms": 900,
+                "motion": "zoom_in",
+            },
+        }
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    beat = updated[0]
+    assert beat.get("emotion") is None
+    assert "(sighs)" in beat["tts_text"]
+    assert "[sfx:door_open]" in beat["tts_text"]
+    assert int(beat["pause_after_ms"]) == 900
+    assert beat["motion"] == "zoom_in"
+    assert report.sfx_inserted == 1
+
+
+def test_s5_plan_forces_none_for_narrator_performance() -> None:
+    """S5 合成计划：旁白的情绪 / 声场 / 力度强制 None（不进指纹），音高保留。"""
+    narrator_plan = _plan(
+        _beat(
+            "b1",
+            emotion="sad",
+            tts_sound_effect="spacious_echo",
+            tts_intensity=-20,
+            tts_pitch=3,
+        )
+    )
+    assert narrator_plan is not None
+    assert narrator_plan.emotion is None
+    assert narrator_plan.sound_effect is None
+    assert narrator_plan.intensity is None
+    assert narrator_plan.pitch == 3
+    for key in ("emotion", "sound_effect", "intensity"):
+        assert key not in narrator_plan.fingerprint
+    assert narrator_plan.fingerprint["pitch"] == 3
+
+    # 同数据换成角色句：情绪 / 声场 / 力度正常进指纹。
+    role_plan = _plan(
+        _beat(
+            "b2",
+            speaker_role="林澈",
+            emotion="sad",
+            tts_sound_effect="spacious_echo",
+            tts_intensity=-20,
+        )
+    )
+    assert role_plan is not None
+    assert role_plan.emotion == "sad"
+    assert role_plan.sound_effect == "spacious_echo"
+    assert role_plan.intensity == -20
+    assert role_plan.fingerprint["emotion"] == "sad"
