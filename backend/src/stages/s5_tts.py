@@ -451,6 +451,14 @@ def _apply_pronunciation_plain(text: str, overrides: Mapping[str, str]) -> str:
 TTS_FRAGMENT_RATIO = 0.6
 
 
+#: Patch v4.50：送音文本里的对白外层双引号（中文 / 英文 / 直角引号）。
+#:
+#: Stage 4 起不再预填 ``tts_text``，字幕原句可能形如 ``“别怕，有我在。”``；
+#: 直接送进 TTS 会把引号也念出来（或在引号处产生怪异停顿），因此在送音阶段
+#: 兜底剥除。字幕用的 ``narration_text`` 在这里**只读**，一个字都不改。
+_SPOKEN_QUOTE_TRANS = str.maketrans("", "", "“”「」\"")
+
+
 def build_spoken_text(beat: ScriptBeat, overrides: Mapping[str, str] | None = None) -> str:
     """构造某个 beat 的送音文本。
 
@@ -486,6 +494,8 @@ def build_spoken_text(beat: ScriptBeat, overrides: Mapping[str, str] | None = No
             len(tts_body),
             len(narration_body),
         )
+    # Patch v4.50：剥除对白外层引号（只动送音文本，字幕原句不受影响）。
+    spoken = spoken.translate(_SPOKEN_QUOTE_TRANS).strip() or spoken
     return apply_pronunciation(spoken, overrides)
 
 

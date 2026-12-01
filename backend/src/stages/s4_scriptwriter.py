@@ -2576,7 +2576,8 @@ async def compress_scene_montage(
         merged = beat.model_copy(deep=True)
         merged.target_panel_ids = panels
         merged.narration_text = _montage_fallback_text(chunk_beats)
-        merged.tts_text = merged.narration_text
+        # Patch v4.50：连招蒙太奇合并后同样不预填送音文本。
+        merged.tts_text = None
         # 多镜快切时强烈抖动会让人眩晕：降级成轻推。
         if str(merged.motion) == "shake":
             merged.motion = "zoom_in"
@@ -2618,7 +2619,8 @@ async def compress_scene_montage(
             except Exception as exc:  # noqa: BLE001 - LLM 失败一律退回确定性规则
                 logger.warning("[stage4] 连招蒙太奇改写失败，用确定性总括：%s", exc)
         merged.narration_text = text
-        merged.tts_text = text
+        # Patch v4.50：改写后的连招文本只进字幕，送音文本留空。
+        merged.tts_text = None
         merged_beats.append(merged)
         removed.extend(beats[position].beat_id for position in chunk[1:])
         run_reports.append(
@@ -3640,19 +3642,6 @@ def _resolve_speaker_gender(
     return fallback if fallback in ("male", "female", "unknown") else "unknown"
 
 
-def _derive_tts_text(inner: str, original_tts: str | None) -> str:
-    """对白子 Beat 的送音文本：去掉外层双引号，保留句末语气标点。
-
-    送进 TTS 的文本若还带着 ``“…”``，合成会出现怪异停顿，所以这里剥掉。
-    """
-    if original_tts:
-        stripped = original_tts.strip().strip("“”")
-        if inner and inner in stripped:
-            start = stripped.index(inner)
-            return stripped[start : start + len(inner)]
-    return inner
-
-
 def _pick_speaker_role(
     beat: dict[str, Any], lead_in: str, gender_index: dict[str, str]
 ) -> str:
@@ -3772,8 +3761,9 @@ def split_mixed_quote_beats(
             cursor = match.end()
         lead_parts.append(narration[cursor:])
         lead_in = "".join(lead_parts)
-        original_tts = beat.get("tts_text")
-        original_tts_text = coerce_str(original_tts)
+        # Patch v4.50：Stage 4 一律不预填 tts_text。
+        # 送音文本只由 Stage 4B「AI 一键校正」或审核台人工编辑写入；
+        # S5 会在送音阶段兜底剥除对白引号，因此这里不需要再派生送音文本。
         try:
             pause = int(beat.get("pause_after_ms"))
         except (TypeError, ValueError):
@@ -3801,7 +3791,8 @@ def split_mixed_quote_beats(
                 speaker_role, gender_index, coerce_str(beat.get("speaker_gender"))
             )
             if inner:
-                beat["tts_text"] = _derive_tts_text(inner, original_tts_text)
+                # Patch v4.50：拆分出的纯引号对白不预填送音文本。
+                beat["tts_text"] = None
             result.append(beat)
             continue
 
@@ -3829,7 +3820,8 @@ def split_mixed_quote_beats(
                     continue
                 child = dict(beat)
                 child["narration_text"] = lead_text
-                child["tts_text"] = lead_text
+                # Patch v4.50：引导句同样不预填送音文本。
+                child["tts_text"] = None
                 child["speaker_role"] = "narrator"
                 child["speaker_gender"] = "unknown"
                 child["pause_after_ms"] = 60
@@ -3864,7 +3856,8 @@ def split_mixed_quote_beats(
                 prev_quote_role = role
             child = dict(beat)
             child["narration_text"] = f"“{inner}”"
-            child["tts_text"] = _derive_tts_text(inner, original_tts_text)
+            # Patch v4.50：对白子句不预填送音文本（引号由 S5 兜底剥除）。
+            child["tts_text"] = None
             child["speaker_role"] = role
             if role == "narrator":
                 child["speaker_gender"] = "unknown"
@@ -5416,6 +5409,12 @@ async def write_episode_script(
     )
     if missing_characters:
         script.character_updates = [*script.character_updates, *missing_characters]
+    # Patch v4.50：Stage 4 产出的剧本一律不预填 tts_text。
+    # 送音文本（语气词标签 / 句中停顿 / [sfx:key] / 脱敏词改写）只由
+    # Stage 4B「AI 一键校正」或审核台人工编辑写入；这里强收口，
+    # 即使模型违规顺手吐了 tts_text，落盘的剧本也 100% 干净。
+    for beat in script.beats:
+        beat.tts_text = None
     return script
 
 

@@ -292,6 +292,67 @@ def _tag_touching(text: str, index: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Patch v4.50：脱敏字的同音词改写（Stage 4 不再预填 tts_text 后的补偿通道）
+# ---------------------------------------------------------------------------
+
+#: 字幕里的脱敏字占位符（紧跟汉字的拉丁字母 X）。
+_MASKED_PLACEHOLDER_CHARS: tuple[str, ...] = ("X", "x")
+
+
+def _is_cjk_char(char: str) -> bool:
+    """是否是常用汉字（用于校验脱敏占位符的替换结果）。"""
+    return "\u4e00" <= char <= "\u9fff"
+
+
+def _only_masked_placeholders_differ(original: str, proposal: str) -> bool:
+    """两次正文的差异是否只发生在脱敏占位符（``汉字 + X``）上。
+
+    Patch v4.50：Stage 4 起不再预填 ``tts_text``，脱敏字的同音词改写改由
+    「AI 一键校正」阶段负责。字幕里脱敏字写作「混X」「靠X」，送音文本要念成
+    「混蛋」「靠北」——正文长度不变，只有那个占位符被换成标准汉字；
+    除此以外的任何正文改写依然一律拒绝（字幕与送音必须只做标签级微调）。
+    """
+    if not original or len(original) != len(proposal):
+        return False
+    changed = False
+    for index, (old, new) in enumerate(zip(original, proposal)):
+        if old == new:
+            continue
+        if old not in _MASKED_PLACEHOLDER_CHARS or not _is_cjk_char(new):
+            return False
+        # 占位符必须紧跟一个汉字（「混X」），避免误伤正常英文单词。
+        if index == 0 or not _is_cjk_char(original[index - 1]):
+            return False
+        changed = True
+    return changed
+
+
+def _apply_narrator_masked_replacement(original: str, proposal: Any) -> str | None:
+    """旁白句的脱敏字同音词改写（只换占位符，**不加任何标签**）。
+
+    Patch v4.50：旁白仍然禁止语气词标签与句中停顿（Patch v4.48 契约不变），
+    但脱敏字必须念对，因此单独开一条「只换字、不加标签」的窄通道。
+    """
+    if not isinstance(proposal, str):
+        return None
+    proposed = proposal.strip()
+    if not proposed:
+        return None
+    orig_core, _orig_tags = _strip_tags(original.strip())
+    prop_core, prop_tags = _strip_tags(proposed)
+    if prop_tags:
+        # 旁白不接受任何新增标签（语气词 / 停顿 / 音效都走别的通道）。
+        return None
+    orig_text = orig_core.strip()
+    prop_text = prop_core.strip()
+    if not orig_text or orig_text == prop_text:
+        return None
+    if not _only_masked_placeholders_differ(orig_text, prop_text):
+        return None
+    return prop_text
+
+
+# ---------------------------------------------------------------------------
 # Patch v4.48：旁白净化（禁语气词 / 句中停顿，保留 [sfx:key]）
 # ---------------------------------------------------------------------------
 
@@ -464,8 +525,13 @@ def _apply_tts_text_proposal(
     orig_core, orig_tags = _strip_tags(original.strip())
     prop_core, prop_tags = _strip_tags(proposed)
     if orig_core.strip() != prop_core.strip():
-        # 正文被改写 —— 一律拒绝（字幕与送音必须只做标签级微调）。
-        return None
+        # 正文被改写 —— 只接受「脱敏占位符」级别的替换（Patch v4.50）：
+        # 字幕里的「混X」要在送音文本里念成「混蛋」，其余一字不改。
+        if not _only_masked_placeholders_differ(
+            orig_core.strip(), prop_core.strip()
+        ):
+            # 正文被改写 —— 一律拒绝（字幕与送音必须只做标签级微调）。
+            return None
 
     orig_inline = [(off, tag) for off, tag in orig_tags if _is_inline_sfx(tag)]
     prop_non_sfx = [(off, tag) for off, tag in prop_tags if not _is_inline_sfx(tag)]
@@ -972,6 +1038,19 @@ def apply_calibration_decisions(
                             report.field_counts.get("tts_text", 0) + 1
                         )
                         changed = True
+                    # Patch v4.50：Stage 4 不再预填 tts_text，脱敏字的同音词
+                    # 改写改由本阶段负责——旁白也允许，但**只换占位符、不加标签**。
+                    if "tts_text" in raw_fields:
+                        base = cleaned or str(beat.get("narration_text") or "")
+                        replaced = _apply_narrator_masked_replacement(
+                            base, raw_fields.get("tts_text")
+                        )
+                        if replaced is not None and replaced != beat.get("tts_text"):
+                            beat["tts_text"] = replaced
+                            report.field_counts["tts_text"] = (
+                                report.field_counts.get("tts_text", 0) + 1
+                            )
+                            changed = True
         elif "tts_text" in raw_fields and not _skip("tts_text"):
             # Patch v4.47b：真实 S4 剧本常只填 narration_text、tts_text 为空，
             # 此时以字幕原文为基准生成送音文本；narration_text 本身绝不可改。

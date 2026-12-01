@@ -220,17 +220,20 @@ def test_build_spoken_text_ignores_fragment_tts_text() -> None:
 
     回归：wt_5081 ep_001 的 b33 —— 字幕 35 字、``tts_text`` 只有「混蛋」两个字，
     合成后整条解说只剩 0.35s，时间轴塌缩成 0.96s，画面与字幕一闪而过。
+
+    Patch v4.50：回退到字幕原句后，送音文本还会剥掉对白引号（字幕原文不动）。
     """
     narration = "他歇斯底里地喊出真相：“人都是金仁哲杀的！我知道是谁指使那个混蛋的！”"
+    spoken = "他歇斯底里地喊出真相：人都是金仁哲杀的！我知道是谁指使那个混蛋的！"
     fragment = _beat("b33", narration, tts_text="混蛋")
-    assert s5_tts.build_spoken_text(fragment, {}) == narration
+    assert s5_tts.build_spoken_text(fragment, {}) == spoken
 
     # 脱敏字版本：``tts_text`` 只是片段、又不是字幕原句的子串，也不得独占整句
     masked = _beat("b34", "他指使那个混X的！", tts_text="混蛋")
     assert s5_tts.build_spoken_text(masked, {}) == "他指使那个混X的！"
 
     # 回退后发音词典照旧只作用在送音文本上
-    assert s5_tts.build_spoken_text(fragment, {"混蛋": "hún dàn"}) == narration.replace(
+    assert s5_tts.build_spoken_text(fragment, {"混蛋": "hún dàn"}) == spoken.replace(
         "混蛋", "hún dàn"
     )
 

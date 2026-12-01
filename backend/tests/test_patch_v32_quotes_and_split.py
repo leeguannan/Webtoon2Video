@@ -10,7 +10,23 @@ from core.schemas import (
     PanelVisionInfo,
     ScriptBeat,
 )
-from stages import s4_scriptwriter
+from stages import s4_scriptwriter, s5_tts
+
+
+def _script_beat(beat: dict) -> ScriptBeat:
+    """把拆分结果的裸 dict 转成 ScriptBeat（送音构造只吃模型对象）。"""
+    return ScriptBeat.model_validate(
+        {
+            "beat_id": beat.get("beat_id", "b1"),
+            "narration_text": beat.get("narration_text", ""),
+            "tts_text": beat.get("tts_text"),
+            "speaker_role": beat.get("speaker_role", "narrator"),
+            "speaker_gender": beat.get("speaker_gender", "unknown"),
+            "target_panel_ids": beat.get("target_panel_ids") or ["p_001"],
+            "motion": "zoom_in",
+            "pause_after_ms": beat.get("pause_after_ms", 150),
+        }
+    )
 
 
 def _character(name: str, gender: str = "unknown") -> CharacterProfile:
@@ -136,7 +152,10 @@ def test_split_mixed_quote_beats_splits_narration_and_dialogue() -> None:
     assert narrator["pause_after_ms"] == 60
 
     assert dialogue["narration_text"] == "“别怕，有我在。”"
-    assert dialogue["tts_text"] == "别怕，有我在。"
+    # Patch v4.50：Stage 4 不再预填送音文本（只由 Stage 4B / 人工编辑写入）。
+    assert dialogue["tts_text"] is None
+    # 送音阶段兜底剥掉对白引号，合成出来依然是不会念引号的整句。
+    assert s5_tts.build_spoken_text(_script_beat(dialogue)) == "别怕，有我在。"
     assert dialogue["speaker_role"] == "道振"
     assert dialogue["speaker_gender"] == "male"
 
@@ -162,7 +181,9 @@ def test_split_mixed_quote_beats_keeps_pure_quote_beat() -> None:
     )
     assert len(beats) == 1
     assert beats[0]["narration_text"] == "“就算我死了，你也不用来参加我的葬礼。”"
-    assert beats[0]["tts_text"] == "就算我死了，你也不用来参加我的葬礼。"
+    # Patch v4.50：Stage 4 不再预填送音文本。
+    assert beats[0]["tts_text"] is None
+    assert s5_tts.build_spoken_text(_script_beat(beats[0])) == "就算我死了，你也不用来参加我的葬礼。"
     assert beats[0]["speaker_role"] == "female_lead"
     assert beats[0]["speaker_gender"] == "female"
 

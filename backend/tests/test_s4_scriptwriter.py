@@ -309,8 +309,12 @@ async def test_run_stage4_writes_script_and_readable(tmp_path) -> None:
 @pytest.mark.anyio
 @respx.mock
 async def test_tts_text_never_pollutes_narration_text(tmp_path) -> None:
-    """Patch v3.0-7：模型在 tts_text 写拼音时，字幕 narration_text 原样保留，
-    拼音只在送音文本里被剥离兜底，两条文本始终分离。"""
+    """Patch v3.0-7 + Patch v4.50：字幕 narration_text 原样保留，两条文本始终分离。
+
+    Patch v4.50 起 Stage 4 **不再预填** tts_text：即使模型违规在送音文本里
+    写了拼音，落盘的剧本也必须是干净的（tts_text 为 None），拼音只可能由
+    Stage 4B / 人工编辑写入，并由送音阶段兜底剥离。
+    """
     series_dir = _make_series(tmp_path)
     payload = json.loads(_script_payload())
     # 模拟模型违规在配音文本里写拼音（脱敏字的错误写法）。
@@ -324,13 +328,12 @@ async def test_tts_text_never_pollutes_narration_text(tmp_path) -> None:
         )
     # 字幕文本一个字都不能被送音逻辑改动。
     assert script.beats[1].narration_text == "银行行长缓缓开口，声音很冷。"
-    # 拼音被兜底剥离（hùn/xiǎo 消失），剩下的汉字保留；不会反过来污染字幕。
-    assert script.beats[1].tts_text is not None
-    assert "hùn" not in script.beats[1].tts_text and "xiǎo" not in script.beats[1].tts_text
-    assert "银行" in script.beats[1].tts_text
+    # Patch v4.50：Stage 4 出口强收口 —— 模型违规写的送音文本一律不落盘。
+    assert all(beat.tts_text is None for beat in script.beats)
 
     raw = json.loads(script_path.read_text(encoding="utf-8"))
     assert raw["beats"][1]["narration_text"] == "银行行长缓缓开口，声音很冷。"
+    assert raw["beats"][1]["tts_text"] is None
     readable = (script_path.parent / "script_readable.md").read_text(encoding="utf-8")
     assert "旁白（字幕）**：银行行长缓缓开口，声音很冷。" in readable
 

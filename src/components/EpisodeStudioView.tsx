@@ -3124,6 +3124,52 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   );
 
   /**
+   * Patch v4.50：某条分句是否命中指定筛选档位（与搜索词分开判定）。
+   *
+   * 抽成共用纯函数：命令栏的「命中计数」、表格渲染的可见集合、
+   * 切换档位时的「自动展开命中幕」三处必须用同一套口径，
+   * 否则会出现「计数说 3 句、表格却一条都不显示」的静默不一致。
+   */
+  const isBeatMatchingFilter = useCallback(
+    (beat: ScriptBeat, key: ScriptFilterKey): boolean => {
+      if (key === 'all') return true;
+      const charLen = beat.narration_text.trim().length;
+      const isLengthWarn = charLen < 8 || charLen > 30;
+      const isMultiPanel = (beat.target_panel_ids?.length ?? 0) > 1;
+      const { matchedRules } = resolveSpokenText(beat, rules);
+      const isCustomTts = !!beat.tts_text?.trim() || matchedRules.length > 0;
+      const isVoiceTuned =
+        !!beat.voice_override?.trim() ||
+        (beat.speed_override !== null && beat.speed_override !== undefined);
+      const isAiCalibrated = isBeatAiCalibrated(beat);
+      return (
+        (key === 'length' && isLengthWarn) ||
+        (key === 'multi_panel' && isMultiPanel) ||
+        (key === 'custom_tts' && isCustomTts) ||
+        (key === 'voice_tuned' && isVoiceTuned) ||
+        (key === 'ai_calibrated' && isAiCalibrated)
+      );
+    },
+    [rules, isBeatAiCalibrated]
+  );
+
+  /**
+   * Patch v4.50：搜索词命中口径（beat_id / 字幕原文 / 角色 / 目标分镜 id）。
+   */
+  const isBeatMatchingQuery = useCallback((beat: ScriptBeat, query: string): boolean => {
+    if (!query) return true;
+    const haystack = [
+      beat.beat_id,
+      beat.narration_text,
+      beat.speaker_role ?? '',
+      (beat.target_panel_ids ?? []).join(' '),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(query);
+  }, []);
+
+  /**
    * Patch v4.35：审核台的搜索 + 筛选命中集合（各档位计数）。
    *
    * 搜索口径：beat_id / 字幕原文 / 角色 / 目标分镜 id（任一命中即算命中）。
@@ -3156,28 +3202,65 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       if (isCustomTts) counts.custom_tts += 1;
       if (isVoiceTuned) counts.voice_tuned += 1;
       if (isAiCalibrated) counts.ai_calibrated += 1;
-      if (query) {
-        const haystack = [
-          beat.beat_id,
-          beat.narration_text,
-          beat.speaker_role ?? '',
-          (beat.target_panel_ids ?? []).join(' '),
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(query)) continue;
-      }
-      const pass =
-        scriptFilter === 'all' ||
-        (scriptFilter === 'length' && isLengthWarn) ||
-        (scriptFilter === 'multi_panel' && isMultiPanel) ||
-        (scriptFilter === 'custom_tts' && isCustomTts) ||
-        (scriptFilter === 'voice_tuned' && isVoiceTuned) ||
-        (scriptFilter === 'ai_calibrated' && isAiCalibrated);
-      if (pass) matched.add(beat.beat_id);
+      if (!isBeatMatchingQuery(beat, query)) continue;
+      if (isBeatMatchingFilter(beat, scriptFilter)) matched.add(beat.beat_id);
     }
     return { counts, matched };
-  }, [draftBeats, rules, scriptQuery, scriptFilter, isBeatAiCalibrated]);
+  }, [
+    draftBeats,
+    rules,
+    scriptQuery,
+    scriptFilter,
+    isBeatAiCalibrated,
+    isBeatMatchingFilter,
+    isBeatMatchingQuery,
+  ]);
+
+  /**
+   * Patch v4.50：是否处于「筛选 / 搜索」状态（决定表格是否只显示命中分句）。
+   */
+  const isFilteringBeats = scriptFilter !== 'all' || scriptQuery.trim().length > 0;
+
+  /**
+   * Patch v4.50：表格实际渲染的幕分组。
+   *
+   * 之前 `scriptFilterState.matched` 算了半天却没接进渲染——点「字数异常」
+   * 只变计数、表格一动不动。现在真正过滤：非过滤态显示全部分镜与全部幕；
+   * 过滤态每幕只留命中的分句，0 命中的空幕自动隐藏。
+   * 注意：保存、AI 校正、字数统计仍读完整的 draftBeats，筛选只影响显示。
+   */
+  const visibleSceneGroups = useMemo(() => {
+    if (!isFilteringBeats) return beatSceneGroups;
+    return beatSceneGroups
+      .map((group) => ({
+        ...group,
+        beats: group.beats.filter((beat) => scriptFilterState.matched.has(beat.beat_id)),
+      }))
+      .filter((group) => group.beats.length > 0);
+  }, [beatSceneGroups, isFilteringBeats, scriptFilterState.matched]);
+
+  /**
+   * Patch v4.50：切换筛选档位 —— 自动展开含命中分句的幕。
+   */
+  const handleSelectScriptFilter = useCallback(
+    (key: ScriptFilterKey) => {
+      setScriptFilter(key);
+      if (key === 'all') return;
+      const query = scriptQuery.trim().toLowerCase();
+      const matchedKeys = new Set<string>();
+      for (const group of beatSceneGroups) {
+        const hasMatch = group.beats.some(
+          (beat) =>
+            isBeatMatchingFilter(beat, key) && isBeatMatchingQuery(beat, query)
+        );
+        if (hasMatch) matchedKeys.add(group.key);
+      }
+      if (matchedKeys.size > 0) {
+        setExpandedSceneKeys((prev) => new Set([...prev, ...matchedKeys]));
+      }
+    },
+    [beatSceneGroups, isBeatMatchingFilter, isBeatMatchingQuery, scriptQuery]
+  );
 
   /**
    * Patch v4.35：未保存的句子条数。
@@ -3898,10 +3981,10 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     });
   }, []);
 
-  /** Patch v4.25：展开全部幕。 */
+  /** Patch v4.25：展开全部幕（Patch v4.50：筛选态只展开可见的幕）。 */
   const expandAllScenes = useCallback(() => {
-    setExpandedSceneKeys(new Set(beatSceneGroups.map((group) => group.key)));
-  }, [beatSceneGroups]);
+    setExpandedSceneKeys(new Set(visibleSceneGroups.map((group) => group.key)));
+  }, [visibleSceneGroups]);
 
   /** Patch v4.25：全部折叠。 */
   const collapseAllScenes = useCallback(() => {
@@ -5560,19 +5643,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
           {aiCalibratedBeatIds.size > 0 && (
             <button
               type="button"
-              onClick={() => {
-                setScriptFilter('ai_calibrated');
-                const matchedSceneKeys = new Set(
-                  beatSceneGroups
-                    .filter((group) =>
-                      group.beats.some((beat) => isBeatAiCalibrated(beat))
-                    )
-                    .map((group) => group.key)
-                );
-                if (matchedSceneKeys.size > 0) {
-                  setExpandedSceneKeys((prev) => new Set([...prev, ...matchedSceneKeys]));
-                }
-              }}
+              onClick={() => handleSelectScriptFilter('ai_calibrated')}
               className="mt-1.5 ml-2 inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded hover:bg-violet-100 transition-colors cursor-pointer"
             >
               只看 AI 改动的 {aiCalibratedBeatIds.size} 句
@@ -6368,7 +6439,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                     <button
                       key={key}
                       type="button"
-                      onClick={() => setScriptFilter(key)}
+                      onClick={() => handleSelectScriptFilter(key)}
                       aria-pressed={scriptFilter === key}
                       className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-lg border cursor-pointer transition-colors ${
                         scriptFilter === key
@@ -7088,7 +7159,28 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
             {/* TAB 2: Script & Polyphone Editor */}
             {activeTab === 'script' && (
               <div className="space-y-5">
-                {beatSceneGroups.map((group) => {
+                {/* Patch v4.50：筛选 / 搜索真正生效——只渲染命中的分句，
+                    0 命中的空幕自动隐藏；没有命中时给出空状态与一键重置。 */}
+                {visibleSceneGroups.length === 0 ? (
+                  <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-3">
+                    <p className="text-sm text-slate-600">
+                      当前筛选「{SCRIPT_FILTER_LABELS[scriptFilter]}」
+                      {scriptQuery.trim() ? `（关键词：${scriptQuery.trim()}）` : ''}
+                      暂无匹配的分镜头
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScriptFilter('all');
+                        setScriptQuery('');
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 cursor-pointer"
+                    >
+                      显示全部分镜
+                    </button>
+                  </div>
+                ) : (
+                visibleSceneGroups.map((group) => {
                   const scene = group.scene;
                   // Patch v4.25：这一幕当前是否展开（折叠态不挂载表格 DOM）。
                   const isExpanded = expandedSceneKeys.has(group.key);
@@ -7151,7 +7243,9 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                             )}
                           </p>
                           <p className="text-[11px] text-slate-500">
-                            {group.beats.length} 句 · 配音合计{' '}
+                            {/* Patch v4.50：筛选态显示「命中 N 句」，避免把过滤后的
+                                句数误读成整幕总量。 */}
+                            {isFilteringBeats ? `命中 ${group.beats.length} 句` : `${group.beats.length} 句`} · 配音合计{' '}
                             {(sceneDurationMs / 1000).toFixed(1)}s
                           </p>
                           {/* Patch v4.35：去掉「未保存 / bgm_mood」胶囊徽标，
@@ -7354,7 +7448,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                       )}
                     </section>
                   );
-                })}
+                })
+                )}
               </div>
             )}
 
