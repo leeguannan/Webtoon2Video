@@ -4184,6 +4184,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     setCalibrateNotice('');
     setCalibrateSummary('');
     setCalibrateRerunStage(null);
+    // Patch v4.47c+d：弹出居中等待遮罩时收起设置浮层，避免两层浮层叠在一起。
+    setCalibratePanelOpen(false);
     // Patch v4.47c+d：校正通常要几分钟，POST 期间用 500ms 轮询分幕进度，
     // 驱动居中遮罩弹窗（正在校正第 X/Y 幕 · 幕标题 + 百分比）。
     setCalibrateProgress({
@@ -4199,11 +4201,16 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     if (calibratePollRef.current) {
       clearInterval(calibratePollRef.current);
     }
+    // 局部取消标记：finally 置 true 后，在途轮询回包不得再写状态，
+    // 避免校正结束瞬间滞后回包把遮罩重新弹出来（竞态卡死）。
+    let pollCancelled = false;
     calibratePollRef.current = setInterval(() => {
       void fetchCalibrateProgress(episode.episode_id)
         .then((progress) => {
           // POST 未结束前即使拿到空进度也继续轮询，停轮询只由 finally 控制。
-          setCalibrateProgress(progress);
+          if (!pollCancelled) {
+            setCalibrateProgress(progress);
+          }
         })
         .catch(() => {
           /* 单次轮询失败不打断校正，下一拍继续 */
@@ -4271,6 +4278,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       setCalibrateNotice(`校正失败：${message}`);
       setSaveHint(`AI 一键校正失败：${message}`);
     } finally {
+      // 先置取消标记，再清 timer：杜绝在途轮询回包在遮罩关闭后重新写入。
+      pollCancelled = true;
       if (calibratePollRef.current) {
         clearInterval(calibratePollRef.current);
         calibratePollRef.current = null;
@@ -7515,8 +7524,9 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         </div>
       )}
 
-      {/* Patch v4.47c+d：AI 校正分幕进度遮罩——校正期间盖住全页，禁止编辑表格。 */}
-      {calibrateProgress && (
+      {/* Patch v4.47c+d：AI 校正分幕进度遮罩——校正期间盖住全页，禁止编辑表格。
+          calibrateBusy 双重兜底：校正结束后即使有滞后轮询回包，遮罩也不会重新弹出。 */}
+      {calibrateBusy && calibrateProgress && (
         <div
           className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-4"
           role="dialog"
