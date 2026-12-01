@@ -37,6 +37,7 @@ import json
 import re
 import sys
 from collections.abc import Mapping, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -867,13 +868,40 @@ async def calibrate_episode_script(
     respect_locks: bool = True,
     sfx_catalog: Sequence[Mapping[str, Any]] | None = None,
     assets_dir: str | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[dict[str, Any]], CalibrationReport]:
-    """跑一轮完整的 AI 校正（分批 → 云端模型 → 安全收敛）。"""
+    """跑一轮完整的 AI 校正（分批 → 云端模型 → 安全收敛）。
+
+    Patch v4.47c+d：``on_progress`` 可选回调，每批（每幕）开始与完成各上报一次：
+
+    ``{"batch_index": 1-based, "total_batches": N, "scene_id": ..., "done": bool}``
+
+    回调内异常一律吞掉，进度上报绝不能打断校正主流程。
+    """
     batches = build_calibration_batches(beats)
     decisions: list[dict[str, Any]] = []
     used_model = model
 
+    def _emit(payload: dict[str, Any]) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(payload)
+        except Exception as exc:  # noqa: BLE001 - 进度上报失败不影响校正
+            print(
+                f"[s4b_calibrator] 告警：进度回调失败（{type(exc).__name__}: {exc}）",
+                file=sys.stderr,
+            )
+
     for batch in batches:
+        _emit(
+            {
+                "batch_index": batch.index + 1,
+                "total_batches": len(batches),
+                "scene_id": batch.scene_id,
+                "done": False,
+            }
+        )
         prompt = render_calibration_prompt(
             batch,
             beats=beats,
@@ -886,14 +914,23 @@ async def calibrate_episode_script(
         )
         try:
             items, used_model = await _request_batch(client, model=model, prompt=prompt)
+            decisions.extend(items)
         except Exception as exc:  # noqa: BLE001 - 单批失败只降级，不影响全话
             print(
                 f"[s4b_calibrator] 告警：第 {batch.index + 1} 批校正失败"
                 f"（{type(exc).__name__}: {exc}），跳过该批",
                 file=sys.stderr,
             )
-            continue
-        decisions.extend(items)
+        finally:
+            # 失败批次也要把进度推到下一幕，避免前端进度条卡死。
+            _emit(
+                {
+                    "batch_index": batch.index + 1,
+                    "total_batches": len(batches),
+                    "scene_id": batch.scene_id,
+                    "done": True,
+                }
+            )
 
     new_beats, report = apply_calibration_decisions(
         beats,

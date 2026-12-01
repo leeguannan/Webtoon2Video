@@ -7,6 +7,7 @@
  */
 import type {
   CalibrationField,
+  CalibrateProgress,
   CalibrateResponse,
   CompressMontageResponse,
   SeriesStyleProfileResponse,
@@ -227,5 +228,19 @@ export async function calibrateEpisode(
   return request<CalibrateResponse>(
     `/episodes/${encodeURIComponent(episodeId)}/calibrate`,
     { method: 'POST', body: JSON.stringify(body) },
+  );
+}
+
+/**
+ * 轮询 AI 校正的分幕进度（Patch v4.47c+d）。
+ *
+ * 从未发起过校正时后端返回空进度（running=false、total_batches=0），
+ * 调用方据此自然停轮询，不做 404 特殊处理。
+ */
+export async function fetchCalibrateProgress(
+  episodeId: string,
+): Promise<CalibrateProgress> {
+  return request<CalibrateProgress>(
+    `/episodes/${encodeURIComponent(episodeId)}/calibrate/progress`,
   );
 }

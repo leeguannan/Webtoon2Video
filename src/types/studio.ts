@@ -684,6 +684,27 @@ export interface CalibrateResponse {
   report: CalibrateReport;
 }
 
+/**
+ * GET /api/episodes/{id}/calibrate/progress 的分幕进度（Patch v4.47c+d）。
+ *
+ * 内存态：后端进程重启后记录消失，前端轮询拿到空进度即停止。
+ */
+export interface CalibrateProgress {
+  /** 是否仍有校正任务在跑。 */
+  running: boolean;
+  /** 整个校正是否已正常结束（POST 返回时同步置 true）。 */
+  finished: boolean;
+  /** 当前（1-based）/ 总批次数；总批数为 0 表示尚未开始。 */
+  batch_index: number;
+  total_batches: number;
+  scene_id: string;
+  scene_title: string;
+  /** 当前批次是否刚完成（用于幕间推进动画）。 */
+  done: boolean;
+  /** 失败原因；正常为 null。 */
+  error: string | null;
+}
+
 // ---------------------------------------------------------------------------
 // Patch v4.0 Patch 20：镜头编排（Storyboard）
 // ---------------------------------------------------------------------------

@@ -157,7 +157,7 @@ const MOTION_OPTIONS: { value: CameraMotion; label: string }[] = [
  * 这里**不含** `whisper`——MiniMax t2a_v2 的稳定情绪枚举里没有它。
  */
 const EMOTION_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: '', label: '自动（AI 校正）' },
+  { value: '', label: '默认（跟随台词语气）' },
   { value: 'happy', label: '开心' },
   { value: 'sad', label: '难过' },
   { value: 'angry', label: '愤怒' },

@@ -43,6 +43,7 @@ from core.schemas import (
     NarrationScript,
     PanelMeta,
     ScriptBeat,
+    SfxSuggestion,
     save_model,
 )
 from providers.llm_base import ChatResponse
@@ -927,3 +928,174 @@ def test_config_api_persists_auto_calibrate_switch(tmp_path: Path) -> None:
             (workspace / "config.yaml").read_text(encoding="utf-8")
         )
         assert on_disk["auto_calibrate_after_s4"] is False
+
+
+# ---------------------------------------------------------------------------
+# 8) Patch v4.47c+d：beats() 表现力字段回显 + 分幕进度回调/端点
+# ---------------------------------------------------------------------------
+def test_studio_beats_payload_keeps_performance_fields(tmp_path: Path) -> None:
+    """``StudioView.beats()`` 必须完整回传情绪/声场/力度/音高/锁定/音效建议。
+
+    回归点：这些字段曾经只存在 script.json，经 ``GET /api/series/{id}`` 回读时
+    被 beats() 的手工 item 字典丢掉，前端轮询刷新后表现力设置静默回退。
+    """
+    workspace = tmp_path / "ws"
+    config = AppConfig(workspace=WorkspaceConfig(root=workspace))
+    with TestClient(create_app(config)) as client:
+        series_id, script_dir = _seed_episode(client, workspace)
+        # 覆盖成带全套表现力字段的剧本。
+        save_model(
+            NarrationScript(
+                episode_id=f"{series_id}_ep_001",
+                hook_title="钩子",
+                beats=[
+                    _beat(
+                        "b1",
+                        scene_id="s1",
+                        emotion="sad",
+                        emotion_source="manual",
+                        tts_sound_effect="spacious_echo",
+                        tts_intensity=-20,
+                        tts_pitch=3,
+                        manual_locks=["emotion", "voice_effect"],
+                        sfx_position="mid",
+                        sfx_suggestions=[
+                            SfxSuggestion(
+                                key="door_open",
+                                reason="开门声",
+                                source="llm",
+                                anchor_text="推开门",
+                            )
+                        ],
+                    )
+                ],
+                episode_digest=EpisodeDigest(
+                    episode_no=1, one_line_hook="钩子", summary="摘要"
+                ),
+            ),
+            script_dir / "script.json",
+        )
+        payload = client.get(f"/api/series/{series_id}").json()
+        beat = payload["episodes"][0]["beats"][0]
+
+    assert beat["emotion"] == "sad"
+    assert beat["emotion_source"] == "manual"
+    assert beat["tts_sound_effect"] == "spacious_echo"
+    assert beat["tts_intensity"] == -20
+    assert beat["tts_pitch"] == 3
+    assert beat["manual_locks"] == ["emotion", "voice_effect"]
+    assert beat["sfx_position"] == "mid"
+    assert beat["sfx_suggestions"] == [
+        {
+            "key": "door_open",
+            "reason": "开门声",
+            "source": "llm",
+            "anchor_text": "推开门",
+        }
+    ]
+
+
+def test_calibrate_on_progress_emits_start_and_done_per_batch() -> None:
+    """``on_progress`` 每批开始/完成各上报一次；失败批次也必须发 done，不卡进度条。"""
+    beats = [
+        _beat("b1", scene_id="s1").model_dump(),
+        _beat("b2", scene_id="s2").model_dump(),
+    ]
+
+    class _FlakyLLM:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def chat(
+            self,
+            messages: Any,
+            *,
+            model: str,
+            temperature: float | None = None,
+            max_tokens: int | None = None,
+            **kwargs: Any,
+        ) -> ChatResponse:
+            self.calls.append({"model": model, "messages": messages})
+            if len(self.calls) == 1:
+                raise RuntimeError("云端抽风")
+            return ChatResponse(
+                content=json.dumps({"beats": []}),
+                model=model,
+                finish_reason="stop",
+            )
+
+    events: list[dict[str, Any]] = []
+    _updated, report = asyncio_run(
+        s4b_calibrator.calibrate_episode_script(
+            _FlakyLLM(),
+            model="qwen3.7-plus",
+            beats=beats,
+            on_progress=events.append,
+        )
+    )
+    assert report.batches == 2
+    # 两幕 × (开始 + 完成) = 4 条；第一批失败也照样发了 done。
+    assert events == [
+        {"batch_index": 1, "total_batches": 2, "scene_id": "s1", "done": False},
+        {"batch_index": 1, "total_batches": 2, "scene_id": "s1", "done": True},
+        {"batch_index": 2, "total_batches": 2, "scene_id": "s2", "done": False},
+        {"batch_index": 2, "total_batches": 2, "scene_id": "s2", "done": True},
+    ]
+
+
+def test_calibrate_progress_endpoint_empty_then_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET progress：未发起返回空进度（200）；POST 校正后回显 finished。"""
+    workspace = tmp_path / "ws"
+    config = AppConfig(workspace=WorkspaceConfig(root=workspace))
+
+    class _FakeBailian:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def chat(
+            self,
+            messages: Any,
+            *,
+            model: str,
+            temperature: float | None = None,
+            max_tokens: int | None = None,
+            **kwargs: Any,
+        ) -> ChatResponse:
+            return ChatResponse(
+                content=json.dumps(
+                    {"beats": [{"beat_id": "b1", "fields": {"emotion": "calm"}}]}
+                ),
+                model=model,
+                finish_reason="stop",
+            )
+
+    monkeypatch.setattr("providers.llm_bailian.BailianClient", _FakeBailian)
+
+    with TestClient(create_app(config)) as client:
+        series_id, _script_dir = _seed_episode(client, workspace)
+        episode_id = f"{series_id}_ep_001"
+
+        # 从未发起：空进度 200，前端据此自然停轮询（不做 404）。
+        empty = client.get(f"/api/episodes/{episode_id}/calibrate/progress")
+        assert empty.status_code == 200
+        empty_payload = empty.json()
+        assert empty_payload["running"] is False
+        assert empty_payload["finished"] is False
+        assert empty_payload["total_batches"] == 0
+
+        # 跑一轮真实校正（走 POST 路由内的进度闭包）。
+        posted = client.post(
+            f"/api/episodes/{episode_id}/calibrate",
+            json={"fields": ["emotion"], "respect_locks": True},
+        )
+        assert posted.status_code == 200, posted.text
+
+        finished = client.get(
+            f"/api/episodes/{episode_id}/calibrate/progress"
+        ).json()
+        assert finished["running"] is False
+        assert finished["finished"] is True
+        assert finished["done"] is True
+        assert finished["error"] is None

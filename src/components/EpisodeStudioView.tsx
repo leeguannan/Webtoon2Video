@@ -38,6 +38,7 @@ import type {
   BeatRegenerateTTSResponse,
   BgmLibraryResponse,
   CalibrationField,
+  CalibrateProgress,
   CameraMotion,
   CharacterCheckResponse,
   CharacterCheckWarning,
@@ -62,7 +63,13 @@ import type {
   VoiceOption,
 } from '../types/studio';
 import { formatMs, playPreviewTone, resolveSpokenText } from '../utils/pronunciation';
-import { calibrateEpisode, compressSceneMontage, fetchSfxLibrary, sfxFileUrl } from '../api/studioApi';
+import {
+  calibrateEpisode,
+  compressSceneMontage,
+  fetchCalibrateProgress,
+  fetchSfxLibrary,
+  sfxFileUrl,
+} from '../api/studioApi';
 import { formatBytes } from '../utils/format';
 import { PanelZoomModal, type RoleOption, type SaveStatus } from './PanelZoomModal';
 import {
@@ -317,6 +324,17 @@ const DRAFT_EDITABLE_FIELDS: Array<keyof ScriptBeat> = [
   'sfx_position',
   /** Patch v4.13：这条解说归属的镜头组（幕）。 */
   'scene_id',
+  /**
+   * Patch v4.47c+d（P0）：表现力字段必须纳入脏状态比对，
+   * 否则只改情绪/声场/力度/音高/锁定时 hasDraftChanges 识别不到，
+   * 保存按钮不亮，还会被后台轮询刷新覆盖。
+   */
+  'emotion',
+  'emotion_source',
+  'tts_sound_effect',
+  'tts_intensity',
+  'tts_pitch',
+  'manual_locks',
 ];
 
 /** 把字段值归一化成可比字符串（null/undefined 视作空，数组按 JSON 比）。 */
@@ -537,7 +555,7 @@ const BULK_ROLE_UNMARKED = '__unmarked_speaker__';
  * 这里**不含** `whisper`——MiniMax t2a_v2 的稳定情绪枚举里没有它。
  */
 const EMOTION_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: '', label: '自动（AI 校正）' },
+  { value: '', label: '默认（跟随台词语气）' },
   { value: 'happy', label: '开心' },
   { value: 'sad', label: '难过' },
   { value: 'angry', label: '愤怒' },
@@ -3304,6 +3322,12 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
    * 两者都没动 → null，结果条不渲染重跑按钮。
    */
   const [calibrateRerunStage, setCalibrateRerunStage] = useState<StageId | null>(null);
+  /**
+   * Patch v4.47c+d：校正分幕进度（驱动居中遮罩弹窗）。
+   * null = 不显示遮罩；校正进行中由 500ms 轮询持续刷新。
+   */
+  const [calibrateProgress, setCalibrateProgress] = useState<CalibrateProgress | null>(null);
+  const calibratePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   /**
    * Patch v4.45：全话多音字命中概览。
@@ -4160,6 +4184,31 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     setCalibrateNotice('');
     setCalibrateSummary('');
     setCalibrateRerunStage(null);
+    // Patch v4.47c+d：校正通常要几分钟，POST 期间用 500ms 轮询分幕进度，
+    // 驱动居中遮罩弹窗（正在校正第 X/Y 幕 · 幕标题 + 百分比）。
+    setCalibrateProgress({
+      running: true,
+      finished: false,
+      batch_index: 0,
+      total_batches: 0,
+      scene_id: '',
+      scene_title: '',
+      done: false,
+      error: null,
+    });
+    if (calibratePollRef.current) {
+      clearInterval(calibratePollRef.current);
+    }
+    calibratePollRef.current = setInterval(() => {
+      void fetchCalibrateProgress(episode.episode_id)
+        .then((progress) => {
+          // POST 未结束前即使拿到空进度也继续轮询，停轮询只由 finally 控制。
+          setCalibrateProgress(progress);
+        })
+        .catch(() => {
+          /* 单次轮询失败不打断校正，下一拍继续 */
+        });
+    }, 500);
     try {
       const response = await calibrateEpisode(episode.episode_id, {
         fields: calibrateFields,
@@ -4222,7 +4271,13 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       setCalibrateNotice(`校正失败：${message}`);
       setSaveHint(`AI 一键校正失败：${message}`);
     } finally {
+      if (calibratePollRef.current) {
+        clearInterval(calibratePollRef.current);
+        calibratePollRef.current = null;
+      }
       setCalibrateBusy(false);
+      // 关闭遮罩：成功走 calibrateSummary 结果条，失败走 calibrateNotice/saveHint。
+      setCalibrateProgress(null);
     }
   }, [
     calibrateFields,
@@ -4230,6 +4285,16 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     episode.episode_id,
     setNeedsTimelineRebuild,
   ]);
+
+  // 组件卸载时兜底清掉校正进度轮询，避免卸载后 setState。
+  useEffect(() => {
+    return () => {
+      if (calibratePollRef.current) {
+        clearInterval(calibratePollRef.current);
+        calibratePollRef.current = null;
+      }
+    };
+  }, []);
 
   /**
    * Patch v4.47：跑一次 AI 一键校正。
@@ -7446,6 +7511,82 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                 重配并从 S6 重新出片
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Patch v4.47c+d：AI 校正分幕进度遮罩——校正期间盖住全页，禁止编辑表格。 */}
+      {calibrateProgress && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="AI 校正进度"
+        >
+          <div className="w-full max-w-md rounded-xl bg-white shadow-2xl p-6">
+            <div className="flex items-center gap-3">
+              <Loader2 className="w-5 h-5 text-blue-600 animate-spin shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-slate-800">AI 校正进行中</p>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  分幕逐批精修情绪 / 声场 / 语气停顿 / 句中音效 / 留白 / 运镜，请勿关闭页面
+                </p>
+              </div>
+            </div>
+
+            {calibrateProgress.error ? (
+              <p className="mt-4 text-xs text-red-600 break-words">{calibrateProgress.error}</p>
+            ) : (
+              <>
+                <p className="mt-4 text-sm text-slate-700">
+                  {calibrateProgress.total_batches > 0 ? (
+                    <>
+                      正在校正第 {calibrateProgress.batch_index}/
+                      {calibrateProgress.total_batches} 幕
+                      {calibrateProgress.scene_title
+                        ? ` · ${calibrateProgress.scene_title}`
+                        : ''}
+                      {calibrateProgress.done &&
+                        calibrateProgress.batch_index < calibrateProgress.total_batches &&
+                        '（本幕完成，准备下一幕…）'}
+                    </>
+                  ) : (
+                    '正在准备校正任务…'
+                  )}
+                </p>
+                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                  <div
+                    className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                    style={{
+                      width: `${
+                        calibrateProgress.total_batches > 0
+                          ? Math.round(
+                              (calibrateProgress.batch_index /
+                                calibrateProgress.total_batches) *
+                                100
+                            )
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+                <p className="mt-2 text-right text-xs tabular-nums text-slate-400">
+                  {calibrateProgress.total_batches > 0
+                    ? Math.round(
+                        (calibrateProgress.batch_index /
+                          calibrateProgress.total_batches) *
+                          100
+                      )
+                    : 0}
+                  %
+                </p>
+              </>
+            )}
+
+            <p className="mt-4 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-500">
+              校正完成后请在表格中复核微调，再点击按钮进入 Stage 5 配音；
+              情绪 / 声场 / 送音的改动需重跑 Stage 5，停顿 / 运镜 / 音效需重跑 Stage 6 时间轴。
+            </p>
           </div>
         </div>
       )}

@@ -2238,6 +2238,19 @@ class WorkspaceView:
                 "focus_hint": beat.focus_hint,
                 # Patch v4.13：这条解说归属的镜头组（幕）；空 = 尚未归属。
                 "scene_id": getattr(beat, "scene_id", None),
+                # Patch v4.47c+d：表现力字段必须随 beats() 完整回传，
+                # 否则前端保存/轮询刷新后情绪/声场/力度/音高/锁定会静默回退。
+                "emotion": getattr(beat, "emotion", None),
+                "emotion_source": getattr(beat, "emotion_source", "auto"),
+                "tts_sound_effect": getattr(beat, "tts_sound_effect", None),
+                "tts_intensity": getattr(beat, "tts_intensity", None),
+                "tts_pitch": getattr(beat, "tts_pitch", None),
+                "manual_locks": list(getattr(beat, "manual_locks", None) or []),
+                "sfx_position": getattr(beat, "sfx_position", "auto"),
+                "sfx_suggestions": [
+                    s.model_dump(mode="json")
+                    for s in (getattr(beat, "sfx_suggestions", None) or [])
+                ],
             }
             if assignment_ctx is not None:
                 item["resolved_voice"] = self._resolved_voice(beat, assignment_ctx)
@@ -2542,6 +2555,9 @@ def create_app(
     app.state.config = resolved
     app.state.runner = job_runner
     app.state.view = view
+    # Patch v4.47c+d：AI 校正分幕进度（episode_id -> 进度 dict），内存态即可，
+    # 进程重启后前端轮询拿不到记录会自然停止，不需要落盘。
+    app.state.calibrate_progress = {}
     # 配置文件位置：优先既有配置，否则落在工作区根（便于多工作区与测试隔离）。
     # Patch v3.4 Patch 16：显式传入配置（测试 / 嵌入式场景）时写工作区自己的
     # config.yaml，避免覆盖仓库里的真实部署配置。
@@ -2914,16 +2930,65 @@ def create_app(
         from stages.s4b_calibrator import calibrate_episode_script
         from stages.s4_scriptwriter import render_readable_script
 
-        beats, report = await calibrate_episode_script(
-            client,
-            model=model,
-            beats=[beat.model_dump() for beat in script.beats],
-            scenes=scenes,
-            panel_metas=panel_metas,
-            style_profile=profile,
-            fields=body.fields,
-            respect_locks=body.respect_locks,
-        )
+        # Patch v4.47c+d：分幕进度，供前端居中弹窗 500ms 轮询。
+        scene_titles = {
+            str(getattr(scene, "scene_id", "") or ""): str(
+                getattr(scene, "title", "") or ""
+            )
+            for scene in scenes
+        }
+        progress: dict[str, Any] = {
+            "running": True,
+            "finished": False,
+            "batch_index": 0,
+            "total_batches": 0,
+            "scene_id": "",
+            "scene_title": "",
+            "done": False,
+            "error": None,
+            "updated_at": time.time(),
+        }
+        app.state.calibrate_progress[episode_id] = progress
+
+        def _on_calibration_progress(event: dict[str, Any]) -> None:
+            scene_id = str(event.get("scene_id") or "")
+            progress.update(
+                {
+                    "batch_index": int(event.get("batch_index") or 0),
+                    "total_batches": int(event.get("total_batches") or 0),
+                    "scene_id": scene_id,
+                    "scene_title": scene_titles.get(scene_id, ""),
+                    "done": bool(event.get("done")),
+                    "updated_at": time.time(),
+                }
+            )
+
+        try:
+            beats, report = await calibrate_episode_script(
+                client,
+                model=model,
+                beats=[beat.model_dump() for beat in script.beats],
+                scenes=scenes,
+                panel_metas=panel_metas,
+                style_profile=profile,
+                fields=body.fields,
+                respect_locks=body.respect_locks,
+                on_progress=_on_calibration_progress,
+            )
+        except HTTPException:
+            progress.update(
+                {"running": False, "error": "校正被服务端拒绝", "updated_at": time.time()}
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 - 进度态要标记失败再抛出
+            progress.update(
+                {
+                    "running": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "updated_at": time.time(),
+                }
+            )
+            raise
         try:
             updated = NarrationScript.model_validate(
                 {**script.model_dump(), "beats": [dict(b) for b in beats]}
@@ -2936,10 +3001,38 @@ def create_app(
         (script_dir / "script_readable.md").write_text(
             render_readable_script(updated), encoding="utf-8"
         )
+        progress.update(
+            {
+                "running": False,
+                "finished": True,
+                "done": True,
+                "updated_at": time.time(),
+            }
+        )
         return {
             "script": updated.model_dump(),
             "report": report.to_dict(),
         }
+
+    @app.get("/api/episodes/{episode_id}/calibrate/progress")
+    async def get_calibrate_progress(episode_id: str) -> dict[str, Any]:
+        """AI 校正分幕进度（Patch v4.47c+d）。
+
+        从未发起过校正时返回空进度（200），前端据此自然停轮询，不做 404。
+        """
+        progress = getattr(app.state, "calibrate_progress", {}).get(episode_id)
+        if progress is None:
+            return {
+                "running": False,
+                "finished": False,
+                "batch_index": 0,
+                "total_batches": 0,
+                "scene_id": "",
+                "scene_title": "",
+                "done": False,
+                "error": None,
+            }
+        return dict(progress)
 
     # ---- Patch v4.5：作品级封页写字 + 双结尾图片包 ----
     @app.get("/api/series/{series_id}/branding")
