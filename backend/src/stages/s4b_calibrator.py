@@ -95,6 +95,20 @@ ALLOWED_INTERJECTIONS: tuple[str, ...] = (
 PAUSE_TAG_MIN_SECONDS = 0.3
 PAUSE_TAG_MAX_SECONDS = 0.8
 
+#: Patch v4.47f：AI 单句最多新增的句中停顿标签数（<#0.3#>~<#0.8#>）。
+PAUSE_TAG_MAX_PER_BEAT = 1
+#: Patch v4.47f：AI 单次整话校正最多新增的句中停顿标签数（宁缺毋滥）。
+PAUSE_TAG_EPISODE_MAX = 5
+#: Patch v4.47f：去掉标签后的正文纯字数不足该值时，禁止 AI 新增 <#...#>。
+#: 短对白交由标点自然停顿，硬塞停顿只会显得结巴。
+PAUSE_TAG_MIN_CORE_LEN = 10
+#: Patch v4.47f：自带强停顿感的标点 —— 紧邻其前/后不重复叠加 <#...#>。
+_HEAVY_PAUSE_PUNCT: frozenset[str] = frozenset("…—。！？；!?")
+#: Patch v4.47f：重锤级留白阈值（毫秒），达到该值的主动拉长按「重锤」口径管控。
+HEAVY_PAUSE_AFTER_MS = 700
+#: Patch v4.47f：每幕内 AI 最多主动拉长几处重锤级留白。
+MAX_HEAVY_PAUSE_PER_SCENE = 2
+
 #: 全话句中音效的目标密度（条）。
 SFX_TARGET_MIN = 4
 SFX_TARGET_MAX = 9
@@ -269,12 +283,87 @@ def _tag_touching(text: str, index: int) -> bool:
     return bool(_TAG_SPLIT_RE.match(text[index : index + 32]))
 
 
-def _apply_tts_text_patch(original: str, proposal: Mapping[str, Any]) -> str | None:
-    """按「插入补丁」改写送音文本（推荐用法：只加标签，不改正文）。"""
+# ---------------------------------------------------------------------------
+# Patch v4.47f：句中停顿 / 句后留白的收敛护栏
+# ---------------------------------------------------------------------------
+
+
+def _is_pause_tag(tag: str) -> bool:
+    """标签是否是句中停顿标签 ``<#0.3#>``~``<#0.8#>``。"""
+    return bool(_PAUSE_TAG_RE.fullmatch(tag))
+
+
+def _masked_core(text: str) -> str:
+    """把标签替换成等长空格，得到与原文索引对齐的「纯正文视图」。"""
+    parts: list[str] = []
+    pos = 0
+    for match in _TAG_SPLIT_RE.finditer(text):
+        parts.append(text[pos : match.start()])
+        parts.append(" " * (match.end() - match.start()))
+        pos = match.end()
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _core_len_without_tags(text: str) -> int:
+    """去掉全部标签后的正文纯字数（空白不计）。"""
+    core, _ = _strip_tags(text)
+    return len(core.strip())
+
+
+def _near_heavy_punct(masked: str, index: int) -> bool:
+    """插入点前后是否紧挨自带强停顿感的标点（``……`` / ``—`` / ``。`` 等）。
+
+    ``masked`` 必须是与原文等长的纯正文视图（标签已被空格占位）。
+    """
+    left = index - 1
+    while left >= 0 and masked[left].isspace():
+        left -= 1
+    if left >= 0 and masked[left] in _HEAVY_PAUSE_PUNCT:
+        return True
+    right = index
+    while right < len(masked) and masked[right].isspace():
+        right += 1
+    if right < len(masked) and masked[right] in _HEAVY_PAUSE_PUNCT:
+        return True
+    return False
+
+
+class _PauseTagBudget:
+    """AI 本轮可新增的句中停顿标签配额（整话级，宁缺毋滥）。"""
+
+    __slots__ = ("remaining",)
+
+    def __init__(self, total: int) -> None:
+        self.remaining = max(0, int(total))
+
+    def take(self) -> bool:
+        """尝试占用一个名额；配额耗尽返回 ``False``。"""
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+
+def _apply_tts_text_patch(
+    original: str,
+    proposal: Mapping[str, Any],
+    *,
+    budget: _PauseTagBudget | None = None,
+) -> str | None:
+    """按「插入补丁」改写送音文本（推荐用法：只加标签，不改正文）。
+
+    Patch v4.47f：AI 新增的句中停顿标签 ``<#...#>`` 走收敛护栏
+    （短句禁插 / 强标点不叠加 / 单句与整话配额）；被护栏拦下的停顿标签
+    只丢这一条插入，**不影响同句合法的语气标签**。用户或原剧本里已有的
+    停顿标签与语气词一律原样保留。
+    """
     inserts = proposal.get("insert") or proposal.get("insertions")
     if not isinstance(inserts, (list, tuple)):
         return None
     text = original
+    added_pause = 0
+    core_len = _core_len_without_tags(original)
     for item in inserts:
         if not isinstance(item, Mapping):
             return None
@@ -298,10 +387,25 @@ def _apply_tts_text_patch(original: str, proposal: Mapping[str, Any]) -> str | N
         stripped = text.strip()
         if insert_at <= 0 or insert_at >= len(stripped):
             # 严禁贴在句首或句尾。
+            if _is_pause_tag(tag):
+                continue
             return None
         if _tag_touching(text, insert_at):
             # 严禁连续堆叠标签。
+            if _is_pause_tag(tag):
+                continue
             return None
+        if _is_pause_tag(tag):
+            # Patch v4.47f：AI 本轮新增的句中停顿标签收敛。
+            if core_len < PAUSE_TAG_MIN_CORE_LEN:
+                continue
+            if added_pause >= PAUSE_TAG_MAX_PER_BEAT:
+                continue
+            if _near_heavy_punct(_masked_core(text), insert_at):
+                continue
+            if budget is not None and not budget.take():
+                continue
+            added_pause += 1
         text = text[:insert_at] + tag + text[insert_at:]
     return text if text != original else None
 
@@ -311,10 +415,15 @@ def _apply_tts_text_proposal(
     proposal: Any,
     *,
     sfx_locked: bool,
+    budget: _PauseTagBudget | None = None,
 ) -> str | None:
-    """校验并采纳模型给出的送音文本；不合格返回 ``None``（保持原样）。"""
+    """校验并采纳模型给出的送音文本；不合格返回 ``None``（保持原样）。
+
+    Patch v4.47f：AI 本轮新增的句中停顿标签走收敛护栏；原剧本里已有的
+    停顿标签与语气词原样保留，不受收敛影响。
+    """
     if isinstance(proposal, Mapping):
-        return _apply_tts_text_patch(original, proposal)
+        return _apply_tts_text_patch(original, proposal, budget=budget)
     if not isinstance(proposal, str):
         return None
     proposed = proposal.strip()
@@ -331,23 +440,37 @@ def _apply_tts_text_proposal(
     prop_non_sfx = [(off, tag) for off, tag in prop_tags if not _is_inline_sfx(tag)]
     orig_tag_texts = {tag for _, tag in orig_tags}
 
-    new_tags: list[tuple[int, str]] = []
+    core = prop_core.strip()
+    core_len = len(core)
+    prop_core_len = len(prop_core.strip())
+    added_pause = 0
+    kept_tags: list[tuple[int, str]] = []
     for offset, tag in prop_non_sfx:
         if tag in orig_tag_texts:
-            new_tags.append((offset, tag))
+            # 原剧本 / 人工已有的标签：原样保留，不受收敛护栏影响。
+            kept_tags.append((offset, tag))
             continue
         if not _is_valid_new_tag(tag):
             return None
-        new_tags.append((offset, tag))
-
-    core = prop_core.strip()
-    core_len = len(core)
-    for offset, tag in prop_non_sfx:
-        if tag not in orig_tag_texts and (offset <= 0 or offset >= core_len):
-            # 严禁句首句尾。
+        if _is_pause_tag(tag):
+            # Patch v4.47f：AI 本轮新增的句中停顿标签收敛。
+            if prop_core_len < PAUSE_TAG_MIN_CORE_LEN:
+                continue
+            if offset <= 0 or offset >= core_len:
+                continue
+            if added_pause >= PAUSE_TAG_MAX_PER_BEAT:
+                continue
+            if _near_heavy_punct(prop_core, offset):
+                continue
+            if budget is not None and not budget.take():
+                continue
+            added_pause += 1
+        elif offset <= 0 or offset >= core_len:
+            # 严禁句首句尾（语气标签沿用既有硬拒绝）。
             return None
+        kept_tags.append((offset, tag))
 
-    final_tags = list(prop_non_sfx) + list(orig_inline)
+    final_tags = list(kept_tags) + list(orig_inline)
     offsets = sorted(off for off, _ in final_tags)
     if any(b - a == 0 for a, b in zip(offsets, offsets[1:])):
         # 连续堆叠。
@@ -703,6 +826,12 @@ def apply_calibration_decisions(
     changed_ids: list[str] = []
     #: 本轮通道 1 确实改写了情绪的分句 —— 它们的运镜交回状态机按新情绪重推。
     emotion_updated_ids: set[str] = set()
+    #: Patch v4.47f：整话级句中停顿标签配额（AI 新增才消耗）。
+    pause_tag_budget = _PauseTagBudget(PAUSE_TAG_EPISODE_MAX)
+    #: Patch v4.47f：各幕内 AI 主动拉长重锤级留白的处数。
+    heavy_pause_by_scene: dict[str, int] = {}
+    #: Patch v4.47f：按分句序号记录「本轮被 AI 主动拉长到重锤级」的标记。
+    heavy_pause_flags: list[bool] = [False] * len(working)
 
     for decision in decisions:
         beat_id = str(decision.get("beat_id") or "")
@@ -803,6 +932,7 @@ def apply_calibration_decisions(
                 original,
                 raw_fields.get("tts_text"),
                 sfx_locked=respect_locks and "sfx" in locks,
+                budget=pause_tag_budget,
             )
             if updated is not None and updated != beat.get("tts_text"):
                 beat["tts_text"] = updated
@@ -853,13 +983,34 @@ def apply_calibration_decisions(
             value = _clamp_int(raw_fields.get("pause_after_ms"), PAUSE_MIN_MS, PAUSE_MAX_MS)
             if value is not None:
                 index = index_by_id.get(beat_id, 0)
-                value = max(value, _pause_floor(index, working, scenes))
-                if beat.get("pause_after_ms") != value:
-                    beat["pause_after_ms"] = value
-                    report.field_counts["pause_after_ms"] = (
-                        report.field_counts.get("pause_after_ms", 0) + 1
+                scene_id = str(beat.get("scene_id") or "")
+                if value >= HEAVY_PAUSE_AFTER_MS:
+                    # Patch v4.47f：重锤级大留白防扎堆 —— 对话段连续拖拽会显得很假。
+                    # 命中「紧邻上一句刚被拉长」或「本幕已拉长满额」就丢弃本次建议，
+                    # 保持原节奏值（跨幕 / 跨格下限仍由 _pause_floor 保障）。
+                    has_next_in_scene = (
+                        bool(scene_id)
+                        and index + 1 < len(working)
+                        and str(working[index + 1].get("scene_id") or "") == scene_id
                     )
-                    changed = True
+                    prev_heavy = index > 0 and heavy_pause_flags[index - 1]
+                    scene_heavy = heavy_pause_by_scene.get(scene_id, 0)
+                    if (has_next_in_scene and prev_heavy) or (
+                        scene_heavy >= MAX_HEAVY_PAUSE_PER_SCENE
+                    ):
+                        value = None
+                if value is not None:
+                    value = max(value, _pause_floor(index, working, scenes))
+                    if beat.get("pause_after_ms") != value:
+                        beat["pause_after_ms"] = value
+                        report.field_counts["pause_after_ms"] = (
+                            report.field_counts.get("pause_after_ms", 0) + 1
+                        )
+                        changed = True
+                        if value >= HEAVY_PAUSE_AFTER_MS:
+                            heavy_pause_by_scene[scene_id] = scene_heavy + 1
+                            if index < len(heavy_pause_flags):
+                                heavy_pause_flags[index] = True
 
         # ---- 6) 运镜（意图交给状态机裁决） ------------------------------
         if "motion" in raw_fields and not _skip("motion"):

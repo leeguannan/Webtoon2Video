@@ -1294,3 +1294,195 @@ def test_s5_plan_forces_none_for_narrator_performance() -> None:
     assert role_plan.sound_effect == "spacious_echo"
     assert role_plan.intensity == -20
     assert role_plan.fingerprint["emotion"] == "sad"
+
+
+# ---------------------------------------------------------------------------
+# 10) Patch v4.47f：句中停顿 / 句后留白的收敛护栏
+# ---------------------------------------------------------------------------
+
+
+def test_short_line_rejects_new_pause_tag() -> None:
+    """正文不足 10 字的短对白：AI 新增的句中停顿标签被拦截，原句不变。
+
+    b1 带感叹号（同时命中强标点去重），b2 没有任何强标点 —— 两者分开验证，
+    避免只用 b1 时短句规则被标点规则掩盖。
+    """
+    beats = [
+        _beat(
+            "b1",
+            speaker_role="林澈",
+            narration="你别过来！",
+            tts="你别过来！",
+        ).model_dump(),
+        _beat(
+            "b2",
+            speaker_role="林澈",
+            narration="快跑啊",
+            tts="快跑啊",
+        ).model_dump(),
+    ]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "tts_text": {"insert": [{"after": "别过来", "tag": "<#0.5#>"}]},
+            },
+        },
+        {
+            "beat_id": "b2",
+            "fields": {
+                "tts_text": {"insert": [{"after": "快跑", "tag": "<#0.5#>"}]},
+            },
+        },
+    ]
+    updated, _ = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert "<#" not in updated[0]["tts_text"]
+    assert updated[0]["tts_text"] == "你别过来！"
+    assert "<#" not in updated[1]["tts_text"]
+    assert updated[1]["tts_text"] == "快跑啊"
+
+
+def test_heavy_punctuation_blocks_adjacent_pause_tag() -> None:
+    """紧跟强标点（…… / ？）插入的停顿标签被拒绝，不制造结巴断片感。"""
+    beats = [
+        _beat(
+            "b1",
+            speaker_role="林澈",
+            narration="你说的话我全都记着呢……",
+            tts="你说的话我全都记着呢……",
+        ).model_dump(),
+        _beat(
+            "b2",
+            speaker_role="林澈",
+            narration="你真的不知道这件事吗？",
+            tts="你真的不知道这件事吗？",
+        ).model_dump(),
+    ]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "tts_text": {"insert": [{"after": "记着呢", "tag": "<#0.6#>"}]},
+            },
+        },
+        {
+            "beat_id": "b2",
+            "fields": {
+                "tts_text": {"insert": [{"after": "吗", "tag": "<#0.6#>"}]},
+            },
+        },
+    ]
+    updated, _ = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert "<#" not in updated[0]["tts_text"]
+    assert "<#" not in updated[1]["tts_text"]
+
+
+def test_pause_tag_budget_is_capped_per_beat_and_per_episode() -> None:
+    """单句最多新增 1 个句中停顿标签，整话最多新增 5 个；人工已有的标签原样保留。"""
+    # 单句塞两个停顿标签：只保留 1 个。
+    single_beats = [
+        _beat(
+            "b1",
+            speaker_role="林澈",
+            narration="他推开门看见她站在窗前一句话也没说",
+            tts="他推开门看见她站在窗前一句话也没说",
+        ).model_dump()
+    ]
+    single_decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "tts_text": {
+                    "insert": [
+                        {"after": "推开门", "tag": "<#0.4#>"},
+                        {"after": "站在窗前", "tag": "<#0.4#>"},
+                    ]
+                },
+            },
+        }
+    ]
+    single, _ = s4b_calibrator.apply_calibration_decisions(
+        single_beats, single_decisions
+    )
+    assert single[0]["tts_text"].count("<#0.4#>") == 1
+
+    # 整话 10 句都提议插停顿：AI 新增总数不超过整话配额。
+    episode_beats = [
+        _beat(
+            f"b{index}",
+            speaker_role="林澈",
+            narration=f"这是第{index}句台词他一句也没多说",
+            tts=f"这是第{index}句台词他一句也没多说",
+            panel_ids=(f"p_{index:03d}",),
+        ).model_dump()
+        for index in range(1, 11)
+    ]
+    episode_decisions = [
+        {
+            "beat_id": f"b{index}",
+            "fields": {
+                "tts_text": {"insert": [{"after": "一句", "tag": "<#0.5#>"}]},
+            },
+        }
+        for index in range(1, 11)
+    ]
+    episode, _ = s4b_calibrator.apply_calibration_decisions(
+        episode_beats, episode_decisions
+    )
+    inserted = sum(beat["tts_text"].count("<#0.5#>") for beat in episode)
+    assert 0 < inserted <= s4b_calibrator.PAUSE_TAG_EPISODE_MAX
+
+    # 人工原本就有的停顿标签严格保留，且不占用 AI 的整话配额。
+    manual_beats = [
+        _beat(
+            "b1",
+            speaker_role="林澈",
+            narration="他推开门<#0.4#>走进屋里一句话也没说",
+            tts="他推开门<#0.4#>走进屋里一句话也没说",
+        ).model_dump()
+    ]
+    manual_decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "tts_text": {"insert": [{"after": "走进屋里", "tag": "<#0.5#>"}]},
+            },
+        }
+    ]
+    manual, _ = s4b_calibrator.apply_calibration_decisions(
+        manual_beats, manual_decisions
+    )
+    assert "<#0.4#>" in manual[0]["tts_text"]
+    assert "<#0.5#>" in manual[0]["tts_text"]
+
+
+def test_heavy_pause_after_is_capped_per_scene() -> None:
+    """同一幕连续拉长重锤级留白：最多采纳 2 处，且不连着两句同时拉长。"""
+    beats = [
+        _beat(
+            f"b{index}",
+            speaker_role="林澈",
+            narration=f"这是第{index}句台词",
+            panel_ids=(f"p_{index:03d}",),
+        ).model_dump()
+        for index in range(1, 5)
+    ]
+    decisions = [
+        {"beat_id": f"b{index}", "fields": {"pause_after_ms": 900}}
+        for index in range(1, 5)
+    ]
+    updated, _ = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    heavy = [
+        index
+        for index, beat in enumerate(updated)
+        if int(beat.get("pause_after_ms") or 0) >= s4b_calibrator.HEAVY_PAUSE_AFTER_MS
+    ]
+    assert len(heavy) == s4b_calibrator.MAX_HEAVY_PAUSE_PER_SCENE
+    assert heavy[1] != heavy[0] + 1
+
+    # 单句场景不受防扎堆影响，超大值仍按上限钳位。
+    single, _ = s4b_calibrator.apply_calibration_decisions(
+        [_beat("s1", speaker_role="林澈").model_dump()],
+        [{"beat_id": "s1", "fields": {"pause_after_ms": 99999}}],
+    )
+    assert int(single[0]["pause_after_ms"]) == s4b_calibrator.PAUSE_MAX_MS
