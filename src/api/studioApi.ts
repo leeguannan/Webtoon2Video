@@ -10,6 +10,7 @@ import type {
   CalibrateProgress,
   CalibrateResponse,
   CompressMontageResponse,
+  ScriptBeat,
   SeriesStyleProfileResponse,
   SfxEnvelopeProfile,
   SfxLibraryResponse,
@@ -243,4 +244,49 @@ export async function fetchCalibrateProgress(
   return request<CalibrateProgress>(
     `/episodes/${encodeURIComponent(episodeId)}/calibrate/progress`,
   );
+}
+
+/**
+ * Stage 5 之前的单句即时试听（Patch v4.49）。
+ *
+ * 后端把合成好的音频**直接回传**（不是一个可回访的 URL），这里转成 blob URL
+ * 交给 <audio> 播放。缓存命中时后端会带 `X-W2V-Cache-Hit: 1` ——
+ * 命中意味着这一句没花钱、也没等合成。
+ *
+ * `beat` 是表格上的当前草稿（可选）：给了就用它覆盖那一句来试听，
+ * 但**不会**写回磁盘上的 script.json。
+ */
+export async function auditionBeatTts(
+  episodeId: string,
+  beatId: string,
+  beat?: ScriptBeat,
+): Promise<{ blobUrl: string; durationMs: number; cacheHit: boolean }> {
+  const res = await fetch(
+    `${API_BASE}/episodes/${encodeURIComponent(episodeId)}/beats/${encodeURIComponent(
+      beatId
+    )}/audition`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ beat: beat ?? null }),
+    },
+  );
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const data = await res.json();
+      if (typeof data?.detail === 'string') {
+        detail = data.detail;
+      }
+    } catch {
+      /* 响应体不是 JSON 时保留状态码 */
+    }
+    throw new Error(detail);
+  }
+  const blob = await res.blob();
+  return {
+    blobUrl: URL.createObjectURL(blob),
+    durationMs: Number(res.headers.get('X-W2V-Duration-Ms') || 0),
+    cacheHit: res.headers.get('X-W2V-Cache-Hit') === '1',
+  };
 }

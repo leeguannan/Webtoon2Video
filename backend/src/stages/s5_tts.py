@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import wave
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -72,6 +73,7 @@ __all__ = [
     "TTSStageError",
     "apply_pronunciation",
     "audio_dir_for",
+    "audition_single_beat",
     "build_spoken_text",
     "clean_stale_audio",
     "load_audio_manifest",
@@ -2253,6 +2255,7 @@ async def _synthesize_beat(
     write_cache: bool = True,
     cache_records: list[dict[str, Any]] | None = None,
     stats_out: dict[str, int] | None = None,
+    cache_dir_override: Path | None = None,
 ) -> tuple[AudioClipMeta | None, list[_Issue]]:
     """合成单个 beat 的音频，返回 ``(清单项, 问题列表)``。
 
@@ -2261,6 +2264,10 @@ async def _synthesize_beat(
 
     ``use_cache`` 控制「是否读缓存」，``write_cache`` 控制「是否写缓存」——
     单句重配要「不读缓存但写回缓存」。
+
+    Patch v4.49：``cache_dir_override`` 让「临时目录里合成、成品写进正式缓存」
+    成为可能（即时试听用）；缺省仍是 ``audio_dir`` 下的 ``_cache/``，
+    所有既有调用方行为 100% 不变。
     """
     issues: list[_Issue] = []
     # Patch v4.16：指纹与合成共用同一份解析结果（plan）。
@@ -2283,7 +2290,8 @@ async def _synthesize_beat(
     beat = plan.beat
 
     # Patch v4.16：命中缓存 → 直接复用成品音频（不调 TTS、不跑裁剪）。
-    cache_dir = _cache_dir(audio_dir)
+    # Patch v4.49：允许外部指定缓存目录（即时试听在临时目录合成、成品落正式缓存）。
+    cache_dir = cache_dir_override or _cache_dir(audio_dir)
     if use_cache:
         cached = _cache_lookup(cache_dir, plan.synth_hash)
         if cached is not None:
@@ -2848,6 +2856,140 @@ async def resynthesize_single_beat(
         logger.warning("[s5_tts] 问题记录写回失败（%s）：%s", issues_path, exc)
 
     return meta
+
+
+async def audition_single_beat(
+    client: Any,
+    series_dir: str | Path,
+    episode_no: int,
+    beat_id: str,
+    *,
+    beat_override: ScriptBeat | None = None,
+    overrides: Mapping[str, str] | None = None,
+    voice: str | None = None,
+    default_voice: str | None = None,
+    voice_cast: Mapping[str, str] | None = None,
+    series_tts: SeriesTTSConfig | None = None,
+    characters: Sequence[CharacterProfile] | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+    trim_silence: bool = True,
+    tts_model: str | None = None,
+) -> tuple[Path, int, bool]:
+    """Stage 5 之前的单句即时试听（Patch v4.49）。
+
+    返回 ``(音频文件, 时长毫秒, 是否命中缓存)``。
+
+    与 :func:`resynthesize_single_beat` 的关键差异（这是**试听**，不是重配）：
+
+    * **不要求该话跑过 Stage 5**（没有 ``audio_manifest.json`` 也照样能听）；
+    * **不写** ``beat_*.wav``、**不写** ``audio_manifest.json``、**不改** ``script.json``；
+    * 成品直接落进 ``05_audio/_cache/``（与整话 S5 共享同一份缓存），
+      于是「先试听、满意后再跑 S5」不会重复计费，S5 跑起来会直接命中这份缓存；
+    * ``beat_override`` 只在内存里替换目标分句（表格上还没保存的草稿也能试听）。
+
+    连续对白说话人继承按**整话**剧本重算，保证试听与整话 S5 的声线一致。
+    """
+    series_root = Path(series_dir)
+    episode_dir = series_root / "episodes" / f"ep_{episode_no:03d}"
+    script_path = episode_dir / "04_script" / "script.json"
+    if not script_path.is_file():
+        raise TTSStageError(f"缺少 Stage 4 剧本文件：{script_path}")
+    try:
+        script = load_model(NarrationScript, script_path)
+    except Exception as exc:
+        raise TTSStageError(f"剧本文件解析失败：{script_path}：{exc}") from exc
+
+    target = next((beat for beat in script.beats if beat.beat_id == beat_id), None)
+    if target is None:
+        raise TTSStageError(f"剧本里找不到 beat：{beat_id}")
+    if beat_override is not None:
+        target = beat_override
+
+    audio_dir = audio_dir_for(series_root, episode_no)
+    cache_dir = _cache_dir(audio_dir)
+
+    # 连续对白说话人继承按整话剧本重算（与整话 S5 完全一致）。
+    inheritance = resolve_dialogue_speaker_inheritance(
+        [beat.model_dump() for beat in script.beats]
+    )
+
+    plan = _resolve_beat_synth_plan(
+        client,
+        target,
+        overrides=overrides,
+        voice=voice,
+        default_voice=default_voice,
+        voice_cast=voice_cast,
+        series_tts=series_tts,
+        characters=characters,
+        trim_silence=trim_silence,
+        tts_model=tts_model,
+        inheritance=inheritance,
+    )
+    if plan is None:
+        raise TTSStageError("送音文本为空，无法试听")
+
+    # 已经合成过同一份内容 → 直接复用缓存成品，零费用零等待。
+    cached = _cache_lookup(cache_dir, plan.synth_hash)
+    if cached is not None:
+        cache_path, cached_duration, _ = cached
+        return cache_path, cached_duration, True
+
+    cache_records: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="w2v_audition_") as tmp_dir:
+        work_dir = Path(tmp_dir)
+        meta, new_issues = await _synthesize_beat(
+            client,
+            target,
+            audio_dir=work_dir,
+            overrides=overrides,
+            voice=voice,
+            default_voice=default_voice,
+            voice_cast=voice_cast,
+            series_tts=series_tts,
+            characters=characters,
+            ffmpeg_bin=ffmpeg_bin,
+            trim_silence=trim_silence,
+            tts_model=tts_model,
+            inheritance=inheritance,
+            cache_records=cache_records,
+            # 试听要么用现成缓存，要么真合成一份新的；不读旧缓存（避免拿到过时音频）。
+            use_cache=False,
+            write_cache=True,
+            # 成品直接写进正式缓存目录，S5 后续跑起来能命中这一份。
+            cache_dir_override=cache_dir,
+        )
+        if meta is None:
+            detail = "；".join(item.message for item in new_issues) or "未知原因"
+            raise TTSStageError(f"单句试听失败（{beat_id}）：{detail}")
+
+        if cache_records:
+            _flush_cache_index(cache_dir, cache_records)
+
+        cached = _cache_lookup(cache_dir, plan.synth_hash)
+        if cached is not None:
+            cache_path, cached_duration, _ = cached
+            return cache_path, cached_duration, False
+
+        # 极端兜底：静音裁剪失败导致没进正式缓存，但音频本身是好的。
+        # 把临时文件原子复制进缓存目录（隐藏的 .preview_ 前缀），临时目录退出即可删。
+        duration_ms = int(meta.duration_ms or 0)
+        if duration_ms > 0:
+            source = work_dir / meta.audio_path
+            if source.is_file():
+                try:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    suffix = source.suffix or ".wav"
+                    preview_path = cache_dir / f".preview_{safe_beat_id(beat_id)}{suffix}"
+                    tmp_path = cache_dir / f".preview_{safe_beat_id(beat_id)}{suffix}.tmp"
+                    shutil.copyfile(source, tmp_path)
+                    os.replace(tmp_path, preview_path)
+                    return preview_path, duration_ms, False
+                except OSError as exc:  # pragma: no cover - 兜底路径失败不影响试听
+                    logger.warning(
+                        "[s5_tts] 试听兜底文件写入失败（%s）：%s", cache_dir, exc
+                    )
+        raise TTSStageError(f"单句试听失败（{beat_id}）：未产出可用音频")
 
 
 def _write_silence_placeholder(

@@ -1035,7 +1035,12 @@ def test_studio_beats_payload_keeps_performance_fields(tmp_path: Path) -> None:
 
 
 def test_calibrate_on_progress_emits_start_and_done_per_batch() -> None:
-    """``on_progress`` 每批开始/完成各上报一次；失败批次也必须发 done，不卡进度条。"""
+    """``on_progress`` 先报一次总批数，再每批完成报一次；失败批次也必须发 done，不卡进度条。
+
+    Patch v4.49：校正改成**有界并发**，所以协议从「每批开始 + 完成」两报
+    改成「整体开始报一次（``batch_index=0``）+ 每批完成报一次」，
+    并且 ``batch_index`` 必须单调递增（前端进度条不许回退）。
+    """
     beats = [
         _beat("b1", scene_id="s1").model_dump(),
         _beat("b2", scene_id="s2").model_dump(),
@@ -1073,13 +1078,20 @@ def test_calibrate_on_progress_emits_start_and_done_per_batch() -> None:
         )
     )
     assert report.batches == 2
-    # 两幕 × (开始 + 完成) = 4 条；第一批失败也照样发了 done。
-    assert events == [
-        {"batch_index": 1, "total_batches": 2, "scene_id": "s1", "done": False},
-        {"batch_index": 1, "total_batches": 2, "scene_id": "s1", "done": True},
-        {"batch_index": 2, "total_batches": 2, "scene_id": "s2", "done": False},
-        {"batch_index": 2, "total_batches": 2, "scene_id": "s2", "done": True},
-    ]
+    # 开始报一次（batch_index=0）+ 每批完成报一次 = 3 条；第一批失败也照样发了 done。
+    assert events[0] == {
+        "batch_index": 0,
+        "total_batches": 2,
+        "scene_id": "s1",
+        "done": False,
+    }
+    done_events = [event for event in events if event.get("done")]
+    assert len(done_events) == 2
+    assert {event["scene_id"] for event in done_events} == {"s1", "s2"}
+    # 进度单调递增，不回退。
+    indexes = [int(event["batch_index"]) for event in events]
+    assert indexes == sorted(indexes)
+    assert indexes == [0, 1, 2]
 
 
 def test_calibrate_progress_endpoint_empty_then_finished(

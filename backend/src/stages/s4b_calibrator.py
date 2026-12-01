@@ -33,6 +33,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sys
@@ -78,6 +79,13 @@ CALIBRATION_FIELDS: tuple[str, ...] = (
 
 #: 校正提示词模板。
 CALIBRATE_PROMPT_FILENAME = "calibrate.md"
+
+#: Patch v4.49：AI 校正的分批并发上限。
+#:
+#: 校正按幕分批，每批是一次独立的云端请求。串行跑时总耗时 = 各批耗时之和，
+#: 一话十几幕就是十几分钟；这里用有界并发把墙钟时间压到约 ``批数 / 上限``，
+#: 同时用信号量挡住「一次打太多请求」被云端限流。
+CALIBRATE_MAX_CONCURRENCY = 3
 
 #: AI 允许**新增**的语气标签（Speech 2.8 风格，稀疏使用）。
 ALLOWED_INTERJECTIONS: tuple[str, ...] = (
@@ -1147,6 +1155,7 @@ async def calibrate_episode_script(
     sfx_catalog: Sequence[Mapping[str, Any]] | None = None,
     assets_dir: str | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    max_concurrency: int = CALIBRATE_MAX_CONCURRENCY,
 ) -> tuple[list[dict[str, Any]], CalibrationReport]:
     """跑一轮完整的 AI 校正（分批 → 云端模型 → 安全收敛）。
 
@@ -1155,9 +1164,12 @@ async def calibrate_episode_script(
     ``{"batch_index": 1-based, "total_batches": N, "scene_id": ..., "done": bool}``
 
     回调内异常一律吞掉，进度上报绝不能打断校正主流程。
+
+    Patch v4.49：分批改成**有界并发**（默认 :data:`CALIBRATE_MAX_CONCURRENCY` 批同时在飞）。
+    汇总仍严格按 ``batch.index`` 升序拼接，因此全话配额（句中停顿上限、音效密度上限）
+    的消费顺序与串行完全一致 —— 结果可复现，不受批返回快慢影响。
     """
     batches = build_calibration_batches(beats)
-    decisions: list[dict[str, Any]] = []
     used_model = model
 
     def _emit(payload: dict[str, Any]) -> None:
@@ -1171,44 +1183,81 @@ async def calibrate_episode_script(
                 file=sys.stderr,
             )
 
-    for batch in batches:
-        _emit(
-            {
-                "batch_index": batch.index + 1,
-                "total_batches": len(batches),
-                "scene_id": batch.scene_id,
-                "done": False,
-            }
-        )
-        prompt = render_calibration_prompt(
-            batch,
-            beats=beats,
+    if not batches:
+        new_beats, report = apply_calibration_decisions(
+            beats,
+            [],
+            fields=fields,
+            respect_locks=respect_locks,
+            panel_metas=panel_metas,
             scenes=scenes,
             style_profile=style_profile,
             sfx_catalog=sfx_catalog,
-            fields=fields,
-            panel_metas=panel_metas,
             assets_dir=assets_dir,
         )
-        try:
-            items, used_model = await _request_batch(client, model=model, prompt=prompt)
-            decisions.extend(items)
-        except Exception as exc:  # noqa: BLE001 - 单批失败只降级，不影响全话
-            print(
-                f"[s4b_calibrator] 告警：第 {batch.index + 1} 批校正失败"
-                f"（{type(exc).__name__}: {exc}），跳过该批",
-                file=sys.stderr,
+        report.model = used_model
+        report.batches = 0
+        return new_beats, report
+
+    # Patch v4.49：并发执行，但**保序汇总**。
+    effective_concurrency = max(1, min(int(max_concurrency), 6))
+    sem = asyncio.Semaphore(effective_concurrency)
+    batch_results: list[list[dict[str, Any]]] = [[] for _ in batches]
+    used_models: list[str | None] = [None for _ in batches]
+    completed_count = 0
+
+    # 开跑前先报一次总数：前端进度条立刻知道一共有几幕。
+    _emit(
+        {
+            "batch_index": 0,
+            "total_batches": len(batches),
+            "scene_id": batches[0].scene_id,
+            "done": False,
+        }
+    )
+
+    async def _run_batch(batch: CalibrationBatch) -> None:
+        nonlocal completed_count
+        async with sem:
+            prompt = render_calibration_prompt(
+                batch,
+                beats=beats,
+                scenes=scenes,
+                style_profile=style_profile,
+                sfx_catalog=sfx_catalog,
+                fields=fields,
+                panel_metas=panel_metas,
+                assets_dir=assets_dir,
             )
-        finally:
-            # 失败批次也要把进度推到下一幕，避免前端进度条卡死。
-            _emit(
-                {
-                    "batch_index": batch.index + 1,
-                    "total_batches": len(batches),
-                    "scene_id": batch.scene_id,
-                    "done": True,
-                }
-            )
+            try:
+                items, batch_model = await _request_batch(client, model=model, prompt=prompt)
+                batch_results[batch.index] = items
+                used_models[batch.index] = batch_model
+            except Exception as exc:  # noqa: BLE001 - 单批失败只降级，不影响全话
+                print(
+                    f"[s4b_calibrator] 告警：第 {batch.index + 1} 批校正失败"
+                    f"（{type(exc).__name__}: {exc}），跳过该批",
+                    file=sys.stderr,
+                )
+            finally:
+                # 失败批次也要把进度推到下一幕，避免前端进度条卡死。
+                completed_count += 1
+                _emit(
+                    {
+                        "batch_index": completed_count,
+                        "total_batches": len(batches),
+                        "scene_id": batch.scene_id,
+                        "done": True,
+                    }
+                )
+
+    await asyncio.gather(*[_run_batch(batch) for batch in batches])
+
+    # 严格按 batch.index 升序汇总：并发只影响「什么时候拿到」，不影响「按什么顺序用」。
+    decisions: list[dict[str, Any]] = []
+    for index in range(len(batches)):
+        decisions.extend(batch_results[index])
+    used_model = next((item for item in reversed(used_models) if item), model)
 
     new_beats, report = apply_calibration_decisions(
         beats,

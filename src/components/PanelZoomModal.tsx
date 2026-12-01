@@ -73,6 +73,12 @@ interface PanelZoomModalProps {
   /** Patch v4.35：当前正在播放真实配音的 beat_id（用于按钮态高亮）。 */
   playingBeatId?: string | null;
   /**
+   * Patch v4.49：正在合成试听音频的句子（后端现合成要等几秒）。
+   *
+   * 传了就显示忙碌态并禁用按钮，避免重复点。
+   */
+  auditionBusyBeatId?: string | null;
+  /**
    * Patch v4.35：编辑送音文本（整句，字幕不受影响）。
    *
    * 铁律：只改 tts_text，绝不碰 narration_text（字幕与送音必须分离）。
@@ -256,6 +262,7 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
   onQuickSave,
   onPreviewAudio,
   playingBeatId,
+  auditionBusyBeatId,
   onChangeTtsText,
   onChangeMotion,
   onChangePause,
@@ -411,6 +418,8 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
   const lockedFields = beat.manual_locks ?? [];
   // Patch v4.47e：旁白句不展示情绪 / 声场 / 力度控件（后端也会强制清空）。
   const isNarrator = isNarratorRole(beat.speaker_role);
+  // Patch v4.49：正在合成这一句的试听音频（后端现合成要等几秒）。
+  const isAuditionBusy = auditionBusyBeatId === beat.beat_id;
 
   return (
     <div
@@ -513,34 +522,42 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
               </div>
             )}
 
-            {/* Patch v4.35：试听本句「真实配音」。
+            {/* Patch v4.35 / v4.49：试听本句配音。
                 与角色块里的 VoicePreviewButton 是两回事：那里播的是音色静态样例，
-                这里播的是 Stage 5 为这一句合成的实际 WAV（与审核台表格行试听同源）。 */}
+                这里播的是这一句的实际配音（与审核台表格行试听同源）。
+                Patch v4.49：不再要求先跑完 Stage 5 —— 没跑过也能即时试听。 */}
             {onPreviewAudio && (
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5">
                 <div className="text-[11px] font-medium text-slate-700">
-                  试听本句真实配音
+                  即时试听当前情绪 / 声场 / 送音效果
                 </div>
                 <p className="mt-0.5 text-[10px] leading-relaxed text-slate-400">
-                  播放 Stage 5 为这一句合成的实际配音（不是音色静态样例）。
+                  共享 S5 缓存，不重复计费；成品会直接进 Stage 5 复用。
                 </p>
                 <button
                   type="button"
                   onClick={() => onPreviewAudio(beat.beat_id)}
-                  disabled={!hasRealAudio}
-                  aria-label="试听本句真实配音"
+                  disabled={isAuditionBusy}
+                  aria-label="试听本句配音"
                   title={
-                    hasRealAudio
-                      ? '播放 Stage 5 生成的这一句实际配音（再次点击可停止）'
-                      : '尚未生成配音：请先在审核台跑完 Stage 5 配音'
+                    isAuditionBusy
+                      ? '正在按当前参数合成这一句的试听音频…'
+                      : hasRealAudio
+                        ? '播放这一句的实际配音（再次点击可停止）'
+                        : '尚未生成配音：点击将即时合成这一句（命中缓存不重复计费）'
                   }
                   className={`mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
-                    isRealAudioPlaying
+                    isAuditionBusy || isRealAudioPlaying
                       ? 'cursor-pointer border-blue-600 bg-blue-50 text-blue-700'
                       : 'cursor-pointer border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   } disabled:cursor-not-allowed disabled:opacity-50`}
                 >
-                  {isRealAudioPlaying ? (
+                  {isAuditionBusy ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      合成中…
+                    </>
+                  ) : isRealAudioPlaying ? (
                     <>
                       <Square className="w-3.5 h-3.5" />
                       试听中…
@@ -552,8 +569,10 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
                     </>
                   )}
                 </button>
-                {!hasRealAudio && (
-                  <p className="mt-1 text-[11px] text-amber-600">尚未生成配音</p>
+                {!hasRealAudio && !isAuditionBusy && (
+                  <p className="mt-1 text-[11px] text-amber-600">
+                    尚未生成配音（点一下即时合成这一句）
+                  </p>
                 )}
               </div>
             )}

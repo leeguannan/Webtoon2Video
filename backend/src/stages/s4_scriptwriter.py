@@ -3199,6 +3199,194 @@ def _character_profile_names(profile: Any) -> list[str]:
     return names
 
 
+#: Patch v4.49：外貌 / 服饰关键词（确定性抽取角色外貌特征用）。
+#:
+#: 只收「一眼可辨、能当档案用」的硬特征：发色 / 发型 / 瞳色 / 面部标记 /
+#: 饰品 / 服装 / 体型 / 年龄段。抽象气质词（"帅"、"温柔"）不收 ——
+#: 那种东西写进档案只会变成没法核对的话。
+_VISUAL_TRAIT_KEYWORDS = re.compile(
+    r"(?:黑发|白发|金发|红发|蓝发|紫发|银发|灰发|棕发|绿发|长发|短发|卷发|马尾|丸子头|刘海|平头|"
+    r"头发|发色|红瞳|蓝瞳|金瞳|黑瞳|异色瞳|眼镜|墨镜|眼罩|独眼|疤痕|伤疤|胡须|胡茬|雀斑|"
+    r"耳环|耳钉|项链|发卡|发簪|面具|口罩|帽子|斗笠|王冠|头盔|"
+    r"黑衣|白衣|红衣|蓝衣|绿衣|紫衣|黄衣|灰衣|西装|校服|制服|长袍|道袍|长衫|旗袍|汉服|"
+    r"风衣|大衣|外套|夹克|卫衣|衬衫|毛衣|连衣裙|长裙|短裙|盔甲|铠甲|披风|斗篷|"
+    r"佩剑|长剑|短刀|长枪|法杖|高大|魁梧|瘦削|娇小|少年|少女|老者|壮汉)"
+)
+
+#: 颜色 / 材质前缀（"银色""浅灰""黑色"），跟在特征词左边时要一起留下，
+#: 这样抽出来的才是 ``浅灰长发`` / ``黑色西装`` 这种能直接进档案的短语。
+_TRAIT_COLOR_PREFIX = re.compile(r"^(?:[浅深])?[银白黑红蓝绿紫金灰棕黄米墨]色?$")
+
+
+def _vision_panel_rows(
+    vision: VisionWindowOutput | Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """把识图产物统一成「panel_id / scene_summary / 对白列表」的普通字典。
+
+    ``vision`` 可能是 ``VisionWindowOutput``、普通 dict 或 ``None``；
+    对白字段名在不同版本里出现过 ``speaker_guess`` 与 ``speaker`` 两种，都认。
+    """
+    if vision is None:
+        return []
+    if isinstance(vision, Mapping):
+        raw_panels = vision.get("panels") or []
+    else:
+        raw_panels = getattr(vision, "panels", None) or []
+    rows: list[dict[str, Any]] = []
+    for panel in raw_panels:
+        if isinstance(panel, Mapping):
+            panel_id = coerce_str(panel.get("panel_id")).strip()
+            summary = coerce_str(panel.get("scene_summary"))
+            raw_dialogues = panel.get("dialogues") or []
+        else:
+            panel_id = coerce_str(getattr(panel, "panel_id", "")).strip()
+            summary = coerce_str(getattr(panel, "scene_summary", ""))
+            raw_dialogues = getattr(panel, "dialogues", None) or []
+        dialogues: list[tuple[str, str]] = []
+        for item in raw_dialogues:
+            if isinstance(item, Mapping):
+                speaker = coerce_str(
+                    item.get("speaker_guess") or item.get("speaker")
+                ).strip()
+                text = coerce_str(item.get("text"))
+            else:
+                speaker = coerce_str(
+                    getattr(item, "speaker_guess", "") or getattr(item, "speaker", "")
+                ).strip()
+                text = coerce_str(getattr(item, "text", ""))
+            dialogues.append((speaker, text))
+        rows.append(
+            {"panel_id": panel_id, "scene_summary": summary, "dialogues": dialogues}
+        )
+    return rows
+
+
+def _trait_phrases(clause: str) -> list[str]:
+    """从一个短句里切出「外貌短语」（关键词 + 颜色前缀）。
+
+    识图摘要写的是整句叙述（"浅灰长发少女恩彗身穿红色上衣侧卧在白色枕头上"），
+    直接塞进档案没法核对。这里只保留「颜色 + 特征词」的部分：
+    ``浅灰长发`` / ``黑色西装`` / ``棕色外套``；抽象叙述一律丢掉。
+    """
+    phrases: list[str] = []
+    for match in _VISUAL_TRAIT_KEYWORDS.finditer(clause):
+        start, end = match.span()
+        left = clause[max(0, start - 2) : start]
+        # 颜色 / 材质前缀（"银色""浅灰""黑色"）跟着特征词一起留下。
+        if left and _TRAIT_COLOR_PREFIX.match(left):
+            start = max(0, start - len(left))
+        phrase = clause[start:end].strip()
+        if phrase and phrase not in phrases:
+            phrases.append(phrase)
+    return phrases
+
+
+def extract_character_visual_traits(
+    name: str,
+    beats: Sequence[Any],
+    *,
+    vision: VisionWindowOutput | Mapping[str, Any] | None = None,
+    max_chars: int = 80,
+) -> str:
+    """从本话识图摘要里确定性抽取角色的外貌 / 服饰短语（Patch v4.49）。
+
+    外貌特征本来就写在识图摘要里，只是没人把它抄进角色档案。这里用关键词
+    做**保守抽取**——零额外 LLM 成本，宁缺毋滥，绝不编造：
+
+    1. 收集该角色作为 ``speaker_role`` 命中的分镜；
+    2. 关联识图分镜：命中上述分镜、或对白说话人就是该角色、或摘要里直接提到该角色；
+    3. 按标点切句，只保留命中外貌关键词的短句；
+    4. 同格有多个具名角色时，只保留明确点到该角色的短句（防串人）；
+    5. 去重拼接，超长按整句边界截断。
+
+    纯函数：不写盘、不改入参。
+    """
+    role_name = coerce_str(name).strip()
+    if not role_name:
+        return ""
+    rows = _vision_panel_rows(vision)
+    if not rows:
+        return ""
+
+    target_panel_ids: set[str] = set()
+    for beat in beats:
+        if _beat_field(beat, "speaker_role") != role_name:
+            continue
+        if isinstance(beat, dict):
+            raw_ids = beat.get("target_panel_ids")
+        else:
+            raw_ids = getattr(beat, "target_panel_ids", None)
+        for panel_id in raw_ids or ():
+            text = coerce_str(panel_id).strip()
+            if text:
+                target_panel_ids.add(text)
+
+    picked: list[tuple[dict[str, Any], set[str]]] = []
+    for row in rows:
+        speakers = {
+            speaker
+            for speaker, _ in row["dialogues"]
+            if speaker and not _is_generic_speaker_name(speaker)
+        }
+        if (
+            row["panel_id"] in target_panel_ids
+            or role_name in speakers
+            or role_name in row["scene_summary"]
+        ):
+            picked.append((row, speakers))
+    if not picked:
+        return ""
+
+    # 本话出现过的其它具名角色：短句里提到他们，说明那句外貌多半说的是他们。
+    other_names: set[str] = set()
+    for beat in beats:
+        speaker = coerce_str(_beat_field(beat, "speaker_role")).strip()
+        if not speaker or speaker == role_name or _is_generic_speaker_name(speaker):
+            continue
+        other_names.add(speaker)
+
+    clauses: list[str] = []
+    for row, speakers in picked:
+        for raw in re.split(r"[。．.!?！？；;，,、\n]", row["scene_summary"]):
+            clause = raw.strip(" ：:，,。")
+            if len(clause) < 2:
+                continue
+            if not _VISUAL_TRAIT_KEYWORDS.search(clause):
+                continue
+            if any(other in clause for other in other_names):
+                # 这句还提到别的具名角色 → 外貌大概率是他们的，跳过（防串人）。
+                continue
+            if role_name not in clause:
+                # 本格没有点名该角色：只有当本格唯一的具名说话人就是他时才认，
+                # 否则那句外貌描述很可能说的是同框的另一个人。
+                if len(speakers) != 1 or role_name not in speakers:
+                    continue
+            clauses.append(clause)
+
+    # 短句里往往还带着叙述（"……的背影""……侧卧在白色枕头上"），
+    # 这里只取命中关键词的**短语**（含颜色前缀），档案里才读得懂。
+    phrases: list[str] = []
+    for clause in clauses:
+        for phrase in _trait_phrases(clause):
+            if any(phrase in kept for kept in phrases):
+                # 已经被更完整的短语覆盖（"卫衣" ⊂ "红色卫衣"）。
+                continue
+            phrases = [kept for kept in phrases if kept not in phrase]
+            phrases.append(phrase)
+    if not phrases:
+        return ""
+
+    if len("，".join(phrases)) <= max_chars:
+        return "，".join(phrases)
+    acc = ""
+    for phrase in phrases:
+        candidate = f"{acc}，{phrase}" if acc else phrase
+        if len(candidate) > max_chars:
+            break
+        acc = candidate
+    return acc
+
+
 def collect_missing_characters_from_script(
     beats: Sequence[Any],
     *,
@@ -3207,6 +3395,7 @@ def collect_missing_characters_from_script(
     character_updates: Sequence[CharacterProfile] = (),
     canonicalizer: CharacterNameCanonicalizer | None = None,
     episode_no: int = 0,
+    vision: VisionWindowOutput | Mapping[str, Any] | None = None,
 ) -> list[CharacterProfile]:
     """扫描本话剧本，找出**漏记的新具名角色**（Patch v4.48）。
 
@@ -3264,7 +3453,8 @@ def collect_missing_characters_from_script(
             CharacterProfile(
                 name=name,
                 aliases=[],
-                visual_traits="",
+                # Patch v4.49：外貌特征从本话识图摘要里确定性抽取（零 LLM 成本）。
+                visual_traits=extract_character_visual_traits(name, beats, vision=vision),
                 current_status="",
                 gender=_speaker_gender_for_role(beats, name),
                 first_seen_ep=episode_no,
@@ -5221,6 +5411,8 @@ async def write_episode_script(
         character_updates=script.character_updates,
         canonicalizer=final_canonicalizer,
         episode_no=context.episode_no,
+        # Patch v4.49：把本话识图产物带进来，新角色自动带上外貌特征。
+        vision=vision,
     )
     if missing_characters:
         script.character_updates = [*script.character_updates, *missing_characters]

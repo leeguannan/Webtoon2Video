@@ -610,9 +610,29 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                           )}
                         </div>
                       </div>
-                      <p className="text-xs text-slate-600">
+                      <p className="text-xs text-slate-600 flex flex-wrap items-center gap-1.5">
                         <strong className="font-medium text-slate-700">外貌特征：</strong>
-                        {ch.visual_traits}
+                        {ch.visual_traits?.trim() ? (
+                          <span>{ch.visual_traits}</span>
+                        ) : (
+                          /* Patch v4.49：外貌缺失时给温和提醒（不是报错）——
+                             没有发色/服饰特征，后续识图容易认错人。 */
+                          <>
+                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded border border-amber-200 bg-amber-50 text-amber-700">
+                              待补外貌
+                            </span>
+                            <span className="text-[11px] text-slate-400">
+                              建议补充发色/服饰，防止后续识图认错人
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => startEdit(ch)}
+                              className="text-[11px] text-blue-600 hover:underline cursor-pointer"
+                            >
+                              去补写
+                            </button>
+                          </>
+                        )}
                       </p>
                       <p className="text-xs text-slate-700">
                         <strong className="font-medium text-slate-800">最新状态：</strong>

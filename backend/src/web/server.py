@@ -442,6 +442,13 @@ class BeatRegenerateTTSRequest(BaseModel):
     rerun_from_s6: bool = False
 
 
+class BeatAuditionRequest(BaseModel):
+    """``POST /api/episodes/{eid}/beats/{bid}/audition`` 请求体（Patch v4.49）。"""
+
+    #: 前端表格当前草稿 beat（可选）；仅内存覆盖试听，不写回 script.json。
+    beat: dict[str, Any] | None = None
+
+
 class ScriptUpdateRequest(BaseModel):
     """``PUT /api/episodes/{ep_id}/script`` 请求体。"""
 
@@ -2971,12 +2978,20 @@ def create_app(
 
         def _on_calibration_progress(event: dict[str, Any]) -> None:
             scene_id = str(event.get("scene_id") or "")
+            # Patch v4.49：并发批处理下，进度事件可能乱序到达（先完成的批先上报）。
+            # 这里做**单调保护**：批次序号只增不减，总批数只增不减，
+            # 前端进度条因此永远不会从 3 退回 1。
+            incoming_idx = int(event.get("batch_index") or 0)
+            prev_idx = int(progress.get("batch_index") or 0)
+            incoming_total = int(event.get("total_batches") or 0)
+            prev_total = int(progress.get("total_batches") or 0)
             progress.update(
                 {
-                    "batch_index": int(event.get("batch_index") or 0),
-                    "total_batches": int(event.get("total_batches") or 0),
-                    "scene_id": scene_id,
-                    "scene_title": scene_titles.get(scene_id, ""),
+                    "batch_index": max(prev_idx, incoming_idx),
+                    "total_batches": max(prev_total, incoming_total),
+                    "scene_id": scene_id or str(progress.get("scene_id") or ""),
+                    "scene_title": scene_titles.get(scene_id, "")
+                    or str(progress.get("scene_title") or ""),
                     "done": bool(event.get("done")),
                     "updated_at": time.time(),
                 }
@@ -3240,7 +3255,10 @@ def create_app(
         这里按话次升序重扫已落盘的 ``script.json``，把漏记的具名角色补进
         档案，并同步对齐按话快照（防剧透规则仍由 ``_sync_bible_snapshots`` 负责）。
         """
-        from stages.s4_scriptwriter import collect_missing_characters_from_script
+        from stages.s4_scriptwriter import (
+            collect_missing_characters_from_script,
+            extract_character_visual_traits,
+        )
 
         series_dir = view.registry.series_dir(series_id)
         catalog = view.catalog(series_id)
@@ -3252,6 +3270,7 @@ def create_app(
         live = manager.bible
         old_characters = [profile.model_copy(deep=True) for profile in live.characters]
         added: list[str] = []
+        filled_traits: list[str] = []
         scripts: list[tuple[int, Path]] = []
         for path in sorted((series_dir / "episodes").glob("ep_*/04_script/script.json")):
             try:
@@ -3265,19 +3284,45 @@ def create_app(
             except Exception as exc:  # noqa: BLE001 - 坏剧本跳过即可
                 print(f"[server] 跳过损坏的剧本 {path}：{exc}", file=sys.stderr)
                 continue
+            # Patch v4.49：同话识图产物一起读进来 —— 新角色能自动带上外貌特征，
+            # 已有角色外貌为空时也能顺带补齐（读不到就算了，不影响主扫描）。
+            vision = _load_episode_vision(path.parents[1])
             missing = collect_missing_characters_from_script(
                 script.beats,
                 characters_present=script.episode_digest.characters_present,
                 existing_characters=live.characters,
                 character_updates=script.character_updates,
                 episode_no=episode_no,
+                vision=vision,
             )
-            if not missing:
-                continue
-            manager._merge_characters(live, missing, episode_no)
-            added.extend(profile.name for profile in missing)
+            if missing:
+                manager._merge_characters(live, missing, episode_no)
+                added.extend(profile.name for profile in missing)
+            # 增量补空：档案里已登记、但外貌还是空的角色，本话有出场就顺手补上。
+            if vision is not None:
+                present_names = {
+                    str(beat.speaker_role or "").strip() for beat in script.beats
+                } | {
+                    str(name).strip()
+                    for name in script.episode_digest.characters_present
+                }
+                present_names.discard("")
+                for index, profile in enumerate(list(live.characters)):
+                    if (profile.visual_traits or "").strip():
+                        continue
+                    if profile.name not in present_names:
+                        continue
+                    traits = extract_character_visual_traits(
+                        profile.name, script.beats, vision=vision
+                    )
+                    if not traits:
+                        continue
+                    live.characters[index] = profile.model_copy(
+                        update={"visual_traits": traits}
+                    )
+                    filled_traits.append(profile.name)
         updated_snapshots: list[str] = []
-        if added or not manager.story_bible_path.is_file():
+        if added or filled_traits or not manager.story_bible_path.is_file():
             manager.save_bible(live)
             updated_snapshots = _sync_bible_snapshots(
                 series_dir,
@@ -3289,6 +3334,7 @@ def create_app(
         return {
             "story_bible": view.story_bible(series_id),
             "added_characters": added,
+            "filled_visual_traits": filled_traits,
             "updated_snapshots": updated_snapshots,
         }
 
@@ -3906,6 +3952,121 @@ def create_app(
             "beats": view.beats(series_id, episode_no),
             "job": job,
         }
+
+    @app.post("/api/episodes/{episode_id}/beats/{beat_id}/audition")
+    async def audition_beat_tts(
+        episode_id: str, beat_id: str, payload: BeatAuditionRequest
+    ) -> FileResponse:
+        """Stage 5 之前的单句即时试听（Patch v4.49）。
+
+        不要求该话跑过 Stage 5：临时合成一句，成品直接落进 ``05_audio/_cache/``，
+        后续整话 S5 会命中这份缓存（不重复计费）。**不写盘**剧本 / 音频清单。
+        """
+        located = view.find_episode(episode_id)
+        if located is None:
+            raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
+        series_id, episode_no = located
+        state = job_runner.state_of(series_id, episode_no)
+        if state.status in {"queued", "running"}:
+            raise HTTPException(
+                status_code=409, detail="该话正在后台执行任务，请等待完成后再试听"
+            )
+        episode_dir = view.episode_dir(series_id, episode_no)
+        series_dir = view.registry.series_dir(series_id)
+        manager = ManifestManager(series_dir, series_id=series_id)
+        if manager.load(episode_no).archived:
+            raise HTTPException(
+                status_code=400,
+                detail="该话已清理过程文件（仅留成片），无法试听，请先从 Stage 1 重跑",
+            )
+        script_path = episode_dir / "04_script" / "script.json"
+        if not script_path.is_file():
+            raise HTTPException(
+                status_code=400, detail="该话还没有 Stage 4 剧本，请先运行撰稿"
+            )
+
+        # 表格上还没保存的草稿也能试听：只在内存里替换这一句，**不写盘**。
+        beat_override: ScriptBeat | None = None
+        if payload.beat is not None:
+            incoming = payload.beat
+            if str(incoming.get("beat_id") or "") != beat_id:
+                raise HTTPException(
+                    status_code=400, detail="请求体 beat.beat_id 与路径 beat_id 不一致"
+                )
+            script = load_model(NarrationScript, script_path)
+            old_beat = next(
+                (beat for beat in script.beats if beat.beat_id == beat_id), None
+            )
+            if old_beat is None:
+                raise HTTPException(status_code=404, detail=f"剧本里找不到该句：{beat_id}")
+            # 字幕原文按「草稿优先、缺省回落剧本」取：前端只改情绪/声场时
+            # 不该因为没带 narration_text 就被拒。
+            narration_text = str(
+                incoming.get("narration_text") or old_beat.narration_text or ""
+            ).strip()
+            if len(narration_text) < 2:
+                raise HTTPException(
+                    status_code=400, detail="字幕原文去空白后至少需要 2 个字"
+                )
+            merged_input = {**old_beat.model_dump(mode="json"), **incoming}
+            replacement = _merge_script_beats([old_beat], [merged_input])[0]
+            replacement = _to_simplified_beat(replacement)
+            beat_override = replacement
+
+        # 与 JobRunner._stage_tts 完全相同的配置加载，保证试听与整话合成同源。
+        series_config = load_series_config(series_dir)
+        overrides = merge_pronunciation_overrides(
+            dict(view.config.pronunciation_overrides),
+            dict(series_config.pronunciation_overrides),
+        )
+        voice_cast = merge_voice_cast(
+            view.config.tts.voice_cast, series_config.voice_cast
+        )
+        series_tts = merge_series_tts(view.config.tts, series_config.tts)
+        characters = s5_tts.load_bible_characters(series_dir)
+
+        client = job_runner.make_tts_client()
+        try:
+            try:
+                audio_path, duration_ms, cache_hit = await s5_tts.audition_single_beat(
+                    client,
+                    series_dir,
+                    episode_no,
+                    beat_id,
+                    beat_override=beat_override,
+                    overrides=overrides,
+                    default_voice=view.config.tts.default_voice,
+                    voice_cast=voice_cast,
+                    series_tts=series_tts,
+                    characters=characters,
+                    ffmpeg_bin=view.config.render.ffmpeg_bin,
+                    tts_model=view.config.models.tts,
+                )
+            except s5_tts.TTSStageError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            close = getattr(client, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001 - 关闭失败不影响试听结果
+                    pass
+
+        suffix = audio_path.suffix.lower()
+        media_type = {".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(
+            suffix, "application/octet-stream"
+        )
+        return FileResponse(
+            audio_path,
+            media_type=media_type,
+            filename=audio_path.name,
+            content_disposition_type="inline",
+            headers={
+                "Cache-Control": "no-store",
+                "X-W2V-Cache-Hit": "1" if cache_hit else "0",
+                "X-W2V-Duration-Ms": str(duration_ms),
+            },
+        )
 
     # ------------------------------------------------------------------
     # 镜头编排（Storyboard，Patch v4.0 Patch 20）

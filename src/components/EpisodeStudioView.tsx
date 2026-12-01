@@ -64,6 +64,7 @@ import type {
 } from '../types/studio';
 import { formatMs, playPreviewTone, resolveSpokenText } from '../utils/pronunciation';
 import {
+  auditionBeatTts,
   calibrateEpisode,
   compressSceneMontage,
   fetchCalibrateProgress,
@@ -530,7 +531,8 @@ type ScriptFilterKey =
   | 'length'
   | 'multi_panel'
   | 'custom_tts'
-  | 'voice_tuned';
+  | 'voice_tuned'
+  | 'ai_calibrated';
 
 const SCRIPT_FILTER_LABELS: Record<ScriptFilterKey, string> = {
   all: '全部',
@@ -538,6 +540,7 @@ const SCRIPT_FILTER_LABELS: Record<ScriptFilterKey, string> = {
   multi_panel: '多格轮播',
   custom_tts: '自定义送音',
   voice_tuned: '改过音色/语速',
+  ai_calibrated: 'AI 已校正',
 };
 
 /**
@@ -638,6 +641,25 @@ const SCRIPT_FILTER_ORDER: ScriptFilterKey[] = [
   'multi_panel',
   'custom_tts',
   'voice_tuned',
+  'ai_calibrated',
+];
+
+/**
+ * Patch v4.49：会改变这一句配音结果的字段。
+ *
+ * 只要这些字段上有**未保存**的改动，试听就不能直接放旧的成品 WAV ——
+ * 那会让人以为「改了没用」。此时走即时试听（后端按草稿现合成一句）。
+ */
+const TTS_AFFECTING_FIELDS: ReadonlyArray<keyof ScriptBeat> = [
+  'narration_text',
+  'tts_text',
+  'speaker_role',
+  'voice_override',
+  'speed_override',
+  'emotion',
+  'tts_sound_effect',
+  'tts_intensity',
+  'tts_pitch',
 ];
 
 // ---------------------------------------------------------------------------
@@ -967,6 +989,14 @@ interface ScriptBeatRowProps {
   voiceOptionMap: Map<string, VoiceOption>;
   regenerateEnabled: boolean;
   playingBeatId: string | null;
+  /**
+   * Patch v4.49：这一句是否被 AI 校正过（行级淡紫底 + 徽标）。
+   */
+  aiCalibrated?: boolean;
+  /**
+   * Patch v4.49：正在合成试听音频的句子（按钮显示忙碌态并禁用）。
+   */
+  auditionBusyBeatId?: string | null;
   tagPickerOpen: boolean;
   ttsTextareaRefs: React.MutableRefObject<Record<string, HTMLTextAreaElement | null>>;
   ttsSelections: React.MutableRefObject<
@@ -1230,6 +1260,8 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
     voiceOptionMap,
     regenerateEnabled,
     playingBeatId,
+    aiCalibrated,
+    auditionBusyBeatId,
     tagPickerOpen,
     ttsTextareaRefs,
     ttsSelections,
@@ -1403,12 +1435,26 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
       data-beat-id={beat.beat_id}
       className={`hover:bg-slate-50/50 ${
         highlight ? 'bg-amber-50 ring-2 ring-inset ring-amber-300' : ''
+      } ${
+        // Patch v4.49：AI 校正过的句子给一道淡紫底 + 左侧紫边（不抢「跳转高亮」的琥珀色）。
+        !highlight && aiCalibrated
+          ? 'bg-violet-50/35 border-l-2 border-l-violet-400'
+          : ''
       }`}
     >
       <td className="py-3.5 pl-5 pr-2">
         <div className="space-y-1.5">
           <div className="font-mono-tabular font-semibold text-slate-700">
             {beat.beat_id}
+            {/* Patch v4.49：AI 校正徽标。 */}
+            {aiCalibrated && (
+              <span
+                title="该句曾由 AI 校正调整"
+                className="inline-block ml-1.5 px-1.5 py-0.5 text-[10px] font-medium rounded bg-violet-100 text-violet-700 align-middle"
+              >
+                AI 校正
+              </span>
+            )}
           </div>
           <div className="flex items-start gap-1.5">
             {panel && (
@@ -2070,14 +2116,31 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
           <button
             type="button"
             onClick={() => onPreview(beat.beat_id)}
-            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-              playingBeatId === beat.beat_id
-                ? 'border-blue-600 bg-blue-50 text-blue-700'
-                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            disabled={auditionBusyBeatId === beat.beat_id}
+            title={
+              auditionBusyBeatId === beat.beat_id
+                ? '正在按当前参数合成这一句的试听音频…'
+                : '试听这一句（尚未跑 Stage 5 时会即时合成，命中缓存不重复计费）'
+            }
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+              auditionBusyBeatId === beat.beat_id
+                ? 'border-blue-600 bg-blue-50 text-blue-700 cursor-progress'
+                : playingBeatId === beat.beat_id
+                ? 'border-blue-600 bg-blue-50 text-blue-700 cursor-pointer'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer'
             }`}
           >
-            <Volume2 className="w-3.5 h-3.5" />
-            {playingBeatId === beat.beat_id ? '试听中' : '试听'}
+            {auditionBusyBeatId === beat.beat_id ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                合成中…
+              </>
+            ) : (
+              <>
+                <Volume2 className="w-3.5 h-3.5" />
+                {playingBeatId === beat.beat_id ? '试听中' : '试听'}
+              </>
+            )}
           </button>
           {regenerateEnabled && (
             <button
@@ -2525,6 +2588,23 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     Record<string, CharacterSyncAction>
   >({});
   const [playingBeatId, setPlayingBeatId] = useState<string | null>(null);
+  /**
+   * Patch v4.49：本轮 AI 校正改动过的句子 id 集合。
+   *
+   * 页面刷新后这个集合会丢，所以判定时同时看 `emotion_source === 'llm'`——
+   * 后者是**持久化**的判据（写进了 script.json），重开页面照样能筛出来。
+   */
+  const [aiCalibratedBeatIds, setAiCalibratedBeatIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  /**
+   * Patch v4.49：正在合成试听音频的句子（后端现合成要等几秒，按钮显示忙碌态）。
+   */
+  const [auditionBusyBeatId, setAuditionBusyBeatId] = useState<string | null>(null);
+  /**
+   * Patch v4.49：即时试听返回的 blob URL（用完必须 revoke，否则反复试听会漏内存）。
+   */
+  const previewBlobUrlRef = useRef<string | null>(null);
   /** 作品级配音设置（角色清单 + 各角色音色），用于「本句配音」的角色下拉。 */
   const [seriesTts, setSeriesTts] = useState<SeriesTtsConfigResponse | null>(null);
   /** Patch v4.2：全部可选音色（百炼 + MiniMax），供弹窗逐句指定音色。 */
@@ -2640,6 +2720,16 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
    */
   useEffect(() => {
     ttsSelections.current = {};
+  }, [episode.episode_id]);
+
+  /**
+   * Patch v4.49：话次切换 → 清掉「本轮 AI 校正改动过的句子」集合。
+   *
+   * 这个集合只对当前话次成立（下一话重新校正会整体覆盖）。
+   * 落盘判据 `emotion_source === 'llm'` 不受影响，跨话次依然有效。
+   */
+  useEffect(() => {
+    setAiCalibratedBeatIds(new Set());
   }, [episode.episode_id]);
 
   /**
@@ -3021,10 +3111,23 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   }, [episode.stages]);
 
   /**
+   * Patch v4.49：这一句是否算「被 AI 校正过」。
+   *
+   * 两个判据取并集：
+   * - 本轮校正返回的 `report.updated_beats`（精确到句子，含只改了停顿/运镜/音效的情况）；
+   * - `emotion_source === 'llm'`（写进了 script.json，重开页面也还在）。
+   */
+  const isBeatAiCalibrated = useCallback(
+    (beat: ScriptBeat) =>
+      aiCalibratedBeatIds.has(beat.beat_id) || beat.emotion_source === 'llm',
+    [aiCalibratedBeatIds]
+  );
+
+  /**
    * Patch v4.35：审核台的搜索 + 筛选命中集合（各档位计数）。
    *
    * 搜索口径：beat_id / 字幕原文 / 角色 / 目标分镜 id（任一命中即算命中）。
-   * 筛选档位与命令栏上的五个切换按钮一一对应。
+   * 筛选档位与命令栏上的切换按钮一一对应。
    */
   const scriptFilterState = useMemo(() => {
     const query = scriptQuery.trim().toLowerCase();
@@ -3034,6 +3137,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       multi_panel: 0,
       custom_tts: 0,
       voice_tuned: 0,
+      ai_calibrated: 0,
     };
     const matched = new Set<string>();
     for (const beat of draftBeats) {
@@ -3044,11 +3148,14 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       const isCustomTts = !!beat.tts_text?.trim() || matchedRules.length > 0;
       const isVoiceTuned =
         !!beat.voice_override?.trim() || beat.speed_override !== null && beat.speed_override !== undefined;
+      // Patch v4.49：AI 校正过的句子单独计数（不受搜索词影响，便于一眼看规模）。
+      const isAiCalibrated = isBeatAiCalibrated(beat);
       counts.all += 1;
       if (isLengthWarn) counts.length += 1;
       if (isMultiPanel) counts.multi_panel += 1;
       if (isCustomTts) counts.custom_tts += 1;
       if (isVoiceTuned) counts.voice_tuned += 1;
+      if (isAiCalibrated) counts.ai_calibrated += 1;
       if (query) {
         const haystack = [
           beat.beat_id,
@@ -3065,11 +3172,12 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         (scriptFilter === 'length' && isLengthWarn) ||
         (scriptFilter === 'multi_panel' && isMultiPanel) ||
         (scriptFilter === 'custom_tts' && isCustomTts) ||
-        (scriptFilter === 'voice_tuned' && isVoiceTuned);
+        (scriptFilter === 'voice_tuned' && isVoiceTuned) ||
+        (scriptFilter === 'ai_calibrated' && isAiCalibrated);
       if (pass) matched.add(beat.beat_id);
     }
     return { counts, matched };
-  }, [draftBeats, rules, scriptQuery, scriptFilter]);
+  }, [draftBeats, rules, scriptQuery, scriptFilter, isBeatAiCalibrated]);
 
   /**
    * Patch v4.35：未保存的句子条数。
@@ -4292,6 +4400,10 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       const locked = report.skipped_locked ?? 0;
       const counts = report.field_counts ?? {};
       const sfxInserted = report.sfx_inserted ?? 0;
+      // Patch v4.49：记住本轮被 AI 改过的句子（精确到句子）。
+      // 只改了 pause_after_ms / motion / [sfx:key] 而没动 emotion 的句子
+      // 也能进这个集合 —— 靠的就是 report.updated_beats，而不是 emotion_source。
+      setAiCalibratedBeatIds(new Set(report.updated_beats ?? []));
       // 停顿 / 运镜 / 音效由 S6 排时间轴、S7 取素材 → 改过就必须重建时间轴。
       const timelineTouched =
         (counts.pause_after_ms ?? 0) > 0 ||
@@ -4511,6 +4623,19 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const isTtsReady =
     episode.stages.find((stage) => stage.id === 's5_tts')?.status === 'done';
 
+  /**
+   * Patch v4.49：释放上一条即时试听的 blob URL。
+   *
+   * blob URL 不会自动回收，反复试听会一直漏内存 —— 用完立刻 revoke。
+   */
+  const releasePreviewBlobUrl = useCallback(() => {
+    const url = previewBlobUrlRef.current;
+    if (url) {
+      URL.revokeObjectURL(url);
+      previewBlobUrlRef.current = null;
+    }
+  }, []);
+
   /** 停止当前真实音频播放并清空 audio 元素。 */
   const stopPreviewAudio = useCallback(() => {
     const el = audioElRef.current;
@@ -4519,8 +4644,10 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       el.src = '';
       audioElRef.current = null;
     }
+    // Patch v4.49：连同 blob URL 一起释放。
+    releasePreviewBlobUrl();
     setPlayingBeatId(null);
-  }, []);
+  }, [releasePreviewBlobUrl]);
 
   // 组件卸载 / 切换话次时确保音频停止，避免离开页面后仍在播放。
   useEffect(() => {
@@ -4531,6 +4658,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         el.src = '';
         audioElRef.current = null;
       }
+      // Patch v4.49：卸载时也要回收 blob URL。
+      releasePreviewBlobUrl();
     };
   }, [episode.episode_id]);
 
@@ -4590,67 +4719,161 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     };
   }, [episode.episode_id]);
 
-  const handlePreviewAudio = useCallback((beatId: string) => {
-    // Patch v4.12：只要这一句在清单里有真实时长，就优先播放后端 WAV；
-    // 否则退回提示音（S5 未跑或该句尚未合成）。
-    const beatAudioMs =
-      draftBeatsRef.current.find((b) => b.beat_id === beatId)?.audio_duration_ms ??
-      episode.beats.find((b) => b.beat_id === beatId)?.audio_duration_ms ??
-      0;
-    const hasRealAudio = isTtsReady || beatAudioMs > 0;
-    // 已有真实配音：播放后端 WAV。再次点击同一句=停止；点别的句=切换音源。
-    if (hasRealAudio) {
-      const current = audioElRef.current;
-      if (current && playingBeatId === beatId) {
+  /**
+   * Patch v4.49：这一句的草稿里有没有**影响配音**的未保存改动。
+   *
+   * 有的话就不能直接播旧的成品 WAV —— 那会让人以为「改了没用」。
+   * 这种情况下走即时试听（后端按草稿现合成一句）。
+   */
+  const beatHasPendingTtsChange = useCallback(
+    (beatId: string): boolean => {
+      const draft = draftBeatsRef.current.find((b) => b.beat_id === beatId);
+      const saved = episode.beats.find((b) => b.beat_id === beatId);
+      if (!draft || !saved) return false;
+      return TTS_AFFECTING_FIELDS.some((field) => {
+        const next = draft[field] ?? '';
+        const prev = saved[field] ?? '';
+        return next !== prev;
+      });
+    },
+    [episode.beats]
+  );
+
+  /**
+   * Patch v4.49：即时试听这一句（尚未跑 Stage 5，或刚改了配音相关参数）。
+   *
+   * 后端把合成结果直接回传（blob），成品落进 `05_audio/_cache/`，
+   * 后续整话 S5 会命中同一份缓存 —— 不重复计费。
+   */
+  const runBeatAudition = useCallback(
+    async (beatId: string) => {
+      if (auditionBusyBeatId) return;
+      const draft = draftBeatsRef.current.find((b) => b.beat_id === beatId);
+      setAuditionBusyBeatId(beatId);
+      try {
+        const { blobUrl, cacheHit } = await auditionBeatTts(
+          episode.episode_id,
+          beatId,
+          draft
+        );
+        // 先停掉正在播的，再接管 blob URL。
+        const current = audioElRef.current;
+        if (current) {
+          current.pause();
+          current.src = '';
+          audioElRef.current = null;
+        }
+        releasePreviewBlobUrl();
+        previewBlobUrlRef.current = blobUrl;
+        const audio = new Audio(blobUrl);
+        audioElRef.current = audio;
+        setPlayingBeatId(beatId);
+        const done = () => {
+          if (audioElRef.current === audio) {
+            audioElRef.current = null;
+            releasePreviewBlobUrl();
+            setPlayingBeatId((cur) => (cur === beatId ? null : cur));
+          }
+        };
+        audio.onended = done;
+        audio.onerror = () => {
+          done();
+          setSaveHint(`「${beatId}」的试听音频播放失败，已退回提示音`);
+          playPreviewTone();
+        };
+        await audio.play();
+        if (cacheHit) {
+          setSaveHint(`「${beatId}」命中 S5 缓存，未重复计费`);
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setSaveHint(`试听失败：${message}；已退回提示音`);
+        playPreviewTone();
+        setPlayingBeatId(beatId);
+        setTimeout(() => {
+          setPlayingBeatId((cur) => (cur === beatId ? null : cur));
+        }, 1200);
+      } finally {
+        setAuditionBusyBeatId((cur) => (cur === beatId ? null : cur));
+      }
+    },
+    [
+      auditionBusyBeatId,
+      episode.episode_id,
+      playPreviewTone,
+      releasePreviewBlobUrl,
+    ]
+  );
+
+  const handlePreviewAudio = useCallback(
+    (beatId: string) => {
+      // Patch v4.49：正在播这一句 → 再点一次就是停掉。
+      if (playingBeatId === beatId) {
         stopPreviewAudio();
         return;
       }
-      if (current) {
-        current.pause();
-        current.src = '';
-      }
-      const audio = new Audio(
-        `/api/episodes/${encodeURIComponent(episode.episode_id)}/audio/${encodeURIComponent(
-          beatId
-        )}?t=${audioRevision}`
-      );
-      audioElRef.current = audio;
-      setPlayingBeatId(beatId);
-      audio.onended = () => {
-        if (audioElRef.current === audio) {
-          audioElRef.current = null;
-          setPlayingBeatId((cur) => (cur === beatId ? null : cur));
+      // Patch v4.12：只要这一句在清单里有真实时长，就优先播放后端 WAV；
+      // 否则退回提示音（S5 未跑或该句尚未合成）。
+      const beatAudioMs =
+        draftBeatsRef.current.find((b) => b.beat_id === beatId)?.audio_duration_ms ??
+        episode.beats.find((b) => b.beat_id === beatId)?.audio_duration_ms ??
+        0;
+      const hasRealAudio = isTtsReady || beatAudioMs > 0;
+      // 已有真实配音、且这一句没有未保存的配音相关改动 → 沿用极速本地播放。
+      if (hasRealAudio && !beatHasPendingTtsChange(beatId)) {
+        const current = audioElRef.current;
+        if (current) {
+          current.pause();
+          current.src = '';
         }
-      };
-      audio.onerror = () => {
-        if (audioElRef.current === audio) {
-          audioElRef.current = null;
-          setPlayingBeatId((cur) => (cur === beatId ? null : cur));
-          // 该句的 WAV 取不到（清单有记录但文件缺失）：退回提示音，避免完全无声。
-          setSaveHint(`「${beatId}」的配音文件取不到，已退回提示音；请确认 Stage 5 已完成`);
+        const audio = new Audio(
+          `/api/episodes/${encodeURIComponent(episode.episode_id)}/audio/${encodeURIComponent(
+            beatId
+          )}?t=${audioRevision}`
+        );
+        audioElRef.current = audio;
+        setPlayingBeatId(beatId);
+        audio.onended = () => {
+          if (audioElRef.current === audio) {
+            audioElRef.current = null;
+            setPlayingBeatId((cur) => (cur === beatId ? null : cur));
+          }
+        };
+        audio.onerror = () => {
+          if (audioElRef.current === audio) {
+            audioElRef.current = null;
+            setPlayingBeatId((cur) => (cur === beatId ? null : cur));
+            // 该句的 WAV 取不到（清单有记录但文件缺失）：退回提示音，避免完全无声。
+            setSaveHint(
+              `「${beatId}」的配音文件取不到，已退回提示音；请确认 Stage 5 已完成`
+            );
+            playPreviewTone();
+          }
+        };
+        void audio.play().catch(() => {
+          // 浏览器拦截自动播放时退回本地提示音，保证按钮仍有反馈。
+          if (audioElRef.current === audio) {
+            audioElRef.current = null;
+          }
           playPreviewTone();
-        }
-      };
-      void audio.play().catch(() => {
-        // 浏览器拦截自动播放时退回本地提示音，保证按钮仍有反馈。
-        if (audioElRef.current === audio) {
-          audioElRef.current = null;
-        }
-        playPreviewTone();
-      });
-      return;
-    }
-    // 尚未生成配音：保留原有提示音降级路径。
-    if (playingBeatId === beatId) {
-      setPlayingBeatId(null);
-      return;
-    }
-    playPreviewTone();
-    setPlayingBeatId(beatId);
-    setTimeout(() => {
-      setPlayingBeatId((cur) => (cur === beatId ? null : cur));
-    }, 1200);
-  }, [episode.episode_id, episode.beats, isTtsReady, playingBeatId, audioRevision, stopPreviewAudio]);
+        });
+        return;
+      }
+      // Patch v4.49：还没跑 Stage 5，或刚改了情绪 / 声场 / 音高 / 送音 / 音色 / 语速
+      // 但还没保存重配 → 现合成这一句来试听。
+      void runBeatAudition(beatId);
+    },
+    [
+      episode.episode_id,
+      episode.beats,
+      isTtsReady,
+      playingBeatId,
+      audioRevision,
+      stopPreviewAudio,
+      beatHasPendingTtsChange,
+      runBeatAudition,
+    ]
+  );
 
   // ── Patch v4.25：审核表行的稳定回调 ──────────────────────────────────────
   /**
@@ -5331,6 +5554,28 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                 <Film className="w-3.5 h-3.5" />
               )}
               立即从 S6 重跑成片（0 TTS 费用）
+            </button>
+          )}
+          {/* Patch v4.49：一键定位本轮被 AI 改动的句子（切筛选 + 展开命中的幕）。 */}
+          {aiCalibratedBeatIds.size > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setScriptFilter('ai_calibrated');
+                const matchedSceneKeys = new Set(
+                  beatSceneGroups
+                    .filter((group) =>
+                      group.beats.some((beat) => isBeatAiCalibrated(beat))
+                    )
+                    .map((group) => group.key)
+                );
+                if (matchedSceneKeys.size > 0) {
+                  setExpandedSceneKeys((prev) => new Set([...prev, ...matchedSceneKeys]));
+                }
+              }}
+              className="mt-1.5 ml-2 inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded hover:bg-violet-100 transition-colors cursor-pointer"
+            >
+              只看 AI 改动的 {aiCalibratedBeatIds.size} 句
             </button>
           )}
         </>
@@ -7066,6 +7311,9 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                                   voiceOptionMap={voiceOptionMap}
                                   regenerateEnabled={regenerateEnabled}
                                   playingBeatId={playingBeatId}
+                                  /* Patch v4.49：AI 校正高亮 + 即时试听忙碌态。 */
+                                  aiCalibrated={isBeatAiCalibrated(beat)}
+                                  auditionBusyBeatId={auditionBusyBeatId}
                                   tagPickerOpen={tagPickerBeatId === beat.beat_id}
                                   ttsTextareaRefs={ttsTextareaRefs}
                                   ttsSelections={ttsSelections}
@@ -7494,6 +7742,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         /* Patch v4.35：补全 PanelZoomModal 的专注审校能力。 */
         onPreviewAudio={handlePreviewAudio}
         playingBeatId={playingBeatId}
+        /* Patch v4.49：弹窗内即时试听的忙碌态。 */
+        auditionBusyBeatId={auditionBusyBeatId}
         rules={rules}
         onChangeTtsText={(beatId, text) => handleRowChangeText(beatId, 'tts_text', text)}
         onChangeMotion={handleRowChangeMotion}
