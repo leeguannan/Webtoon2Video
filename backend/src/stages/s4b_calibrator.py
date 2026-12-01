@@ -284,6 +284,29 @@ def _tag_touching(text: str, index: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Patch v4.48：旁白净化（禁语气词 / 句中停顿，保留 [sfx:key]）
+# ---------------------------------------------------------------------------
+
+
+def _strip_narrator_performance_tags(text: str) -> str:
+    """剥掉旁白句里的语气词与句中停顿标签，**保留** ``[sfx:key]`` 句中音效。
+
+    旁白是客观叙述，不该带 ``(sighs)`` 这类表演性语气词，也不该带
+    ``<#0.5#>`` 这种刻意的戏剧停顿；但句中动作 / 环境音效 ``[sfx:key]``
+    是**画面事实**，必须原样保留——S5 靠它切分句内音效时段。
+    """
+    if not text:
+        return text
+    core, tags = _strip_tags(text)
+    if not tags:
+        return text
+    kept = [(offset, tag) for offset, tag in tags if _is_inline_sfx(tag)]
+    if len(kept) == len(tags):
+        return text
+    return _rebuild(core, kept)
+
+
+# ---------------------------------------------------------------------------
 # Patch v4.47f：句中停顿 / 句后留白的收敛护栏
 # ---------------------------------------------------------------------------
 
@@ -924,7 +947,24 @@ def apply_calibration_decisions(
                         changed = True
 
         # ---- 3) 送音文本（只加标签） ------------------------------------
-        if "tts_text" in raw_fields and not _skip("tts_text"):
+        if narrator_beat:
+            # Patch v4.48：旁白禁语气词与句中停顿。AI 给旁白的语气 / 停顿建议
+            # 一律忽略；老剧本里残留的语气词 / 停顿标签在字段开放且未锁定时清掉，
+            # 但 [sfx:key] 句中动作音效必须原样保留。
+            if "tts_text" in wanted:
+                if respect_locks and "tts_text" in locks:
+                    # 人工锁定优先：原样保留，并计入锁定跳过（与情绪 / 声场同口径）。
+                    report.skipped_locked += 1
+                else:
+                    current = str(beat.get("tts_text") or "")
+                    cleaned = _strip_narrator_performance_tags(current)
+                    if cleaned != current:
+                        beat["tts_text"] = cleaned
+                        report.field_counts["tts_text"] = (
+                            report.field_counts.get("tts_text", 0) + 1
+                        )
+                        changed = True
+        elif "tts_text" in raw_fields and not _skip("tts_text"):
             # Patch v4.47b：真实 S4 剧本常只填 narration_text、tts_text 为空，
             # 此时以字幕原文为基准生成送音文本；narration_text 本身绝不可改。
             original = str(beat.get("tts_text") or beat.get("narration_text") or "")
@@ -979,7 +1019,13 @@ def apply_calibration_decisions(
                     changed = True
 
         # ---- 5) 句后留白 ------------------------------------------------
-        if "pause_after_ms" in raw_fields and not _skip("pause_after_ms"):
+        # Patch v4.48：旁白句直接跳过 AI 的 pause_after_ms 提案——保持 S4
+        # 原本算好的跨格 400ms / 跨幕 1150ms / 常规节奏，不让 AI 给旁白乱加停顿。
+        if (
+            "pause_after_ms" in raw_fields
+            and not narrator_beat
+            and not _skip("pause_after_ms")
+        ):
             # suggested 是 AI 主动给出的建议值；后面被 _pause_floor 抬升出来的
             # 基准留白不参与防扎堆判定，也不占该幕的重锤配额。
             suggested = _clamp_int(

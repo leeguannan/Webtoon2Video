@@ -487,6 +487,26 @@ def build_spoken_text(beat: ScriptBeat, overrides: Mapping[str, str] | None = No
     return apply_pronunciation(spoken, overrides)
 
 
+#: Patch v4.48：宽松停顿标签（用于剥除不合规写法，如 ``<#abc#>``）。
+_LOOSE_PAUSE_TAG_RE: re.Pattern[str] = re.compile(r"<#[^<>]{0,32}#>")
+
+
+def _strip_narrator_tts_tags(text: str) -> str:
+    """剥掉旁白送音文本里的语气词与句中停顿标签，**保留** ``[sfx:key]``。
+
+    Patch v4.48：旁白是客观叙述，不该念出 ``(sighs)`` 这类表演性语气词，也不该
+    有 ``<#0.5#>`` 这种刻意戏剧停顿。但句中动作 / 环境音效 ``[sfx:key]`` 是
+    **画面事实**，必须保留——S5 靠它切分句内音效时段。
+    """
+    if not text:
+        return text
+    cleaned = text
+    for tag in MINIMAX_INTERJECTION_TAGS:
+        cleaned = cleaned.replace(tag, "")
+    cleaned = _LOOSE_PAUSE_TAG_RE.sub("", cleaned)
+    return cleaned
+
+
 #: MiniMax 语气词 / 停顿标签需要 speech-2.8 系列模型才生效。
 _MINIMAX_TAG_MODEL_PREFIX = "speech-2.8"
 
@@ -1761,6 +1781,22 @@ def _resolve_beat_synth_plan(
         beat = beat.model_copy(
             update={"speaker_role": inherited[0], "speaker_gender": inherited[1]}
         )
+    # Patch v4.48：旁白彻底保持客观干净 —— 文本里残留的语气词 / 句中停顿标签
+    # 必须在送入 build_spoken_text **之前**剥掉（[sfx:key] 句中音效必须保留）。
+    # 这样即使不重跑 S4 / 校正，老剧本里的旁白配音也不会念出多余语气词与停顿。
+    _plan_role = str(getattr(beat, "speaker_role", "") or "").strip()
+    _is_narrator = (
+        not _plan_role
+        or _plan_role.lower() in _NARRATOR_ROLES
+        or _plan_role in _NARRATOR_ROLES
+    )
+    if _is_narrator:
+        beat = beat.model_copy(
+            update={
+                "narration_text": _strip_narrator_tts_tags(beat.narration_text),
+                "tts_text": _strip_narrator_tts_tags(beat.tts_text or "") or None,
+            }
+        )
     spoken = build_spoken_text(beat, overrides)
     if not spoken.strip():
         return None
@@ -1781,8 +1817,8 @@ def _resolve_beat_synth_plan(
 
     # Patch v4.47e：旁白只作客观叙述，情绪 / 声场 / 力度强制不下发
     # （不进指纹、不进合成请求）；音高 tts_pitch 不在此列，仍按显式配置走。
-    _plan_role = str(getattr(beat, "speaker_role", "") or "").strip()
-    if _plan_role.lower() in _NARRATOR_ROLES or _plan_role in _NARRATOR_ROLES:
+    # Patch v4.48：旁白判定与上面的文本净化共用同一个 ``_is_narrator``。
+    if _is_narrator:
         emotion = None
         sound_effect = None
         intensity = None

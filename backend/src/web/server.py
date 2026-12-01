@@ -87,6 +87,7 @@ from core.manifest import (
     infer_stage_status,
 )
 from core.panel_ids import panel_sort_key
+from core.memory import StoryBibleManager
 from core.panel_scope import (
     PanelScope,
     clamp_beats_to_scope,
@@ -1059,6 +1060,10 @@ def _apply_character_sync(
         )
         return applied
     characters = list(bible.characters)
+    # Patch v4.48：记住改动前的角色（供快照同步判断 current_status 是否变过）
+    # 与本次的改名动作（快照要跟着改名）。
+    old_characters = [profile.model_copy(deep=True) for profile in characters]
+    renames: list[CharacterRenameSync] = []
     for item in updates:
         if not isinstance(item, dict):
             continue
@@ -1085,6 +1090,7 @@ def _apply_character_sync(
                 profile.aliases = aliases
                 profile.name = found
                 _migrate_character_voice(series_dir, target, found)
+                renames.append(CharacterRenameSync(from_name=target, to_name=found))
                 applied.append(f"promote_canonical:{target}->{found}")
                 break
         elif action == "register_character":
@@ -1105,6 +1111,19 @@ def _apply_character_sync(
         return applied
     bible = bible.model_copy(update={"characters": characters})
     save_model(bible, bible_path)
+    # Patch v4.48：审核台刚登记的新角色必须立刻对后续话次生效——
+    # 按话快照是「截至第 N 话」的只读基线，不同步的话新角色要等到重跑
+    # 那一话才进得了档案（防剧透规则仍由 _sync_bible_snapshots 负责）。
+    try:
+        _sync_bible_snapshots(
+            series_dir,
+            bible,
+            old_characters=old_characters,
+            renames=renames,
+            deleted_names=[],
+        )
+    except Exception as exc:  # noqa: BLE001 - 快照同步失败不应阻断保存
+        print(f"[server] 同步按话快照失败：{exc}", file=sys.stderr)
     return applied
 
 
@@ -3211,6 +3230,67 @@ def create_app(
             ]
         save_model(bible, path)
         return view.story_bible(series_id)
+
+    @app.post("/api/series/{series_id}/memory/backfill-characters")
+    async def backfill_memory_characters(series_id: str) -> dict[str, Any]:
+        """从已生成剧本补扫漏记的新具名角色（Patch v4.48，零 LLM 成本）。
+
+        Stage 4A 的概览产出**早于** 4B 的剧本，4B 才冒出来的新说话人永远
+        没进过 ``story_bible.json`` 与按话快照，于是第 2 话起新角色持续漏记。
+        这里按话次升序重扫已落盘的 ``script.json``，把漏记的具名角色补进
+        档案，并同步对齐按话快照（防剧透规则仍由 ``_sync_bible_snapshots`` 负责）。
+        """
+        from stages.s4_scriptwriter import collect_missing_characters_from_script
+
+        series_dir = view.registry.series_dir(series_id)
+        catalog = view.catalog(series_id)
+        manager = StoryBibleManager(
+            series_dir,
+            series_id=series_id,
+            series_title=catalog.series_title if catalog is not None else "",
+        )
+        live = manager.bible
+        old_characters = [profile.model_copy(deep=True) for profile in live.characters]
+        added: list[str] = []
+        scripts: list[tuple[int, Path]] = []
+        for path in sorted((series_dir / "episodes").glob("ep_*/04_script/script.json")):
+            try:
+                episode_no = int(path.parts[-3].split("_", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            scripts.append((episode_no, path))
+        for episode_no, path in scripts:
+            try:
+                script = load_model(NarrationScript, path)
+            except Exception as exc:  # noqa: BLE001 - 坏剧本跳过即可
+                print(f"[server] 跳过损坏的剧本 {path}：{exc}", file=sys.stderr)
+                continue
+            missing = collect_missing_characters_from_script(
+                script.beats,
+                characters_present=script.episode_digest.characters_present,
+                existing_characters=live.characters,
+                character_updates=script.character_updates,
+                episode_no=episode_no,
+            )
+            if not missing:
+                continue
+            manager._merge_characters(live, missing, episode_no)
+            added.extend(profile.name for profile in missing)
+        updated_snapshots: list[str] = []
+        if added or not manager.story_bible_path.is_file():
+            manager.save_bible(live)
+            updated_snapshots = _sync_bible_snapshots(
+                series_dir,
+                live,
+                old_characters=old_characters,
+                renames=[],
+                deleted_names=[],
+            )
+        return {
+            "story_bible": view.story_bible(series_id),
+            "added_characters": added,
+            "updated_snapshots": updated_snapshots,
+        }
 
     # ------------------------------------------------------------------
     # 调度

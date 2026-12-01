@@ -483,10 +483,12 @@ def test_calibration_respects_manual_locks() -> None:
 
 def test_calibration_respects_sfx_pause_and_motion_locks() -> None:
     """人工改过的音效 / 停顿 / 运镜也整项跳过（前端审核台三类人工改动）。"""
+    # 显式角色名：v4.48 起旁白会整项跳过 AI 的 pause_after_ms 提案（策略性丢弃，
+    # 不计入锁定跳过），这里要测的是「人工锁定」本身，故用角色说话人。
     beats = [
-        _beat("b1", manual_locks=["sfx"]).model_dump(),
-        _beat("b2", manual_locks=["pause_after_ms"]).model_dump(),
-        _beat("b3", manual_locks=["motion"]).model_dump(),
+        _beat("b1", speaker_role="林澈", manual_locks=["sfx"]).model_dump(),
+        _beat("b2", speaker_role="林澈", manual_locks=["pause_after_ms"]).model_dump(),
+        _beat("b3", speaker_role="林澈", manual_locks=["motion"]).model_dump(),
     ]
     decisions = [
         {
@@ -508,9 +510,12 @@ def test_calibration_sfx_lock_keeps_existing_inline_sfx() -> None:
 
     锁的是"音效"，不是整句送音 —— 两者互不破坏。
     """
+    # 显式角色名：v4.48 起旁白禁语气词 / 句中停顿，本例要测的是角色句的
+    # 「只锁 sfx 时语气标签仍可加」这条规则。
     beats = [
         _beat(
             "b1",
+            speaker_role="林澈",
             tts="他推开门走进屋[sfx:door_open]",
             manual_locks=["sfx"],
         ).model_dump()
@@ -764,13 +769,15 @@ def test_calibrate_endpoint_writes_script_and_returns_report(
 def test_calibration_falls_back_to_narration_when_tts_text_empty() -> None:
     """tts_text 缺省时以字幕原文为基准：语气标签与句首音效都落进 tts_text，字幕不动。"""
     narration = "他推开门，屋里空无一人。"
+    # 显式角色名：v4.48 起旁白禁语气词 / 句中停顿，本例测的是「tts_text 缺省
+    # 时以字幕原文为基准」这条与说话人无关的规则。
     beats = [
         {
             "beat_id": "b1",
             "narration_text": narration,
             # 真实 S4 剧本常只填 narration_text，tts_text 为 None。
             "tts_text": None,
-            "speaker_role": "narrator",
+            "speaker_role": "林澈",
             "target_panel_ids": ["p_001"],
             "motion": "zoom_in",
             "scene_id": "s1",
@@ -1234,8 +1241,13 @@ def test_calibration_clears_legacy_residue_for_narrator() -> None:
     assert report.skipped_locked == 2
 
 
-def test_narrator_keeps_tts_sfx_pause_motion_channels() -> None:
-    """旁白只禁情绪 / 声场：语气标签、句中音效、留白、运镜四条通道照常生效。"""
+def test_narrator_keeps_sfx_and_motion_channels() -> None:
+    """旁白只禁情绪 / 声场 / 语气停顿 / 句后留白：句中音效与运镜照常生效。
+
+    Patch v4.48：旁白进一步禁掉 ``tts_text`` 的语气词与句中停顿，以及
+    ``pause_after_ms`` 提案（保持 S4 原本算好的基准留白）；``[sfx:key]`` 是
+    画面事实，必须照常落位。
+    """
     beats = [_beat("b1").model_dump()]
     decisions = [
         {
@@ -1252,9 +1264,12 @@ def test_narrator_keeps_tts_sfx_pause_motion_channels() -> None:
     updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
     beat = updated[0]
     assert beat.get("emotion") is None
-    assert "(sighs)" in beat["tts_text"]
-    assert "[sfx:door_open]" in beat["tts_text"]
-    assert int(beat["pause_after_ms"]) == 900
+    # 旁白的语气词与停顿标签一律不给。
+    assert "(sighs)" not in (beat.get("tts_text") or "")
+    # 句中动作音效照常落位。
+    assert "[sfx:door_open]" in (beat.get("tts_text") or "")
+    # 句后留白保持 S4 原值，AI 提案被跳过。
+    assert int(beat["pause_after_ms"]) != 900
     assert beat["motion"] == "zoom_in"
     assert report.sfx_inserted == 1
 
@@ -1515,3 +1530,122 @@ def test_pause_after_across_scene_floor_is_safe() -> None:
     assert int(updated[0]["pause_after_ms"]) == s4b_calibrator.PAUSE_CROSS_SCENE_FLOOR_MS
     # 跨幕下限抬升出来的是基准留白，不是 AI 主动拉长的重锤留白。
     assert report.field_counts.get("pause_after_ms") == 1
+
+
+# ---------------------------------------------------------------------------
+# 11) Patch v4.48：旁白净化（禁语气词与句中停顿，保留 [sfx:key]）
+# ---------------------------------------------------------------------------
+def test_narrator_rejects_ai_tts_text_proposals() -> None:
+    """旁白句收到 AI 给的语气词 / 句中停顿建议时一律丢弃。"""
+    beats = [
+        _beat(
+            "b1",
+            speaker_role="narrator",
+            narration="他推开门，屋里空无一人。",
+        ).model_dump()
+    ]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {
+                "tts_text": {
+                    "insert": [
+                        {"after": "推开门", "tag": "(sighs)"},
+                        {"after": "空无一人", "tag": "<#0.5#>"},
+                    ]
+                }
+            },
+        }
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    tts_text = str(updated[0].get("tts_text") or "")
+    assert "(sighs)" not in tts_text
+    assert "<#0.5#>" not in tts_text
+    assert "他推开门" in tts_text
+    # 旁白没被改过就不该计变更。
+    assert report.field_counts.get("tts_text") is None
+
+
+def test_narrator_strips_legacy_tags_but_keeps_inline_sfx() -> None:
+    """老剧本旁白残留的语气词 / 停顿标签被剥掉，[sfx:key] 句中音效必须保留。"""
+    beats = [
+        _beat(
+            "b1",
+            speaker_role="旁白",
+            narration="他推开门[sfx:door_open]走进屋里",
+            tts="他(sighs)推开门<#0.5#>[sfx:door_open]走进屋里",
+        ).model_dump()
+    ]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {"tts_text": {"insert": [{"after": "推开门", "tag": "(chuckle)"}]}},
+        }
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    tts_text = str(updated[0].get("tts_text") or "")
+    assert "(sighs)" not in tts_text
+    assert "<#0.5#>" not in tts_text
+    assert "[sfx:door_open]" in tts_text
+    assert "推开门" in tts_text and "走进屋里" in tts_text
+    assert report.field_counts.get("tts_text") == 1
+    # 字幕正文绝不可动。
+    assert updated[0]["narration_text"] == "他推开门[sfx:door_open]走进屋里"
+
+
+def test_narrator_keeps_locked_performance_tags() -> None:
+    """人工锁定 tts_text 时，旁白的残留标签原样保留（不越权清理）。"""
+    beats = [
+        _beat(
+            "b1",
+            speaker_role="narrator",
+            narration="他推开门走进屋里",
+            tts="他(sighs)推开门走进屋里",
+            manual_locks=["tts_text"],
+        ).model_dump()
+    ]
+    decisions = [
+        {
+            "beat_id": "b1",
+            "fields": {"tts_text": {"insert": [{"after": "推开门", "tag": "(chuckle)"}]}},
+        }
+    ]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert "(sighs)" in str(updated[0].get("tts_text") or "")
+    assert report.skipped_locked == 1
+
+
+def test_narrator_skips_pause_proposal() -> None:
+    """旁白句直接跳过 AI 的 pause_after_ms 提案（保持 S4 基准节奏）。"""
+    beats = [
+        _beat(
+            "b1",
+            speaker_role="narrator",
+            narration="他推开门，屋里空无一人。",
+            pause_after_ms=250,
+        ).model_dump()
+    ]
+    decisions = [{"beat_id": "b1", "fields": {"pause_after_ms": 900}}]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert int(updated[0]["pause_after_ms"]) == 250
+    assert report.field_counts.get("pause_after_ms") is None
+
+
+def test_s5_plan_drops_narrator_interjection_and_pause_tags() -> None:
+    """S5 兜底：旁白送音文本里的语气词 / 停顿标签被剥掉，[sfx:key] 保留。"""
+    beat = _beat(
+        "b1",
+        speaker_role="narrator",
+        narration="他推开门[sfx:door_open]走进屋里",
+        tts="他(sighs)推开门<#0.5#>[sfx:door_open]走进屋里",
+    )
+    plan = _plan(beat)
+    assert plan is not None
+    spoken = str(plan.spoken)
+    assert "(sighs)" not in spoken
+    assert "<#0.5#>" not in spoken
+    assert "[sfx:door_open]" in spoken
+    # 旁白依旧禁情绪 / 声场 / 力度。
+    assert plan.emotion is None
+    assert plan.sound_effect is None
+    assert plan.intensity is None

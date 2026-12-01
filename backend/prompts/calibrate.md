@@ -45,9 +45,10 @@
 每条分句都带 `speech_kind`，按它决定情绪 / 声场能不能给：
 
 - `narrator`（旁白 / 解说，含 `speaker_role` 为空或 narrator 的句子）：
-  **禁止**给 `emotion` 与 `voice_effect`，给了也会被引擎直接丢弃并清理。
-  旁白是客观叙述，不扮演任何角色；`tts_text` 语气停顿、`sfx`、`pause_after_ms`、
-  `motion` 仍可正常建议。
+  **禁止**给 `emotion`、`voice_effect`、`tts_text`（语气词与 `<#...#>` 停顿标签）
+  以及 `pause_after_ms`——旁白是客观叙述，不扮演任何角色、不做情绪停顿，
+  给了也会被引擎直接丢弃并清理。
+  旁白**只可**按需保留或建议 `sfx`（`[sfx:key]` 动作 / 环境音效）与 `motion`（运镜）。
 - `dialogue`（角色开口对白，正文带引号）：`emotion` 按台词语气正常给。
   `voice_effect` 只在**明确**的电话 / 广播 / 机械音语境才用
   `lofi_telephone` / `auditorium_echo` / `robotic`；普通对白不要误给回忆回声。
@@ -62,7 +63,8 @@
 3. 上下文句（`context: true`）只用于理解语气，**不要**给它们任何字段。
 4. 声场、句中停顿 `<#...#>`、句后留白、运镜必须高度克制 —— 一段话里只在
    最关键的 1~2 处转折/重锤才动，普通对话全部留空保持原样；情绪按上面的口径正常给。
-5. `speech_kind=narrator` 的分句**一律不给** `emotion` / `voice_effect`。
+5. `speech_kind=narrator` 的分句**一律不给** `emotion` / `voice_effect` /
+   `tts_text`（语气词与 `<#...#>` 停顿）/ `pause_after_ms`；只可给 `sfx` 与 `motion`。
 6. 只输出 JSON，不要任何解释文字。
 
 ## 当前幕背景

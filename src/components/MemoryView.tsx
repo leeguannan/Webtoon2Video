@@ -33,6 +33,13 @@ interface MemoryViewProps {
   onAddPlotThread: (seriesId: string, thread: Omit<PlotThread, 'thread_id'>) => void;
   onToggleThreadStatus: (seriesId: string, threadId: string) => void;
   onUpdateStyle: (seriesId: string, style: string) => void;
+  /**
+   * Patch v4.48：从已生成剧本补扫漏记的新具名角色。
+   *
+   * Stage 4A 的概览产出早于 4B 的剧本，早期话次里新冒出来的角色没进过
+   * 记忆库；这个动作零 LLM 成本地重扫已落盘的剧本并补录。
+   */
+  onBackfillCharacters: (seriesId: string) => void;
 }
 
 type Gender = 'male' | 'female' | 'unknown';
@@ -94,6 +101,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   onAddPlotThread,
   onToggleThreadStatus,
   onUpdateStyle,
+  onBackfillCharacters,
 }) => {
   const { story_bible } = series;
 
@@ -343,9 +351,19 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
                 Layer 1 · 人物实体图谱（同时注入 Stage 3 识图防脸盲）
               </h3>
             </div>
-            <span className="text-xs font-mono-tabular text-slate-400">
-              {characters.length} 名角色
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-mono-tabular text-slate-400">
+                {characters.length} 名角色
+              </span>
+              <button
+                type="button"
+                onClick={() => onBackfillCharacters(series.series_id)}
+                title="从前面已生成话次的剧本里，把漏记的新具名角色补录进档案"
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                从剧本补扫角色
+              </button>
+            </div>
           </div>
 
           {formError && (

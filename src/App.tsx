@@ -1489,6 +1489,40 @@ export default function App() {
   };
 
   /**
+   * Patch v4.48：从已生成剧本补扫漏记的新具名角色。
+   *
+   * Stage 4A 的概览产出**早于** 4B 的剧本，4B 才冒出来的新说话人永远没进过
+   * 记忆库（第 2 话起持续漏记）。这个接口零 LLM 成本地重扫已落盘的
+   * `script.json`，把漏记的具名角色补进档案并对齐按话快照。
+   */
+  const handleBackfillCharacters = async (seriesId: string) => {
+    try {
+      const result = await apiFetch<{
+        story_bible: RawStoryBible;
+        added_characters: string[];
+        updated_snapshots: string[];
+      }>(`/series/${encodeURIComponent(seriesId)}/memory/backfill-characters`, {
+        method: 'POST',
+      });
+      setSeriesList((prev) =>
+        prev.map((s) =>
+          s.series_id === seriesId
+            ? { ...s, story_bible: { ...s.story_bible, ...result.story_bible } }
+            : s
+        )
+      );
+      const added = result.added_characters ?? [];
+      showToast(
+        added.length > 0
+          ? `补扫完成：新增 ${added.length} 名角色（${added.join('、')}）`
+          : '各话剧本中的具名角色均已在档案中'
+      );
+    } catch (err) {
+      reportError('补扫角色失败', err);
+    }
+  };
+
+  /**
    * Patch v4.26：人物实体图谱可编辑（改名 / 改字段 / 合并 / 删除）。
    *
    * 后端会按 `character_renames` 迁移专属音色键，并按 `deleted_character_names`
@@ -2094,6 +2128,7 @@ export default function App() {
               onAddPlotThread={handleAddPlotThread}
               onToggleThreadStatus={handleToggleThreadStatus}
               onUpdateStyle={handleUpdateStyle}
+              onBackfillCharacters={handleBackfillCharacters}
             />
           )}
 

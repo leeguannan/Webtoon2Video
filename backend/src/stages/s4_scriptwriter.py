@@ -21,7 +21,9 @@ from pathlib import Path
 from typing import Any
 
 from core.character_unify import (
+    _GENERIC_ROLE_NAMES,
     CharacterNameCanonicalizer,
+    are_homophone_name_variants,
     build_character_canonicalizer,
 )
 from core.config import SeriesConfig, load_series_config
@@ -58,6 +60,7 @@ from core.schemas import (
     PanelMeta,
     PanelVisionInfo,
     ScriptBeat,
+    StoryBibleV2,
     StoryboardScene,
     StoryChapter,
     VisionWindowOutput,
@@ -3134,6 +3137,157 @@ def route_anonymous_speaker_beats(
     return result
 
 
+# ---------------------------------------------------------------------------
+# Patch v4.48：跨话记忆库的「本话新角色」确定性补录
+# ---------------------------------------------------------------------------
+#: 泛称路人的字面特征（这些**不是**角色本名，绝不能建档进记忆库）。
+_GENERIC_SPEAKER_NAME_MARKERS: tuple[str, ...] = (
+    "路人",
+    "侍从",
+    "众人",
+    "围观",
+    "神秘",
+    "黑衣男",
+    "黑衣女",
+    "黑衣人",
+    "无名",
+)
+
+
+def _is_generic_speaker_name(name: str) -> bool:
+    """这个名字是不是泛称 / 槽位 / 匿名占位（不是角色本名）。"""
+    text = coerce_str(name).strip()
+    if not text:
+        return True
+    if text in _GENERIC_ROLE_NAMES or text.lower() in _GENERIC_ROLE_NAMES:
+        return True
+    if text == "讲解者":
+        return True
+    if is_anonymous_speaker_role(text):
+        return True
+    return any(marker in text for marker in _GENERIC_SPEAKER_NAME_MARKERS)
+
+
+def _beat_field(beat: Any, key: str) -> str:
+    """兼容 ``dict`` 与对象两种分句形态地读字段。"""
+    if isinstance(beat, dict):
+        return coerce_str(beat.get(key)).strip()
+    return coerce_str(getattr(beat, key, "")).strip()
+
+
+def _speaker_gender_for_role(beats: Sequence[Any], role: str) -> str:
+    """从同 ``speaker_role`` 的分句里推断性别（取第一个非 unknown 值）。"""
+    for beat in beats:
+        if _beat_field(beat, "speaker_role") != role:
+            continue
+        gender = _beat_field(beat, "speaker_gender").lower()
+        if gender in ("male", "female"):
+            return gender
+    return "unknown"
+
+
+def _character_profile_names(profile: Any) -> list[str]:
+    """档案里出现过的所有写法（本名 + 别名）。"""
+    names: list[str] = []
+    name = coerce_str(getattr(profile, "name", "")).strip()
+    if name:
+        names.append(name)
+    for alias in getattr(profile, "aliases", ()) or ():
+        alias_text = coerce_str(alias).strip()
+        if alias_text:
+            names.append(alias_text)
+    return names
+
+
+def collect_missing_characters_from_script(
+    beats: Sequence[Any],
+    *,
+    characters_present: Sequence[str] = (),
+    existing_characters: Sequence[CharacterProfile] = (),
+    character_updates: Sequence[CharacterProfile] = (),
+    canonicalizer: CharacterNameCanonicalizer | None = None,
+    episode_no: int = 0,
+) -> list[CharacterProfile]:
+    """扫描本话剧本，找出**漏记的新具名角色**（Patch v4.48）。
+
+    Stage 4A 的概览（``character_updates``）在 4B 写剧本**之前**执行，
+    4B 才冒出来的新说话人永远进不了记忆库 —— 于是第 2 话起新角色会漏进
+    ``story_bible.json`` 与按话快照。这里按剧本实况做一次**确定性兜底**：
+
+    * 扫描范围 = 各分句的 ``speaker_role`` + ``episode_digest.characters_present``；
+    * 严格过滤泛称 / 槽位 / 匿名占位（路人、侍从、神秘黑衣男…）；
+    * 与已有角色档案（含别名与同音变体）比对，命中的不重复建档；
+    * 剩下的确认是本话新角色，自动合成一条 ``CharacterProfile``。
+
+    纯函数：不写盘、不改入参。
+    """
+    raw_names: list[str] = []
+    for beat in beats:
+        raw_names.append(_beat_field(beat, "speaker_role"))
+    for name in characters_present:
+        raw_names.append(coerce_str(name))
+
+    resolved: list[str] = []
+    for raw in raw_names:
+        name = coerce_str(raw).strip()
+        if not name or _is_generic_speaker_name(name):
+            continue
+        if canonicalizer is not None:
+            try:
+                normalized = coerce_str(canonicalizer.canonicalize_role(name)).strip()
+            except Exception:  # pragma: no cover - 归一器异常不该拖垮 S4
+                normalized = ""
+            if normalized and not _is_generic_speaker_name(normalized):
+                name = normalized
+        if not name or _is_generic_speaker_name(name):
+            continue
+        if name in resolved:
+            continue
+        resolved.append(name)
+
+    known_profiles = [*existing_characters, *character_updates]
+
+    def _already_known(name: str) -> bool:
+        for profile in known_profiles:
+            for known in _character_profile_names(profile):
+                if known == name:
+                    return True
+                if are_homophone_name_variants(name, known):
+                    return True
+        return False
+
+    missing: list[CharacterProfile] = []
+    for name in resolved:
+        if _already_known(name):
+            continue
+        missing.append(
+            CharacterProfile(
+                name=name,
+                aliases=[],
+                visual_traits="",
+                current_status="",
+                gender=_speaker_gender_for_role(beats, name),
+                first_seen_ep=episode_no,
+                last_seen_ep=episode_no,
+            )
+        )
+    return missing
+
+
+def load_existing_character_profiles(series_dir: str | Path | None) -> list[CharacterProfile]:
+    """读取作品档案里已有的角色（供新角色补录比对）。"""
+    if not series_dir:
+        return []
+    path = Path(series_dir) / "story_bible.json"
+    if not path.is_file():
+        return []
+    try:
+        bible = load_model(StoryBibleV2, path)
+    except Exception:  # pragma: no cover - 坏档案不该拖垮 S4
+        return []
+    return list(bible.characters)
+
+
 #: 说话引导动词（用于从引号外文本推断说话人）。
 _SPEECH_VERBS: tuple[str, ...] = (
     "说",
@@ -5055,6 +5209,21 @@ async def write_episode_script(
     # 话号与话次 ID 由流水线决定，模型给出的值一律以流水线为准。
     script.episode_id = episode_id
     script.episode_digest.episode_no = context.episode_no
+    # Patch v4.48：确定性补录「本话新角色」——
+    # 4A 的概览在 4B 写剧本**之前**执行，4B 才冒出来的新说话人永远进不了
+    # character_updates，于是第 2 话起新角色漏进 story_bible.json 与按话快照。
+    # 这里按剧本实况兜底补录，保证与 run_stage4 里 memory.apply_episode_result()
+    # 收到的是同一份 character_updates。
+    missing_characters = collect_missing_characters_from_script(
+        script.beats,
+        characters_present=script.episode_digest.characters_present,
+        existing_characters=load_existing_character_profiles(series_dir),
+        character_updates=script.character_updates,
+        canonicalizer=final_canonicalizer,
+        episode_no=context.episode_no,
+    )
+    if missing_characters:
+        script.character_updates = [*script.character_updates, *missing_characters]
     return script
 
 

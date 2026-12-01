@@ -23,8 +23,13 @@
 1. `hook_title`：8~16 字的本话钩子标题。
 2. `episode_digest.summary`：80~200 字的本话剧情摘要，按画面顺序讲清起因、经过、悬念。
 3. `episode_digest.keywords`：3~8 个关键词；`characters_present` 填本话实际出场角色名。
-4. `character_updates` 只写本话**有新信息**的角色（外貌变化、改名、受伤、身份揭露等）；
-   `first_seen_ep` / `last_seen_ep` 填 0 表示沿用记忆体中的既有值。
+4. `character_updates` **必须包含以下两类角色**：
+   - 本话**首次登场**且记忆基线里还没有的**具名新角色**（不能只写在
+     `characters_present` 里，必须建档：`name`、`gender`、`visual_traits`、
+     `current_status`、`first_seen_ep` 填 `{{EPISODE_NO}}`、`last_seen_ep` 填
+     `{{EPISODE_NO}}`）；泛称路人（如“侍从/黑衣男/路人甲”）不要建档。
+   - 记忆基线中**已有**、且本话有新变化的角色（外貌变化、改名、受伤、
+     身份揭露等，`first_seen_ep` 填 0 表示沿用原值）。
 5. `new_plot_threads` 只写本话**新埋下**的悬念，`status` 固定 `open`。
 6. `resolved_thread_ids` 填本话回收的伏笔编号（必须来自记忆基线的「未回收伏笔」），没有就给空数组。
 
@@ -44,6 +49,7 @@
     {
       "name": "角色名",
       "aliases": ["别名"],
+      "gender": "male | female | unknown",
       "visual_traits": "外貌特征",
       "current_status": "当前状态",
       "first_seen_ep": 0,
