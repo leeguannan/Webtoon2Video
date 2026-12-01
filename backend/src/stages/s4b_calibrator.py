@@ -980,11 +980,20 @@ def apply_calibration_decisions(
 
         # ---- 5) 句后留白 ------------------------------------------------
         if "pause_after_ms" in raw_fields and not _skip("pause_after_ms"):
-            value = _clamp_int(raw_fields.get("pause_after_ms"), PAUSE_MIN_MS, PAUSE_MAX_MS)
-            if value is not None:
+            # suggested 是 AI 主动给出的建议值；后面被 _pause_floor 抬升出来的
+            # 基准留白不参与防扎堆判定，也不占该幕的重锤配额。
+            suggested = _clamp_int(
+                raw_fields.get("pause_after_ms"), PAUSE_MIN_MS, PAUSE_MAX_MS
+            )
+            if suggested is not None:
                 index = index_by_id.get(beat_id, 0)
                 scene_id = str(beat.get("scene_id") or "")
-                if value >= HEAVY_PAUSE_AFTER_MS:
+                # Patch v4.47f 修复：scene_heavy 必须无条件取值。
+                # 旧写法只在「AI 主动建议 >= HEAVY_PAUSE_AFTER_MS」分支里赋值，
+                # 而下面按「抬升后的值」再判一次 —— 跨幕下限把 500ms 抬到 1150ms 时，
+                # 第二个分支成立但 scene_heavy 从未赋值 → UnboundLocalError。
+                scene_heavy = heavy_pause_by_scene.get(scene_id, 0)
+                if suggested >= HEAVY_PAUSE_AFTER_MS:
                     # Patch v4.47f：重锤级大留白防扎堆 —— 对话段连续拖拽会显得很假。
                     # 命中「紧邻上一句刚被拉长」或「本幕已拉长满额」就丢弃本次建议，
                     # 保持原节奏值（跨幕 / 跨格下限仍由 _pause_floor 保障）。
@@ -994,20 +1003,20 @@ def apply_calibration_decisions(
                         and str(working[index + 1].get("scene_id") or "") == scene_id
                     )
                     prev_heavy = index > 0 and heavy_pause_flags[index - 1]
-                    scene_heavy = heavy_pause_by_scene.get(scene_id, 0)
                     if (has_next_in_scene and prev_heavy) or (
                         scene_heavy >= MAX_HEAVY_PAUSE_PER_SCENE
                     ):
-                        value = None
-                if value is not None:
-                    value = max(value, _pause_floor(index, working, scenes))
+                        suggested = None
+                if suggested is not None:
+                    value = max(suggested, _pause_floor(index, working, scenes))
                     if beat.get("pause_after_ms") != value:
                         beat["pause_after_ms"] = value
                         report.field_counts["pause_after_ms"] = (
                             report.field_counts.get("pause_after_ms", 0) + 1
                         )
                         changed = True
-                        if value >= HEAVY_PAUSE_AFTER_MS:
+                        # 只有 AI 主动建议的重锤级留白才计入该幕配额与紧邻标记。
+                        if suggested >= HEAVY_PAUSE_AFTER_MS:
                             heavy_pause_by_scene[scene_id] = scene_heavy + 1
                             if index < len(heavy_pause_flags):
                                 heavy_pause_flags[index] = True

@@ -1486,3 +1486,32 @@ def test_heavy_pause_after_is_capped_per_scene() -> None:
         [{"beat_id": "s1", "fields": {"pause_after_ms": 99999}}],
     )
     assert int(single[0]["pause_after_ms"]) == s4b_calibrator.PAUSE_MAX_MS
+
+
+def test_pause_after_across_scene_floor_is_safe() -> None:
+    """第 1 幕最后一句收到 500ms 建议：跨幕下限抬到 1150ms，且不得抛未赋值错误。
+
+    旧实现只在「AI 主动建议 >= HEAVY_PAUSE_AFTER_MS」分支里给 scene_heavy 赋值，
+    而落盘判定用的是被 _pause_floor 抬升之后的值 —— 跨幕下限把 500ms 抬到
+    1150ms 时，抬升后的分支成立但 scene_heavy 从未赋值 → UnboundLocalError。
+    """
+    beats = [
+        _beat(
+            "b1",
+            speaker_role="林澈",
+            scene_id="s1",
+            panel_ids=("p_001",),
+        ).model_dump(),
+        _beat(
+            "b2",
+            speaker_role="林澈",
+            scene_id="s2",
+            panel_ids=("p_002",),
+        ).model_dump(),
+    ]
+    decisions = [{"beat_id": "b1", "fields": {"pause_after_ms": 500}}]
+    updated, report = s4b_calibrator.apply_calibration_decisions(beats, decisions)
+    assert int(updated[0]["pause_after_ms"]) == 1150
+    assert int(updated[0]["pause_after_ms"]) == s4b_calibrator.PAUSE_CROSS_SCENE_FLOOR_MS
+    # 跨幕下限抬升出来的是基准留白，不是 AI 主动拉长的重锤留白。
+    assert report.field_counts.get("pause_after_ms") == 1
