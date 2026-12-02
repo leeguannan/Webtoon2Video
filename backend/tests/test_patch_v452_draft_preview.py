@@ -600,8 +600,25 @@ def test_rerun_endpoint_forwards_quality(tmp_path: Path, monkeypatch) -> None:
 
     seen: list[dict[str, Any]] = []
 
-    async def _fake_submit(self, series_id_, episode_no, *, from_stage, mode, quality="final"):
-        seen.append({"from_stage": from_stage, "mode": mode, "quality": quality})
+    async def _fake_submit(
+        self,
+        series_id_,
+        episode_no,
+        *,
+        from_stage,
+        mode,
+        quality="final",
+        to_stage=None,
+    ):
+        # Patch v4.53：调度器多了一个 to_stage（单步重跑终点）关键字参数。
+        seen.append(
+            {
+                "from_stage": from_stage,
+                "mode": mode,
+                "quality": quality,
+                "to_stage": to_stage,
+            }
+        )
         return {"job_id": "job-1", "episode_id": episode_id, "status": "queued"}
 
     monkeypatch.setattr(JobRunner, "submit_episode", _fake_submit)

@@ -40,6 +40,20 @@ export type RunMode = 'storyboard_prep' | 'phase1_only' | 'full_video';
  */
 export type RenderQuality = 'final' | 'draft';
 
+/**
+ * Patch v4.53：从指定阶段重跑（可指定出片画质与**重跑终点阶段**）。
+ *
+ * - ``toStage`` 缺省 = 沿用既有 mode 逻辑（从 ``stageId`` 一路跑到流水线末端）；
+ * - ``toStage`` 指定 = 只跑 ``[stageId, toStage]`` 这一段（后端会校验
+ *   ``index(from_stage) <= index(to_stage)``，否则 400）。
+ */
+export type RerunFromStageHandler = (
+  episodeId: string,
+  stageId: StageId,
+  quality?: RenderQuality,
+  toStage?: StageId
+) => Promise<void> | void;
+
 export interface StageProgress {
   id: StageId;
   code: string;
@@ -771,6 +785,10 @@ export interface CalibrateReport {
   model: string;
   /** 分批校正的批次数。 */
   batches: number;
+  /** Patch v4.53：校正失败的批次数（>0 = 有幕没校正成功，需要人工复核）。 */
+  failed_batches?: number;
+  /** Patch v4.53：失败原因摘要（后端最多给 5 条）。 */
+  batch_errors?: string[];
 }
 
 /**

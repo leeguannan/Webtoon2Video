@@ -203,6 +203,10 @@ class CalibrationReport:
     skipped_locked: int = 0
     model: str = ""
     batches: int = 0
+    #: Patch v4.53：失败批次数（以前单批失败只写 stderr，界面完全看不见）。
+    failed_batches: int = 0
+    #: Patch v4.53：失败批次的原因摘要（最多保留 5 条）。
+    batch_errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """转成 JSON 友好的字典。"""
@@ -213,6 +217,8 @@ class CalibrationReport:
             "skipped_locked": int(self.skipped_locked),
             "model": self.model,
             "batches": int(self.batches),
+            "failed_batches": int(self.failed_batches),
+            "batch_errors": list(self.batch_errors),
         }
 
 
@@ -289,6 +295,52 @@ def _tag_touching(text: str, index: int) -> bool:
         if match.end() == len(before):
             return True
     return bool(_TAG_SPLIT_RE.match(text[index : index + 32]))
+
+
+def _tags_touching(text: str, index: int) -> list[str]:
+    """列出插入点前后紧挨着的标签（Patch v4.53）。
+
+    用来区分「音效标签 vs 音效标签」（真堆叠，必须跳过）与
+    「音效标签 vs 语气词 / 停顿标签」（送音阶段会先摘掉音效标签，
+    TTS 引擎不会看到两个标签相连，可以放行）。
+    """
+    touching: list[str] = []
+    before = text[max(0, index - 32) : index]
+    for match in _TAG_SPLIT_RE.finditer(before):
+        if match.end() == len(before):
+            touching.append(match.group(0))
+            break
+    after = _TAG_SPLIT_RE.match(text[index : index + 32])
+    if after is not None:
+        touching.append(after.group(0))
+    return touching
+
+
+def _find_anchor_insert_pos(text: str, anchor: str) -> int:
+    """在带标签的文本里定位锚点词组的**起始位置**（Patch v4.53）。
+
+    先在原文里直接找；找不到时（标签恰好插在词组中间，例如通道 3 先给
+    ``他推开门`` 插了 ``(sighs)``，模型给的锚点仍是 ``推开门``）改为在剥掉
+    标签的纯正文里找，再把正文偏移映射回带标签字符串的精确位置，
+    避免同句「既插标签又插音效」时音效被静默丢弃。
+
+    返回 -1 表示锚点不存在。
+    """
+    if not text or not anchor:
+        return -1
+    found = text.find(anchor)
+    if found >= 0:
+        return found
+    core, tags = _strip_tags(text)
+    core_pos = core.find(anchor)
+    if core_pos < 0:
+        return -1
+    # 正文偏移 → 带标签文本偏移：跳过所有插在它之前（或正好在它处）的标签。
+    shift = 0
+    for tag_offset, tag in tags:
+        if tag_offset <= core_pos:
+            shift += len(tag)
+    return core_pos + shift
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +494,9 @@ def _apply_tts_text_patch(
     proposal: Mapping[str, Any],
     *,
     budget: _PauseTagBudget | None = None,
+    sfx_locked: bool = False,
+    sfx_catalog_keys: set[str] | None = None,
+    sfx_remaining: int | None = None,
 ) -> str | None:
     """按「插入补丁」改写送音文本（推荐用法：只加标签，不改正文）。
 
@@ -449,44 +504,76 @@ def _apply_tts_text_patch(
     （短句禁插 / 强标点不叠加 / 单句与整话配额）；被护栏拦下的停顿标签
     只丢这一条插入，**不影响同句合法的语气标签**。用户或原剧本里已有的
     停顿标签与语气词一律原样保留。
+
+    Patch v4.53：补丁里出现 ``[sfx:key]`` 时**不再整句拒绝**——音效未锁
+    且 key 在曲库里就照常插入；否则只忽略这一条 ``[sfx:...]``，同句合法的
+    语气词 / 停顿 / 脱敏字替换照常落地，不再被连带误杀。
     """
     inserts = proposal.get("insert") or proposal.get("insertions")
     if not isinstance(inserts, (list, tuple)):
         return None
     text = original
     added_pause = 0
+    sfx_left = sfx_remaining
     core_len = _core_len_without_tags(original)
     for item in inserts:
         if not isinstance(item, Mapping):
             return None
         tag = str(item.get("tag") or "").strip()
-        if not _is_valid_new_tag(tag):
+        is_inline_sfx = _is_inline_sfx(tag)
+        if is_inline_sfx:
+            # Patch v4.53：模型把 [sfx:key] 写进 tts_text 补丁时，不再整句拒绝。
+            # 音效未锁且 key 合法 → 照常插入；否则只忽略这一条，
+            # 同句合法的语气词 / 停顿 / 脱敏字替换照常落地。
+            key = _inline_sfx_key(tag)
+            if sfx_locked or (
+                sfx_catalog_keys is not None and key not in sfx_catalog_keys
+            ):
+                continue
+            if sfx_left is not None and sfx_left <= 0:
+                # 全话音效额度已满：只忽略这一条音效，不牵连同句其它标签。
+                continue
+            sfx_left = (sfx_left - 1) if sfx_left is not None else None
+        elif not _is_valid_new_tag(tag):
             return None
         anchor = str(item.get("after") or item.get("anchor") or "").strip()
         before = str(item.get("before") or "").strip()
         if anchor:
             found = text.find(anchor)
             if found < 0:
+                if is_inline_sfx:
+                    continue
                 return None
             insert_at = found + len(anchor)
         elif before:
             found = text.find(before)
             if found < 0:
+                if is_inline_sfx:
+                    continue
                 return None
             insert_at = found
         else:
+            if is_inline_sfx:
+                continue
             return None
         stripped = text.strip()
         if insert_at <= 0 or insert_at >= len(stripped):
-            # 严禁贴在句首或句尾。
-            if _is_pause_tag(tag):
+            # 严禁贴在句首或句尾（句中音效例外：S5 原生支持句首边缘音效）。
+            if _is_pause_tag(tag) or is_inline_sfx:
                 continue
             return None
         if _tag_touching(text, insert_at):
             # 严禁连续堆叠标签。
-            if _is_pause_tag(tag):
+            if is_inline_sfx:
+                # Patch v4.53：音效标签允许与语气词 / 停顿标签相邻——送音阶段
+                # 会先把 [sfx:...] 摘掉再送 TTS，引擎不会看到两个标签相连；
+                # 但两个音效标签叠在一起仍然跳过这一条（送音阶段只能留一个）。
+                if any(_is_inline_sfx(touching) for touching in _tags_touching(text, insert_at)):
+                    continue
+            elif _is_pause_tag(tag):
                 continue
-            return None
+            else:
+                return None
         if _is_pause_tag(tag):
             # Patch v4.47f：AI 本轮新增的句中停顿标签收敛。
             if core_len < PAUSE_TAG_MIN_CORE_LEN:
@@ -502,20 +589,47 @@ def _apply_tts_text_patch(
     return text if text != original else None
 
 
+def _inline_sfx_key(tag: str) -> str:
+    """取出 ``[sfx:key]`` 里的 key（小写）。"""
+    match = _INLINE_SFX_RE.fullmatch(tag.strip())
+    if not match:
+        return ""
+    return match.group(1).strip().lower()
+
+
+def _inline_sfx_keys(text: str) -> list[str]:
+    """列出文本里全部行内音效标签的 key（小写）。"""
+    return [m.group(1).strip().lower() for m in _INLINE_SFX_RE.finditer(text or "")]
+
+
 def _apply_tts_text_proposal(
     original: str,
     proposal: Any,
     *,
     sfx_locked: bool,
     budget: _PauseTagBudget | None = None,
+    sfx_catalog_keys: set[str] | None = None,
+    sfx_remaining: int | None = None,
 ) -> str | None:
     """校验并采纳模型给出的送音文本；不合格返回 ``None``（保持原样）。
 
     Patch v4.47f：AI 本轮新增的句中停顿标签走收敛护栏；原剧本里已有的
     停顿标签与语气词原样保留，不受收敛影响。
+
+    Patch v4.53：模型把合法的 ``[sfx:key]`` 错写进 ``tts_text`` 时，
+    **不再整句拒绝**——音效未锁、key 在曲库里、且全话音效额度未满时保留
+    （通道 4 会按同一标签去重），否则只忽略这一条 ``[sfx:...]``，同句合法的
+    语气词 / 停顿 / 脱敏字替换照常落地。
     """
     if isinstance(proposal, Mapping):
-        return _apply_tts_text_patch(original, proposal, budget=budget)
+        return _apply_tts_text_patch(
+            original,
+            proposal,
+            budget=budget,
+            sfx_locked=sfx_locked,
+            sfx_catalog_keys=sfx_catalog_keys,
+            sfx_remaining=sfx_remaining,
+        )
     if not isinstance(proposal, str):
         return None
     proposed = proposal.strip()
@@ -535,6 +649,36 @@ def _apply_tts_text_proposal(
 
     orig_inline = [(off, tag) for off, tag in orig_tags if _is_inline_sfx(tag)]
     prop_non_sfx = [(off, tag) for off, tag in prop_tags if not _is_inline_sfx(tag)]
+    # Patch v4.53：模型可能把合法的 [sfx:key] 直接写进 tts_text 字段。
+    # 这类标签不再让整句被拒 —— 音效未锁、key 在曲库里、且全话音效额度未满时
+    # 保留（通道 4 会按同一标签去重并计入 sfx_inserted）；否则只忽略这一条
+    # [sfx:...]，同句的语气词 / 停顿照常落地。
+    prop_inline: list[tuple[int, str]] = []
+    seen_inline: set[str] = {_inline_sfx_key(tag) for _, tag in orig_inline}
+    inline_offsets: set[int] = {off for off, _ in orig_inline}
+    sfx_left = sfx_remaining
+    if not sfx_locked:
+        for offset, tag in prop_tags:
+            if not _is_inline_sfx(tag):
+                continue
+            key = _inline_sfx_key(tag)
+            if sfx_catalog_keys is not None and key not in sfx_catalog_keys:
+                # 曲库里没有这个 key → 只忽略这一条音效标签。
+                continue
+            if sfx_left is not None and sfx_left <= 0:
+                # 全话音效额度已满 → 只忽略这一条音效标签。
+                continue
+            if key in seen_inline:
+                # 同一句里同一个音效只保留一次（原句已有的也不重复插）。
+                continue
+            if offset in inline_offsets:
+                # 同一位置已经有音效标签 → 只忽略这一条音效标签。
+                continue
+            seen_inline.add(key)
+            inline_offsets.add(offset)
+            if sfx_left is not None:
+                sfx_left -= 1
+            prop_inline.append((offset, tag))
     orig_tag_texts = {tag for _, tag in orig_tags}
 
     core = prop_core.strip()
@@ -567,9 +711,26 @@ def _apply_tts_text_proposal(
             return None
         kept_tags.append((offset, tag))
 
-    final_tags = list(kept_tags) + list(orig_inline)
-    offsets = sorted(off for off, _ in final_tags)
-    if any(b - a == 0 for a, b in zip(offsets, offsets[1:])):
+    # Patch v4.53：按模型给出的原始顺序合并标签——音效标签与语气词 / 停顿
+    # 标签落在同一位置时**不再整句拒绝**（送音阶段会先摘掉 [sfx:...]，
+    # TTS 引擎不会看到两个标签相连）；只有两个音效标签叠在一起才丢这一条
+    # 音效，不牵连同句合法的语气词 / 停顿 / 脱敏字替换。
+    kept_set = {(off, tag) for off, tag in kept_tags}
+    inline_set = {(off, tag) for off, tag in prop_inline}
+    final_tags: list[tuple[int, str]] = []
+    for offset, tag in prop_tags:
+        if (offset, tag) in inline_set:
+            final_tags.append((offset, tag))
+        elif (offset, tag) in kept_set:
+            final_tags.append((offset, tag))
+    final_tags.extend(orig_inline)
+    sorted_tags = sorted(final_tags, key=lambda item: item[0])
+    for (off_a, tag_a), (off_b, tag_b) in zip(sorted_tags, sorted_tags[1:]):
+        if off_a != off_b:
+            continue
+        if _is_inline_sfx(tag_a) or _is_inline_sfx(tag_b):
+            # 音效标签与语气词 / 停顿标签同位：不算连续堆叠。
+            continue
         # 连续堆叠。
         return None
     rebuilt = _rebuild(core, final_tags)
@@ -1060,6 +1221,10 @@ def apply_calibration_decisions(
                 raw_fields.get("tts_text"),
                 sfx_locked=respect_locks and "sfx" in locks,
                 budget=pause_tag_budget,
+                # Patch v4.53：模型把合法的 [sfx:key] 写进 tts_text 时不再整句拒绝，
+                # 但仍要受「音效未锁 + key 在曲库里 + 全话音效额度未满」三重约束。
+                sfx_catalog_keys=catalog_keys,
+                sfx_remaining=max(0, SFX_TARGET_MAX - report.sfx_inserted),
             )
             if updated is not None and updated != beat.get("tts_text"):
                 beat["tts_text"] = updated
@@ -1067,6 +1232,19 @@ def apply_calibration_decisions(
                     report.field_counts.get("tts_text", 0) + 1
                 )
                 changed = True
+                # Patch v4.53：模型把合法的 [sfx:key] 直接写进 tts_text 时，
+                # 这里计入全话音效额度（通道 4 会按同一标签去重，不会重复插入）。
+                original_inline = set(_inline_sfx_keys(original))
+                added_inline = [
+                    key
+                    for key in _inline_sfx_keys(updated)
+                    if key not in original_inline
+                ]
+                if added_inline:
+                    report.sfx_inserted += len(added_inline)
+                    report.field_counts["sfx"] = (
+                        report.field_counts.get("sfx", 0) + len(added_inline)
+                    )
 
         # ---- 4) 句中音效 ------------------------------------------------
         if "sfx" in raw_fields and not _skip("sfx"):
@@ -1091,7 +1269,11 @@ def apply_calibration_decisions(
                     # Patch v4.47b：tts_text 缺省时回退字幕原文作为落点基准，
                     # 插入结果只写回 tts_text，narration_text 保持原样。
                     text = str(beat.get("tts_text") or beat.get("narration_text") or "")
-                    position = text.find(anchor)
+                    # Patch v4.53：同句既插标签又插音效时，锚点可能已被
+                    # 通道 3 插入的标签切开（例如 ``他推[sighs]开门`` 里的
+                    # 锚点 ``推开门``）—— 用 _find_anchor_insert_pos 兜底定位，
+                    # 不再因为 find() 失配而静默丢掉音效。
+                    position = _find_anchor_insert_pos(text, anchor)
                     # 允许句首（position == 0）：s5_tts 原生支持句首边缘音效；
                     # 语气 / 停顿标签的句首禁令仍由 _apply_tts_text_* 负责。
                     if position < 0:
@@ -1284,6 +1466,9 @@ async def calibrate_episode_script(
     batch_results: list[list[dict[str, Any]]] = [[] for _ in batches]
     used_models: list[str | None] = [None for _ in batches]
     completed_count = 0
+    #: Patch v4.53：失败批次不再静默吞错 —— 记录失败幕数与摘要原因。
+    failed_batches = 0
+    batch_errors: list[str] = []
 
     # 开跑前先报一次总数：前端进度条立刻知道一共有几幕。
     _emit(
@@ -1296,7 +1481,7 @@ async def calibrate_episode_script(
     )
 
     async def _run_batch(batch: CalibrationBatch) -> None:
-        nonlocal completed_count
+        nonlocal completed_count, failed_batches
         async with sem:
             prompt = render_calibration_prompt(
                 batch,
@@ -1318,6 +1503,13 @@ async def calibrate_episode_script(
                     f"（{type(exc).__name__}: {exc}），跳过该批",
                     file=sys.stderr,
                 )
+                # Patch v4.53：失败批次要能被前端看到（幕数 + 首条原因）。
+                failed_batches += 1
+                if len(batch_errors) < 5:
+                    batch_errors.append(
+                        f"第 {batch.index + 1} 幕（{batch.scene_id or '未命名'}）："
+                        f"{type(exc).__name__}: {exc}"
+                    )
             finally:
                 # 失败批次也要把进度推到下一幕，避免前端进度条卡死。
                 completed_count += 1
@@ -1351,4 +1543,7 @@ async def calibrate_episode_script(
     )
     report.model = used_model
     report.batches = len(batches)
+    # Patch v4.53：失败批次统计随报告一起回传给前端。
+    report.failed_batches = failed_batches
+    report.batch_errors = list(batch_errors)
     return new_beats, report

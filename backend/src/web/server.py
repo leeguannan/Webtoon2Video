@@ -549,6 +549,8 @@ class RerunRequest(BaseModel):
     mode: str = "phase1_only"
     #: Patch v4.52：出片画质（final = 正式高清；draft = 540×960 审片草稿）。
     quality: Literal["final", "draft"] = "final"
+    #: Patch v4.53：可选终点阶段 —— 跑到这一阶段就停（如 s5_tts → s5_tts 只重跑配音）。
+    to_stage: str | None = None
 
 
 class EpisodeResetRequest(BaseModel):
@@ -579,6 +581,8 @@ class ScriptUpdateRequest(BaseModel):
 
     beats: list[dict[str, Any]] = Field(default_factory=list)
     from_stage: str | None = None
+    #: Patch v4.53：可选终点阶段（保存后重跑只跑到这一阶段）。
+    to_stage: str | None = None
     mode: str = "full_video"
     #: Patch v4.52：保存后重跑出片的画质（final = 正式高清；draft = 审片草稿）。
     quality: Literal["final", "draft"] = "final"
@@ -3613,12 +3617,27 @@ def create_app(
                 status_code=400,
                 detail="mode 只支持 storyboard_prep / phase1_only / full_video",
             )
+        # Patch v4.53：可选终点阶段 —— 必须合法且不早于起点。
+        if payload.to_stage is not None:
+            if payload.to_stage not in STAGE_IDS:
+                raise HTTPException(
+                    status_code=400, detail=f"to_stage 不合法：{payload.to_stage}"
+                )
+            if STAGE_IDS.index(payload.from_stage) > STAGE_IDS.index(payload.to_stage):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "to_stage 不能早于 from_stage："
+                        f"{payload.from_stage} → {payload.to_stage}"
+                    ),
+                )
         series_id, episode_no = located
         try:
             job = await job_runner.submit_episode(
                 series_id,
                 episode_no,
                 from_stage=payload.from_stage,
+                to_stage=payload.to_stage,
                 mode=payload.mode,
                 quality=payload.quality,
             )
@@ -3826,6 +3845,7 @@ def create_app(
                 series_id,
                 episode_no,
                 from_stage=payload.from_stage,
+                to_stage=payload.to_stage,
                 mode=payload.mode,
                 quality=payload.quality,
             )

@@ -307,10 +307,22 @@ class JobRunner:
         from_stage: str = "s1_crawler",
         mode: str = "phase1_only",
         quality: str = "final",
+        to_stage: str | None = None,
     ) -> dict[str, Any]:
-        """提交一话的重跑任务（后台执行）。"""
+        """提交一话的重跑任务（后台执行）。
+
+        Patch v4.53：可选 ``to_stage`` —— 跑到这一阶段就停（单步重跑）。
+        传了 ``to_stage`` 时终点以它为准，``mode`` 不再影响范围。
+        """
         if from_stage not in STAGE_IDS:
             raise JobError(f"未知阶段：{from_stage}")
+        if to_stage is not None:
+            if to_stage not in STAGE_IDS:
+                raise JobError(f"未知终点阶段：{to_stage}")
+            if STAGE_IDS.index(from_stage) > STAGE_IDS.index(to_stage):
+                raise JobError(
+                    f"终点阶段不能早于起点阶段：{from_stage} → {to_stage}"
+                )
         state = self.state_of(series_id, episode_no)
         state.job_id = uuid.uuid4().hex[:12]
         state.status = "queued"
@@ -319,7 +331,12 @@ class JobRunner:
         state.finished_at = 0.0
         state.stages = {}
         quality_label = "审片草稿" if quality == "draft" else "正式高清"
-        self._log(state, f"[调度器] 已入队：{from_stage} 起，模式 {mode}，出片画质 {quality_label}")
+        range_label = (
+            f"{from_stage} → {to_stage}" if to_stage else f"{from_stage} 起，模式 {mode}"
+        )
+        self._log(
+            state, f"[调度器] 已入队：{range_label}，出片画质 {quality_label}"
+        )
         self._publish_state(state)
 
         task = asyncio.create_task(
@@ -329,6 +346,7 @@ class JobRunner:
                 from_stage=from_stage,
                 mode=mode,
                 quality=quality,
+                to_stage=to_stage,
             )
         )
         self._tasks.add(task)
@@ -389,6 +407,7 @@ class JobRunner:
         from_stage: str,
         mode: str,
         quality: str = "final",
+        to_stage: str | None = None,
     ) -> None:
         state = self.state_of(series_id, episode_no)
         state.status = "running"
@@ -396,35 +415,47 @@ class JobRunner:
         self._publish_state(state)
 
         start_index = STAGE_IDS.index(from_stage)
-        if mode == "storyboard_prep":
-            # Patch v4.36：切幕预备模式——跑到 S3 就停，顺带做语义切幕，
-            # 等人工确认镜头编排后再单独跑一次 S4。
-            last_stage = STORYBOARD_PREP_LAST_STAGE
-        elif mode == "phase1_only":
-            last_stage = PHASE1_LAST_STAGE
+        if to_stage is not None:
+            # Patch v4.53：显式终点 —— 只跑到这一阶段就停（单步 / 区间重跑）。
+            end_index = STAGE_IDS.index(to_stage)
+            if start_index > end_index:
+                raise JobError(
+                    f"终点阶段不能早于起点阶段：{from_stage} → {to_stage}"
+                )
+            self._log(state, f"[调度器] 本轮只跑到 {to_stage}（单步 / 区间重跑）")
         else:
-            last_stage = FULL_LAST_STAGE
-        end_index = STAGE_IDS.index(last_stage)
-        if start_index > end_index:
             if mode == "storyboard_prep":
-                # 切幕预备模式下用户手动点了「S4 从此步重跑」或「S5 从此步重跑」：
-                # 自动提升到对应模式的终点，绝不因为模式窄而只跑一个阶段。
-                if from_stage == "s4_scriptwriter":
-                    end_index = STAGE_IDS.index(PHASE1_LAST_STAGE)
-                    self._log(
-                        state,
-                        "[调度器] S4 超出「切幕预备」范围，自动提升为「出稿止步」模式（S1~S4）",
-                    )
-                else:
-                    end_index = STAGE_IDS.index(FULL_LAST_STAGE)
-                    self._log(
-                        state,
-                        f"[调度器] {from_stage} 超出「切幕预备」范围，自动提升为全流程模式（S1~S7）",
-                    )
+                # Patch v4.36：切幕预备模式——跑到 S3 就停，顺带做语义切幕，
+                # 等人工确认镜头编排后再单独跑一次 S4。
+                last_stage = STORYBOARD_PREP_LAST_STAGE
+            elif mode == "phase1_only":
+                last_stage = PHASE1_LAST_STAGE
             else:
-                # 「仅第一步」模式下请求 Stage 5~7：自动提升为全流程并留下记录。
-                self._log(state, f"[调度器] {from_stage} 超出「仅第一步」范围，自动提升为全流程模式")
-                end_index = STAGE_IDS.index(FULL_LAST_STAGE)
+                last_stage = FULL_LAST_STAGE
+            end_index = STAGE_IDS.index(last_stage)
+            if start_index > end_index:
+                if mode == "storyboard_prep":
+                    # 切幕预备模式下用户手动点了「S4 从此步重跑」或「S5 从此步重跑」：
+                    # 自动提升到对应模式的终点，绝不因为模式窄而只跑一个阶段。
+                    if from_stage == "s4_scriptwriter":
+                        end_index = STAGE_IDS.index(PHASE1_LAST_STAGE)
+                        self._log(
+                            state,
+                            "[调度器] S4 超出「切幕预备」范围，自动提升为「出稿止步」模式（S1~S4）",
+                        )
+                    else:
+                        end_index = STAGE_IDS.index(FULL_LAST_STAGE)
+                        self._log(
+                            state,
+                            f"[调度器] {from_stage} 超出「切幕预备」范围，自动提升为全流程模式（S1~S7）",
+                        )
+                else:
+                    # 「仅第一步」模式下请求 Stage 5~7：自动提升为全流程并留下记录。
+                    self._log(
+                        state,
+                        f"[调度器] {from_stage} 超出「仅第一步」范围，自动提升为全流程模式",
+                    )
+                    end_index = STAGE_IDS.index(FULL_LAST_STAGE)
 
         catalog = self.registry.load_catalog(series_id)
         if catalog is None:
@@ -592,6 +623,14 @@ class JobRunner:
             elif stage == "s5_tts":
                 await self._stage_tts(state, series_dir, episode, tts_client)
             elif stage == "s6_timeline":
+                # Patch v4.53：前置产物明确校验 —— 没有音频清单就别硬跑时间轴，
+                # 直接告诉用户缺的是哪一步，避免在 S6 里报一堆看不懂的错。
+                self._require_stage_artifact(
+                    series_dir,
+                    episode.episode_no,
+                    "s5_tts",
+                    "Stage 5 尚未完成（缺少音频清单），请先执行 S5 或直接点击 S7 出片",
+                )
                 await asyncio.to_thread(
                     s6_timeline.run_stage6,
                     series_dir,
@@ -602,6 +641,13 @@ class JobRunner:
                     fps=self.config.video.fps,
                 )
             elif stage == "s7_renderer":
+                # Patch v4.53：同理 —— 没有时间轴就别硬跑合成。
+                self._require_stage_artifact(
+                    series_dir,
+                    episode.episode_no,
+                    "s6_timeline",
+                    "Stage 6 尚未完成（缺少时间轴计划），请先执行 S6 或直接点击 S7 出片",
+                )
                 # Patch v4.52：出片画质（final = 正式高清；draft = 540×960 审片草稿）。
                 await asyncio.to_thread(
                     s7_renderer.render_episode,
@@ -671,6 +717,36 @@ class JobRunner:
             "s6_timeline": "timeline.json",
         }.get(stage, "")
         return str(episode_dir / STAGE_DIR_NAMES[stage] / name) if name else ""
+
+    @staticmethod
+    def _require_stage_artifact(
+        series_dir: Path,
+        episode_no: int,
+        stage: str,
+        message: str,
+    ) -> None:
+        """前置产物校验（Patch v4.53）。
+
+        **为什么要有**：S5/S6 单步重跑、S7 直接出片这些入口允许用户跳过前面的
+        阶段。没有前置产物时，下游阶段会在很深的地方报一堆看不懂的错
+        （比如 S6 找不到音频句、S7 找不到时间轴）。
+        这里在开跑前就把「缺哪一步、该点哪个按钮」讲清楚。
+
+        :param stage: 前置阶段 id（``s5_tts`` / ``s6_timeline``）。
+        :param message: 缺产物时抛给用户的提示。
+        :raises JobError: 前置产物不存在时。
+        """
+        rules = {
+            "s5_tts": ("05_audio", "audio_manifest.json"),
+            "s6_timeline": ("06_plan", "timeline.json"),
+        }
+        if stage not in rules:
+            return
+        dir_name, filename = rules[stage]
+        episode_dir = series_dir / "episodes" / f"ep_{int(episode_no):03d}"
+        path = episode_dir / dir_name / filename
+        if not path.is_file():
+            raise JobError(message)
 
     # ------------------------------------------------------------------
     # 各阶段的具体实现

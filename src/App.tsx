@@ -1122,7 +1122,8 @@ export default function App() {
     episodeId: string,
     fromStage: StageId,
     mode: RunMode,
-    quality?: RenderQuality
+    quality?: RenderQuality,
+    toStage?: StageId
   ) => {
     /* 阶段重跑同样在用户手势里解锁音频上下文：S7 跑完时（往往已经离开
        了这次点击）提示音才播，提前解锁才不会静音。 */
@@ -1135,12 +1136,15 @@ export default function App() {
           from_stage: fromStage,
           mode,
           quality: quality ?? 'final',
+          // Patch v4.53：to_stage 把重跑截断在指定阶段（只跑这一段）。
+          // 不传 = 沿用既有 mode 逻辑（从 from_stage 一路跑到流水线末端）。
+          ...(toStage ? { to_stage: toStage } : {}),
         }),
       });
       showToast(
         `${episodeId} 已从 ${fromStage} 重新排队（${RUN_MODE_LABELS[mode] ?? mode}${
           quality === 'draft' ? ' · 审片草稿 540p' : ''
-        }）`
+        }${toStage ? ` · 跑到 ${toStage}` : ''}）`
       );
       void refreshSeries(seriesIdOf(episodeId));
     } catch (err) {
@@ -1151,23 +1155,32 @@ export default function App() {
   const handleRerunFromStage = (
     episodeId: string,
     stageId: StageId,
-    quality?: RenderQuality
+    quality?: RenderQuality,
+    toStage?: StageId
   ) => {
     const idx = STAGE_ORDER.indexOf(stageId);
+    // Patch v4.53：单独重跑 S7（目录页「转高清」、审核台「一键正式高清出片」）
+    // 时把终点显式钉死成 s7_renderer —— 与「从 S7 跑到底」等价，
+    // 但请求体更明确，后端不会因为 mode 逻辑多跑别的阶段。
+    const effectiveToStage =
+      toStage ?? (stageId === 's7_renderer' ? 's7_renderer' : undefined);
     // Patch v4.36：
     // - 点 S5 及之后 → 一路跑到成片；
     // - 点「S4 从此步重跑」且当前是「切幕预备」模式 → 提升为「出稿止步」，
     //   否则 S4 会被切幕预备模式挡在门外（只跑一次 S4 的承诺就落空了）；
     // - 点 S1~S3 → 沿用当前模式。
+    // Patch v4.53：显式给了 to_stage（或起点在 S5 之后）→ 一律 full_video，
+    // 不被「切幕预备 / 出稿止步」截断。
     let mode: RunMode = runMode;
-    if (idx >= 5) {
+    if (effectiveToStage || idx >= 5) {
       mode = 'full_video';
     } else if (mode === 'storyboard_prep' && stageId === 's4_scriptwriter') {
       mode = 'phase1_only';
     }
     // Patch v4.8：把 Promise 交回给审核台，便于它在重跑前先保存草稿 / 提示升级起点。
     // Patch v4.52：quality 原样透传给后端（正式高清 / 审片草稿）。
-    return rerunEpisode(episodeId, stageId, mode, quality);
+    // Patch v4.53：to_stage 原样透传给后端（只跑 [from_stage, to_stage] 这一段）。
+    return rerunEpisode(episodeId, stageId, mode, quality, effectiveToStage);
   };
 
   /** 按步向后级联清理：清空该步及下游的旧产物与完成标记，状态回到「待执行」。 */

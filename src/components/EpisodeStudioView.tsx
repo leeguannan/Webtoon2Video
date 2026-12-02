@@ -54,6 +54,7 @@ import type {
   PanelItem,
   PronunciationRule,
   RenderQuality,
+  RerunFromStageHandler,
   ScriptBeat,
   ScriptSaveOutcome,
   SeriesTtsConfigResponse,
@@ -85,6 +86,41 @@ import { StoryboardEditor } from './StoryboardEditor';
 import { TtsTagPicker } from './TtsTagPicker';
 import BgmLibraryDrawer from './BgmLibraryDrawer';
 
+/**
+ * Patch v4.53：阶段 id → 「Stage N」标签。
+ *
+ * 重跑横幅（pendingRerunChoice）现在能同时表达「起点」与「终点」，
+ * 用固定映射避免把 s5_tts 之类的 id 误写成「Stage 6」。
+ */
+const STAGE_NUM_CN: Record<StageId, string> = {
+  s0_catalog: 'Stage 0',
+  s1_crawler: 'Stage 1',
+  s2_segmenter: 'Stage 2',
+  s3_vision: 'Stage 3',
+  s4_scriptwriter: 'Stage 4',
+  s5_tts: 'Stage 5',
+  s6_timeline: 'Stage 6',
+  s7_renderer: 'Stage 7',
+};
+
+/**
+ * Patch v4.53：这一轮重跑（起点 fromStage、终点 toStage）会不会重建时间轴（S6）。
+ *
+ * 只有覆盖了 S6，「停顿已更新」的提示才可以清掉；S5 单步重跑不会重建
+ * 时间轴，提示必须留着。toStage 缺省 = 一路跑到流水线末端。
+ */
+function rerunRebuildsTimeline(fromStage: StageId, toStage?: StageId): boolean {
+  const fromIndex = STAGE_SEQUENCE.indexOf(fromStage);
+  const endIndex =
+    toStage === undefined
+      ? STAGE_SEQUENCE.length - 1
+      : STAGE_SEQUENCE.indexOf(toStage);
+  const timelineIndex = STAGE_SEQUENCE.indexOf('s6_timeline');
+  // fromStage 是 s0_catalog 时 indexOf 返回 -1（它在所有阶段之前），正好成立。
+  if (endIndex < 0 || timelineIndex < 0) return false;
+  return fromIndex <= timelineIndex && endIndex >= timelineIndex;
+}
+
 interface EpisodeStudioViewProps {
   episode: EpisodeItem;
   /**
@@ -101,12 +137,11 @@ interface EpisodeStudioViewProps {
    * Patch v4.52：阶段重跑（可指定出片画质）。
    * quality='draft' 走审片草稿（540×960 · 15fps，不写 exports/），
    * quality='final' 或缺省走正式高清（1080×1920）。
+   *
+   * Patch v4.53：新增可选 toStage —— 只跑 [stageId, toStage] 这一段；
+   * 不传 = 沿用既有 mode 逻辑（从 stageId 一路跑到流水线末端）。
    */
-  onRerunFromStage: (
-    episodeId: string,
-    stageId: StageId,
-    quality?: RenderQuality
-  ) => Promise<void> | void;
+  onRerunFromStage: RerunFromStageHandler;
   /** 按步向后级联清理（Patch v4.1 Patch 21）：清空该步及下游旧产物与完成标记。 */
   onResetFromStage?: (
     episodeId: string,
@@ -1344,6 +1379,23 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
    */
   const [ttsExpanded, setTtsExpanded] = useState(() => !!beat.tts_text?.trim());
   /**
+   * Patch v4.53：AI 一键校正会**原地**写回 tts_text（`[sfx:key]` / `(sighs)` /
+   * `<#0.5#>`），而 ``ScriptBeatRow`` 的 key 是 beat_id，不会重新挂载——
+   * 于是 ttsExpanded 永远停在 false，校正写进去的送音内容全被折叠隐藏，
+   * 折叠态还写死显示「同字幕（未改送音）」。
+   *
+   * 这里只在「本来没有自定义送音 → 现在有自定义送音」的跳变时自动展开一次；
+   * 用户手动点「收起」之后不会被强行展开回去。
+   */
+  const hasCustomTts = !!(beat.tts_text ?? '').trim();
+  const prevHasCustomTtsRef = useRef(hasCustomTts);
+  useEffect(() => {
+    if (!prevHasCustomTtsRef.current && hasCustomTts) {
+      setTtsExpanded(true);
+    }
+    prevHasCustomTtsRef.current = hasCustomTts;
+  }, [hasCustomTts]);
+  /**
    * Patch v4.35：单句音色选择框默认折叠。
    *
    * 已经指定过音色的行默认展开（要让人看见「这一句被改过」），
@@ -1648,7 +1700,7 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
               </div>
               <textarea
                 rows={2}
-                value={beat.tts_text}
+                value={beat.tts_text ?? ''}
                 ref={setTextareaRef}
                 onSelect={(e) => rememberSelection(e.currentTarget)}
                 onClick={(e) => rememberSelection(e.currentTarget)}
@@ -1672,7 +1724,22 @@ const ScriptBeatRow = React.memo(function ScriptBeatRow(props: ScriptBeatRowProp
               aria-label={`${beat.beat_id} 展开送音文本编辑`}
               className="w-full text-left px-2 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:border-blue-400 transition-colors"
             >
-              {matchedRules.length > 0 ? (
+              {/* Patch v4.53：折叠态摘要必须区分「本来就没有自定义送音」与
+                  「有自定义送音（AI 校正写回来的 [sfx:key] / (sighs) / <#0.5#>）」——
+                  之前只看词典命中数，于是有自定义送音的行也写死显示
+                  「同字幕（未改送音）」，用户完全看不到校正写了什么。 */}
+              {hasCustomTts ? (
+                <span className="text-[11px] leading-snug text-emerald-700">
+                  已改送音 · 「{(beat.tts_text ?? '').trim()}」
+                  {matchedRules.length > 0 && (
+                    <>
+                      {' · '}词典{' '}
+                      {matchedRules.map((r) => `${r.source}→${r.replacement}`).join('、')}
+                      {' · '}送音「{spokenText}」
+                    </>
+                  )}
+                </span>
+              ) : matchedRules.length > 0 ? (
                 <span className="text-[11px] leading-snug text-blue-700">
                   词典 {matchedRules.map((r) => `${r.source}→${r.replacement}`).join('、')}
                   {' · '}送音「{spokenText}」
@@ -2678,7 +2745,19 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const [pendingRerunChoice, setPendingRerunChoice] = useState<{
     stageId: StageId;
     quality?: RenderQuality;
+    /**
+     * Patch v4.53：这次重跑的**终点阶段**（后端 to_stage）。
+     * 缺省 = 沿用既有 mode 逻辑（从 stageId 跑到流水线末端）。
+     * 用户选「改为从 Stage 5 重跑配音」时起点换成 s5_tts，终点保持不变。
+     */
+    toStage?: StageId;
   } | null>(null);
+  /**
+   * Patch v4.53：正在「出片」的运行类型（S7 卡片的两个按钮）。
+   * 'final' = 生成正片 (1080p)；'draft' = 生成草稿 (540p)。
+   * null = 当前没有出片运行（纯 S5 / S6 重跑时按钮不显示「正在出…」）。
+   */
+  const [outRerunKind, setOutRerunKind] = useState<'final' | 'draft' | null>(null);
   /** 重跑相关的内联说明（例如停顿已更新、自动升级到 S6）。 */
   const [rerunNotice, setRerunNotice] = useState('');
 
@@ -3633,6 +3712,15 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
    */
   const [calibrateRerunStage, setCalibrateRerunStage] = useState<StageId | null>(null);
   /**
+   * Patch v4.53：校正失败批次（部分幕没校正成功）。
+   * 后端 report.failed_batches / report.batch_errors —— 结果条要显式告警，
+   * 否则用户会以为「全部校好了」。
+   */
+  const [calibrateFailures, setCalibrateFailures] = useState<{
+    count: number;
+    errors: string[];
+  } | null>(null);
+  /**
    * Patch v4.47c+d：校正分幕进度（驱动居中遮罩弹窗）。
    * null = 不显示遮罩；校正进行中由 500ms 轮询持续刷新。
    */
@@ -4389,41 +4477,87 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   }, [episode.beats]);
 
   /**
+   * Patch v4.53：草稿出片按钮（先出 / 再出 / 重新出草稿）的**起点补跑**判定。
+   *
+   * 这三个按钮原本一律从 S7 起跑，但当 S5（配音）或 S6（时间轴）还没做、
+   * 或草稿改了配音 / 停顿时，后端会因为缺时间轴直接报错（"s6 没做"）。
+   * 这里按 `episode.stages` 的 status + 草稿改动动态算起点，终点恒为 s7_renderer：
+   * - 配音相关有改动 或 S5 未完成 → 从 S5 起（重配音）；
+   * - 停顿有改动 或 S6 未完成 → 从 S6 起（0 TTS 费用）；
+   * - 都满足 → 从 S7 起（只重新合成）。
+   */
+  const resolveDraftOutStart = useCallback((): StageId => {
+    const s5 = episode.stages.find((s) => s.id === 's5_tts')?.status;
+    const s6 = episode.stages.find((s) => s.id === 's6_timeline')?.status;
+    if (hasVoiceRelevantDraftChanges() || s5 !== 'done') return 's5_tts';
+    if (needsTimelineRebuild || s6 !== 'done') return 's6_timeline';
+    return 's7_renderer';
+  }, [episode.stages, hasVoiceRelevantDraftChanges, needsTimelineRebuild]);
+
+  /**
    * Patch v4.8：真正发起「从此步重跑」（③④ 两步）。
    *
    * 拆出来是为了让 Patch v4.23 的角色名确认弹窗可以在用户确认后接着跑。
+   *
+   * Patch v4.53：新增 toStage（终点阶段）。
+   * - 缺省 = 沿用既有 mode 逻辑，从 stageId 一路跑到流水线末端；
+   * - 指定 = 只跑 [stageId, toStage] 这一段（后端校验 index(from) <= index(to)）。
    */
   const runStageRerun = useCallback(
-    async (stageId: StageId, voiceChanged: boolean, quality?: RenderQuality) => {
-      // ③ 停顿改过却要跳过 S6 → 自动升级起点，保证新停顿进入成片。
+    async (
+      stageId: StageId,
+      voiceChanged: boolean,
+      quality?: RenderQuality,
+      toStage?: StageId
+    ) => {
+      // Patch v4.53：终点阶段。缺省 = 跑到流水线末端（既有 mode 逻辑）。
+      let endStage: StageId | undefined = toStage;
       let targetStage = stageId;
+
+      // ③ 停顿改过却要跳过 S6 → 自动升级起点，保证新停顿进入成片。
+      // Patch v4.53：起点已是 S5（整条跑 S5→S7）或 S6 时天然包含 S6，不升级；
+      // 只有「从 S7 起跑」才需要把起点提到 S6（终点仍是 S7）。
       if (stageId === 's7_renderer' && needsTimelineRebuild) {
         targetStage = 's6_timeline';
+        endStage = 's7_renderer';
         setNeedsTimelineRebuild(false);
         setRerunNotice('检测到句间停顿已更新，已自动先保存并从 Stage 6 开始重跑以确保停顿生效');
       }
 
       // ④ 草稿改了送音内容却要从 S6/S7 跑 → 内联横幅让用户决定。
+      // Patch v4.53：起点是 S5（含 S5）时不弹——S5 会重新合成配音，改动自然生效。
       if (voiceChanged && (targetStage === 's6_timeline' || targetStage === 's7_renderer')) {
-        // Patch v4.52：画质随横幅一起保留。
-        setPendingRerunChoice({ stageId: targetStage, quality });
+        // Patch v4.52/4.53：画质与终点随横幅一起保留。
+        setPendingRerunChoice({ stageId: targetStage, quality, toStage: endStage });
         setRerunNotice('');
         return;
       }
 
       setPendingRerunChoice(null);
       setRerunningStage(targetStage);
+      // Patch v4.53：S5→S7 整条跑 = 「出片」，S7 卡片按钮据此显示
+      // 「正在出正片…」/「正在出草稿…」。
+      setOutRerunKind(
+        stageId === 's5_tts' && endStage === 's7_renderer'
+          ? quality === 'draft'
+            ? 'draft'
+            : 'final'
+          : null
+      );
       try {
         // Patch v4.52：画质透传给后端（正式高清 / 审片草稿）。
-        await onRerunFromStage(episode.episode_id, targetStage, quality);
-        // 从 S6 或更早阶段重跑会连带重建时间轴，停顿标记可以清掉。
-        if (targetStage !== 's7_renderer') {
+        // Patch v4.53：终点阶段透传给后端（只跑这一段）。
+        await onRerunFromStage(episode.episode_id, targetStage, quality, endStage);
+        // 只有这一轮真的覆盖了 S6（时间轴），停顿标记才可以清掉——
+        // Patch v4.53：S5 单步重跑不会重建时间轴，标记必须留着提醒用户补跑 S6。
+        if (rerunRebuildsTimeline(targetStage, endStage)) {
           setNeedsTimelineRebuild(false);
         }
       } catch (err) {
         setSaveHint(err instanceof Error ? err.message : '重跑失败，请稍后重试');
       } finally {
         setRerunningStage(null);
+        setOutRerunKind(null);
       }
     },
     [episode.episode_id, needsTimelineRebuild, onRerunFromStage]
@@ -4441,9 +4575,15 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
    *
    * Patch v4.52：quality 可选——'draft' 出审片草稿（540p），缺省走正式高清。
    * 三道保护（自动落盘 / 送音改动横幅 / 停顿升级起点）在两种画质下一视同仁。
+   *
+   * Patch v4.53：新增 toStage（终点阶段）——
+   * - S5 卡片「重跑此步」→ ('s5_tts', undefined, 's5_tts')：只跑 S5；
+   * - S6 卡片「重跑此步」→ ('s6_timeline', undefined, 's6_timeline')：只跑 S6；
+   * - S7 卡片「生成正片 / 生成草稿」→ ('s5_tts', quality, 's7_renderer')：S5→S6→S7 整条跑。
+   * 起点已是 S5 时天然包含 S5 与 S6，因此跳过停顿升级与送音改动横幅。
    */
   const handleStageRerunClick = useCallback(
-    async (stageId: StageId, quality?: RenderQuality) => {
+    async (stageId: StageId, quality?: RenderQuality, toStage?: StageId) => {
       if (rerunningStage) return;
 
       // ① 草稿是否影响配音（必须在自动保存之前比较：保存后两边就一致了）。
@@ -4472,7 +4612,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
             triggerFromStage5: false,
             busy: false,
             onDone: () => {
-              void runStageRerun(stageId, voiceChanged, quality);
+              void runStageRerun(stageId, voiceChanged, quality, toStage);
             },
           });
           return;
@@ -4484,7 +4624,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         }
       }
 
-      await runStageRerun(stageId, voiceChanged, quality);
+      await runStageRerun(stageId, voiceChanged, quality, toStage);
     },
     [
       checkCharacters,
@@ -4508,6 +4648,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     setCalibrateNotice('');
     setCalibrateSummary('');
     setCalibrateRerunStage(null);
+    // Patch v4.53：新一轮校正开始，先清掉上一轮的失败告警。
+    setCalibrateFailures(null);
     // Patch v4.47c+d：弹出居中等待遮罩时收起设置浮层，避免两层浮层叠在一起。
     setCalibratePanelOpen(false);
     // Patch v4.47c+d：校正通常要几分钟，POST 期间用 500ms 轮询分幕进度，
@@ -4584,16 +4726,42 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       } else {
         setCalibrateRerunStage(null);
       }
+      // Patch v4.53：结果条要明示「写入了什么」——
+      // 送音文本改动句数、句中音效个数、停顿 / 运镜改动句数，
+      // 外加失败批次告警（部分幕没校正成功时必须让用户看见）。
+      const ttsTextChanged = counts.tts_text ?? 0;
+      const pauseChanged = counts.pause_after_ms ?? 0;
+      const motionChanged = counts.motion ?? 0;
+      const timelineChanged = pauseChanged + motionChanged;
+      const failedBatches = report.failed_batches ?? 0;
+      const batchErrors = report.batch_errors ?? [];
+      setCalibrateFailures(
+        failedBatches > 0 ? { count: failedBatches, errors: batchErrors } : null
+      );
+      const writeDetail =
+        `送音文本改动 ${ttsTextChanged} 句` +
+        `，句中音效 ${sfxInserted} 个` +
+        `，停顿/运镜改动 ${timelineChanged} 句（停顿 ${pauseChanged} / 运镜 ${motionChanged}）`;
+      const failDetail =
+        failedBatches > 0
+          ? ` ⚠ 有 ${failedBatches} 幕校正失败：${batchErrors[0] ?? '（后端未给出原因）'}` +
+            (batchErrors.length > 1 ? `（另有 ${batchErrors.length - 1} 条失败原因）` : '') +
+            '，请人工复核这些幕。'
+          : '';
       const detail =
-        `校正完成：${updated} 句被调整，新增句中音效 ${sfxInserted} 个` +
-        (locked > 0 ? `，跳过人工锁定 ${locked} 处` : '');
+        `校正完成：${updated} 句被调整（${writeDetail}）` +
+        (locked > 0 ? `，跳过人工锁定 ${locked} 处` : '') +
+        (failedBatches > 0
+          ? ` ⚠ 有 ${failedBatches} 幕校正失败：${batchErrors[0] ?? '（后端未给出原因）'}`
+          : '');
       setCalibrateNotice(detail);
       // Patch v4.47c：明确「先人工复核微调，再手动进 Stage 5 配音」的工作流顺序。
       setCalibrateSummary(
-        `AI 校正已完成：${updated} 句被调整，新增句中音效 ${sfxInserted} 个` +
+        `AI 校正已完成：${updated} 句被调整（${writeDetail}` +
           (locked > 0 ? `，跳过人工锁定 ${locked} 处` : '') +
-          '。请在表格中复核微调后，再点击按钮进入 Stage 5 配音' +
-          '（情绪 / 声场 / 送音的改动要重跑 Stage 5 才生效；停顿 / 运镜 / 音效要重跑 Stage 6 时间轴）。'
+          '）。请在表格中复核微调后，再点击按钮进入 Stage 5 配音' +
+          '（情绪 / 声场 / 送音的改动要重跑 Stage 5 才生效；停顿 / 运镜 / 音效要重跑 Stage 6 时间轴）。' +
+          failDetail
       );
       if (voiceTouched) {
         // 走既有「需要重跑 S5/S6」横幅机制（pendingRerunChoice），不另起横幅体系。
@@ -4694,35 +4862,59 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const handleRerunKeepStage = useCallback(async () => {
     const stage = pendingRerunChoice?.stageId;
     const quality = pendingRerunChoice?.quality;
+    // Patch v4.53：终点阶段随横幅一起带回来（否则会把整条流水线跑掉）。
+    const toStage = pendingRerunChoice?.toStage;
     if (!stage) return;
     setPendingRerunChoice(null);
     setRerunningStage(stage);
+    // Patch v4.53：终点是 S7 时同样显示「正在出正片…/正在出草稿…」。
+    setOutRerunKind(
+      toStage === 's7_renderer' ? (quality === 'draft' ? 'draft' : 'final') : null
+    );
     try {
       // Patch v4.52：画质随横幅一起带回来。
-      await onRerunFromStage(episode.episode_id, stage, quality);
-      if (stage !== 's7_renderer') {
+      await onRerunFromStage(episode.episode_id, stage, quality, toStage);
+      // Patch v4.53：只有这一轮真的覆盖了 S6，停顿标记才可以清掉。
+      if (rerunRebuildsTimeline(stage, toStage)) {
         setNeedsTimelineRebuild(false);
       }
     } catch (err) {
       setSaveHint(err instanceof Error ? err.message : '重跑失败，请稍后重试');
     } finally {
       setRerunningStage(null);
+      setOutRerunKind(null);
     }
   }, [episode.episode_id, onRerunFromStage, pendingRerunChoice]);
 
-  /** 横幅里的「改为从 Stage 5 重跑配音（推荐）」：旧配音作废，重新合成。 */
+  /**
+   * 横幅里的「改为从 Stage 5 重跑配音（推荐）」：旧配音作废，重新合成。
+   *
+   * Patch v4.53：终点阶段沿用横幅记录的值——
+   * 原本只想跑 S6 的（toStage='s6_timeline'）变成 S5→S6；
+   * 原本要出片的（toStage='s7_renderer'）变成 S5→S6→S7。
+   */
   const handleRerunFromStage5 = useCallback(async () => {
+    const quality = pendingRerunChoice?.quality;
+    const toStage = pendingRerunChoice?.toStage;
     setPendingRerunChoice(null);
     setRerunningStage('s5_tts');
+    // Patch v4.53：S5→S7 整条跑时，S7 卡片按钮显示「正在出正片…/正在出草稿…」。
+    setOutRerunKind(
+      toStage === 's7_renderer' ? (quality === 'draft' ? 'draft' : 'final') : null
+    );
     try {
-      await onRerunFromStage(episode.episode_id, 's5_tts');
-      setNeedsTimelineRebuild(false);
+      await onRerunFromStage(episode.episode_id, 's5_tts', quality, toStage);
+      // Patch v4.53：终点是 S5 时这一轮只重跑配音，时间轴没重建，标记要留着。
+      if (rerunRebuildsTimeline('s5_tts', toStage)) {
+        setNeedsTimelineRebuild(false);
+      }
     } catch (err) {
       setSaveHint(err instanceof Error ? err.message : '重跑失败，请稍后重试');
     } finally {
       setRerunningStage(null);
+      setOutRerunKind(null);
     }
-  }, [episode.episode_id, onRerunFromStage]);
+  }, [episode.episode_id, onRerunFromStage, pendingRerunChoice]);
 
   // 有未落盘的改动时，刷新 / 关页面前提醒一次，避免草稿被静默丢掉。
   useEffect(() => {
@@ -5675,6 +5867,24 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       node: <span>{multiPanelHint}</span>,
     });
   }
+  // Patch v4.53：校正有失败批次 → 单独一条告警。
+  // 结果条最多同时显示 2 条，所以放在成功摘要**之前**，保证失败告警一定看得到。
+  if (calibrateFailures && calibrateFailures.count > 0) {
+    scriptNotices.push({
+      key: 'calibrateFailures',
+      tone: 'warn',
+      node: (
+        <span>
+          ⚠ AI 一键校正有 {calibrateFailures.count} 幕失败：
+          {calibrateFailures.errors[0] ?? '（后端未给出原因）'}
+          {calibrateFailures.errors.length > 1
+            ? `（另有 ${calibrateFailures.errors.length - 1} 条失败原因）`
+            : ''}
+          ，这些幕没有写入校正结果，请人工复核。
+        </span>
+      ),
+    });
+  }
   // Patch v4.47：AI 一键校正结果（成功提示同时出现在浮层内与这条全局结果条）。
   // 放在成功组最前面：结果条最多同时显示 2 条，校正提示是用户最需要看到的那条。
   if (calibrateSummary) {
@@ -5947,28 +6157,68 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  <button
-                    type="button"
-                    disabled={rerunningStage !== null}
-                    onClick={() => void handleStageRerunClick(st.id)}
-                    className="w-full py-1 px-2 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:border-blue-400 hover:text-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    {rerunningStage === st.id ? '正在重跑…' : '从此步重跑'}
-                  </button>
-                  {/* Patch v4.52：S7 卡片加「快速草稿 (540p)」快捷入口。
-                      走既有 handleStageRerunClick，自动落盘 / 送音改动横幅 / 停顿升级起点
-                      三道保护一视同仁，只多带一个 quality='draft'。 */}
-                  {st.id === 's7_renderer' && (
+                  {/* Patch v4.53：阶段卡片按钮语义统一。
+                      - S0~S4：沿用「从此步重跑」（不传 toStage，沿用既有 mode 逻辑）；
+                      - S5 配音：「重跑此步」——只跑 S5，不自动执行 S6/S7；
+                      - S6 时间轴字幕：「重跑此步」——只跑 S6，不自动执行 S7；
+                      - S7 合成：「生成正片 (1080p)」/「生成草稿 (540p)」——完整执行 S5→S6→S7。 */}
+                  {st.id === 's5_tts' && (
                     <button
                       type="button"
                       disabled={rerunningStage !== null}
-                      onClick={() => void handleStageRerunClick('s7_renderer', 'draft')}
-                      title="按审片草稿画质出片（540×960 · 15fps），不写入 exports/ 正式目录"
-                      className="w-full py-1 px-2 text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded hover:border-amber-400 hover:text-amber-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      onClick={() => void handleStageRerunClick('s5_tts', undefined, 's5_tts')}
+                      title="仅重新执行 Stage 5 配音（不自动执行 S6/S7）"
+                      className="w-full py-1 px-2 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:border-blue-400 hover:text-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
-                      快速草稿 (540p)
+                      {rerunningStage === 's5_tts' ? '正在重跑…' : '重跑此步'}
                     </button>
                   )}
+                  {st.id === 's6_timeline' && (
+                    <button
+                      type="button"
+                      disabled={rerunningStage !== null}
+                      onClick={() =>
+                        void handleStageRerunClick('s6_timeline', undefined, 's6_timeline')
+                      }
+                      title="仅重新执行 Stage 6 时间轴字幕（不自动执行 S7）"
+                      className="w-full py-1 px-2 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:border-blue-400 hover:text-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      {rerunningStage === 's6_timeline' ? '正在重跑…' : '重跑此步'}
+                    </button>
+                  )}
+                  {st.id === 's7_renderer' ? (
+                    <>
+                      {/* Patch v4.53：出片两个入口统一命名，且都完整执行 S5→S6→S7
+                          （起点 s5_tts / 终点 s7_renderer），先自动保存草稿并校验角色名。 */}
+                      <button
+                        type="button"
+                        disabled={rerunningStage !== null}
+                        onClick={() => void handleStageRerunClick('s5_tts', undefined, 's7_renderer')}
+                        title="自动保存草稿后完整执行 S5 配音 → S6 时间轴字幕 → S7 合成，输出 1080×1920 正式成片"
+                        className="w-full py-1 px-2 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded hover:border-emerald-400 hover:text-emerald-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {outRerunKind === 'final' ? '正在出正片…' : '生成正片 (1080p)'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={rerunningStage !== null}
+                        onClick={() => void handleStageRerunClick('s5_tts', 'draft', 's7_renderer')}
+                        title="自动保存草稿后完整执行 S5 → S6 → S7，按审片草稿画质出片（540×960 · 15fps），不写入 exports/ 正式目录"
+                        className="w-full py-1 px-2 text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded hover:border-amber-400 hover:text-amber-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {outRerunKind === 'draft' ? '正在出草稿…' : '生成草稿 (540p)'}
+                      </button>
+                    </>
+                  ) : st.id !== 's5_tts' && st.id !== 's6_timeline' ? (
+                    <button
+                      type="button"
+                      disabled={rerunningStage !== null}
+                      onClick={() => void handleStageRerunClick(st.id)}
+                      className="w-full py-1 px-2 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:border-blue-400 hover:text-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      {rerunningStage === st.id ? '正在重跑…' : '从此步重跑'}
+                    </button>
+                  ) : null}
                   {st.id !== 's0_catalog' && (
                     <button
                       type="button"
@@ -6158,8 +6408,12 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                 检测到解说稿改动会影响配音（送音文本 / 角色 / 情绪 / 音色 / 语速 / 增删句）。
               </p>
               <p className="text-amber-800/90">
-                直接从{' '}
-                {pendingRerunChoice.stageId === 's7_renderer' ? 'Stage 7' : 'Stage 6'}{' '}
+                直接从 {STAGE_NUM_CN[pendingRerunChoice.stageId]}
+                {/* Patch v4.53：终点与起点不同时把范围写清楚。 */}
+                {pendingRerunChoice.toStage &&
+                pendingRerunChoice.toStage !== pendingRerunChoice.stageId
+                  ? ` 到 ${STAGE_NUM_CN[pendingRerunChoice.toStage]}`
+                  : ''}{' '}
                 重跑会沿用旧配音，新改动不会出现在成片里。草稿已自动保存，请选择重跑起点：
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -7905,7 +8159,13 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                           <button
                             type="button"
                             onClick={() =>
-                              void onRerunFromStage(episode.episode_id, 's7_renderer', 'final')
+                              void onRerunFromStage(
+                                episode.episode_id,
+                                's7_renderer',
+                                'final',
+                                // Patch v4.53：终点显式钉在 S7（只重跑合成，不重复跑 S5/S6）。
+                                's7_renderer'
+                              )
                             }
                             title="审核无误后按正式高清 1080×1920 · 30fps 重跑这一步，成片同步至 exports/"
                             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -7916,8 +8176,13 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                           <button
                             type="button"
                             disabled={rerunningStage !== null}
-                            onClick={() => void handleStageRerunClick('s7_renderer', 'draft')}
-                            title="再出一版审片草稿（540×960 · 15fps），只用于审片，不写 exports/"
+                            onClick={() =>
+                              // Patch v4.53：S5/S6 未完成或草稿改了配音/停顿时，
+                              // 自动把起点提到 s5_tts / s6_timeline 再跑到 s7_renderer，
+                              // 避免后端因为「s6 没做」直接失败。
+                              void handleStageRerunClick(resolveDraftOutStart(), 'draft', 's7_renderer')
+                            }
+                            title="再出一版审片草稿（540×960 · 15fps），只用于审片，不写 exports/；若 S5/S6 未完成会自动补跑"
                             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-amber-700 bg-white border border-amber-300 rounded-lg hover:bg-amber-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                           >
                             {hasDraftVideo ? '再出一版草稿 (540p)' : '先出一版草稿 (540p)'}
@@ -7950,8 +8215,11 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                           <button
                             type="button"
                             disabled={rerunningStage !== null}
-                            onClick={() => void handleStageRerunClick('s7_renderer', 'draft')}
-                            title="再出一版审片草稿（540×960 · 15fps），只用于审片，不写 exports/"
+                            onClick={() =>
+                              // Patch v4.53：同「再出一版草稿」——S5/S6 未完成时自动补跑起点。
+                              void handleStageRerunClick(resolveDraftOutStart(), 'draft', 's7_renderer')
+                            }
+                            title="再出一版审片草稿（540×960 · 15fps），只用于审片，不写 exports/；若 S5/S6 未完成会自动补跑"
                             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                           >
                             重新出草稿 (540p)
