@@ -271,6 +271,7 @@ class ManifestManager:
         *,
         include_human_storyboard: bool = False,
         preserve_tts_cache: bool = False,
+        preserve_seg_cache: bool = False,
     ) -> dict[str, Any]:
         """清空 ``from_stage`` 及其之后所有阶段的产物，并把状态重置为「待执行」。
 
@@ -290,6 +291,10 @@ class ManifestManager:
         * Patch v4.16：``preserve_tts_cache=True`` 且清理到 Stage 5 时，
           ``05_audio/_cache/``（音频合成缓存）保留，Stage 5 重跑可直接复用
           没变的句子，不必重新调 TTS。默认 ``False`` 的行为完全不变。
+        * Patch v4.52：``preserve_seg_cache=True`` 且清理到 Stage 7 时，
+          ``07_out/_seg_cache/``（分段级内容寻址缓存）保留，
+          Stage 7 重跑可直接复用没变的分段，不必重新编码。
+          默认 ``False`` 的行为完全不变。
         """
         if from_stage not in STAGE_KEYS:
             raise ValueError(
@@ -366,6 +371,10 @@ class ManifestManager:
                     # Patch v4.16：Stage 5 重跑时保留音频合成缓存目录，
                     # 让「没改的句子」直接复用缓存，不必重新调 TTS。
                     _clear_dir_keeping(stage_dir, (self.TTS_CACHE_DIRNAME,))
+                elif stage == "s7_renderer" and preserve_seg_cache:
+                    # Patch v4.52：Stage 7 重跑时保留分段缓存目录，
+                    # 让「没变的分段」直接复用缓存，不必重新编码。
+                    _clear_dir_keeping(stage_dir, (SEG_CACHE_DIR_NAME,))
                 else:
                     _clear_dir(stage_dir)
                 if stage == "s7_renderer":
@@ -418,6 +427,7 @@ class ManifestManager:
         * ``07_out/_work`` 渲染工作目录；
         * ``07_out/_seg_cache`` Stage 7 分段缓存（Patch v4.51 收尾：单话目录，
           无法跨话复用，归档后无保留意义）；
+        * ``07_out/_draft`` 审片草稿（Patch v4.52：审片中间物，正式成片出齐后一并清掉）；
         * ``bible_snapshots/ep_{no:03d}.json`` 本话快照。
 
         明确不碰：``07_out/*.mp4`` 成片、本话 ``manifest.json``、
@@ -456,6 +466,21 @@ class ManifestManager:
                 out_ready = True
 
         if not out_ready and not export_paths:
+            # Patch v4.52：只有审片草稿、没有正式成片时**明确拒绝归档**——
+            # 草稿是低画质审片物，不是交付物，不能拿来顶替正式成片。
+            draft_dir = out_dir / "_draft"
+            draft_ready = (
+                draft_dir.is_dir()
+                and any(
+                    p.is_file() and p.stat().st_size > 0
+                    for p in draft_dir.glob("*.mp4")
+                )
+            )
+            if draft_ready:
+                raise FileNotFoundError(
+                    f"ep_{episode_no:03d} 没有可用正式成片（只有审片草稿），"
+                    "请先完成正式高清出片后再归档"
+                )
             raise ValueError(
                 f"ep_{episode_no:03d} 没有可用成片（07_out 与 exports 均缺失或为空），"
                 "拒绝清理过程文件"
@@ -494,10 +519,12 @@ class ManifestManager:
                     except OSError:  # pragma: no cover - 权限异常不阻断整体清理
                         pass
 
-        # 渲染工作目录（07_out/_work）、分段缓存（07_out/_seg_cache）
-        # 与本话剧情快照；成片与 manifest 不动。
+        # 渲染工作目录（07_out/_work）、分段缓存（07_out/_seg_cache）、
+        # 审片草稿（07_out/_draft）与本话剧情快照；成片与 manifest 不动。
         shutil.rmtree(out_dir / "_work", ignore_errors=True)
         shutil.rmtree(out_dir / SEG_CACHE_DIR_NAME, ignore_errors=True)
+        # Patch v4.52：草稿是审片中间物，正式成片出齐后归档一并清掉。
+        shutil.rmtree(out_dir / "_draft", ignore_errors=True)
         snapshot = (
             self.series_dir / "bible_snapshots" / f"ep_{episode_no:03d}.json"
         )

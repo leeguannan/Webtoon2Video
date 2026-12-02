@@ -31,6 +31,15 @@ export type StageStatus = 'pending' | 'running' | 'done' | 'failed';
  */
 export type RunMode = 'storyboard_prep' | 'phase1_only' | 'full_video';
 
+/**
+ * Patch v4.52：出片画质。
+ *
+ * - ``final``：正式高清（1080×1920 · 30fps），写入 ``exports/`` 正式目录；
+ * - ``draft``：审片草稿（540×960 · 15fps），只落 ``07_out/_draft/``，
+ *   **绝不写入正式 exports/**，只供人工审片用。
+ */
+export type RenderQuality = 'final' | 'draft';
+
 export interface StageProgress {
   id: StageId;
   code: string;
@@ -522,6 +531,37 @@ export interface EpisodeRenderOptions {
   outro_mode: OutroMode;
 }
 
+/**
+ * Patch v4.52：单话出片画质状态（后端 ``episode_render_status``）。
+ *
+ * 正式高清与审片草稿分开统计：草稿就绪**不代表**这一话已交付，
+ * 所以「打包导出成片」「一键清理已出片过程文件」都只认 ``final_ready``。
+ */
+export interface EpisodeRenderStatus {
+  /** 审片草稿（540×960 · 15fps）已就绪。 */
+  draft_ready: boolean;
+  /** 正式高清（1080×1920 · 30fps）已就绪（已同步至 exports/）。 */
+  final_ready: boolean;
+  /** 最近出的一版是哪一档；空串 = 还没出过片。 */
+  latest_quality: 'draft' | 'final' | '';
+  draft_info: {
+    width: number;
+    height: number;
+    fps: number;
+    size_bytes: number;
+    rendered_at: string;
+    path?: string;
+  } | null;
+  final_info: {
+    width: number;
+    height: number;
+    fps: number;
+    size_bytes: number;
+    rendered_at: string;
+    path?: string;
+  } | null;
+}
+
 export interface EpisodeItem {
   episode_no: number;
   episode_id: string;
@@ -545,7 +585,47 @@ export interface EpisodeItem {
   disk_bytes?: number;
   /** Patch v4.11：一键清理可回收字节（已归档话次为 0）。 */
   reclaimable_bytes?: number;
+  /** Patch v4.52：出片画质状态（正式高清 / 审片草稿）。 */
+  render_status?: EpisodeRenderStatus;
 }
+
+/**
+ * Patch v4.52：这一话是否已有**正式高清**成片（可交付）。
+ *
+ * 统计口径收口到这一个函数：「打包导出成片」与「一键清理已出片过程文件」
+ * 都用它，避免同一件事在两处各写一遍口径而出现偏差。
+ *
+ * 后端给了 ``render_status`` 就以它为准（只有草稿的话次不算已交付）；
+ * 后端没给（旧数据 / 接口未升级）时回退到「Stage 7 已完成」的旧口径。
+ */
+export const isFinalReady = (ep: EpisodeItem): boolean =>
+  ep.render_status?.final_ready ??
+  (ep.stages?.find((s) => s.id === 's7_renderer')?.status === 'done');
+
+/** Patch v4.52：出片画质选择的本地持久化键。 */
+export const RENDER_QUALITY_STORAGE_KEY = 'w2v.renderQuality';
+
+/** 读取本地保存的出片画质；缺省或非法值一律回落 'final'。 */
+export const readStoredRenderQuality = (): RenderQuality => {
+  try {
+    if (typeof window === 'undefined') return 'final';
+    return window.localStorage.getItem(RENDER_QUALITY_STORAGE_KEY) === 'draft'
+      ? 'draft'
+      : 'final';
+  } catch {
+    return 'final';
+  }
+};
+
+/** 写入本地保存的出片画质（隐私模式 / 配额异常时静默忽略）。 */
+export const storeRenderQuality = (quality: RenderQuality): void => {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(RENDER_QUALITY_STORAGE_KEY, quality);
+  } catch {
+    /* 忽略：存不下不影响本次会话 */
+  }
+};
 
 export interface CharacterProfile {
   name: string;

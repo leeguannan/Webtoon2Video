@@ -53,6 +53,7 @@ import type {
   OutroMode,
   PanelItem,
   PronunciationRule,
+  RenderQuality,
   ScriptBeat,
   ScriptSaveOutcome,
   SeriesTtsConfigResponse,
@@ -96,7 +97,16 @@ interface EpisodeStudioViewProps {
   seriesId: string;
   config: StudioConfig;
   rules: PronunciationRule[];
-  onRerunFromStage: (episodeId: string, stageId: StageId) => Promise<void> | void;
+  /**
+   * Patch v4.52：阶段重跑（可指定出片画质）。
+   * quality='draft' 走审片草稿（540×960 · 15fps，不写 exports/），
+   * quality='final' 或缺省走正式高清（1080×1920）。
+   */
+  onRerunFromStage: (
+    episodeId: string,
+    stageId: StageId,
+    quality?: RenderQuality
+  ) => Promise<void> | void;
   /** 按步向后级联清理（Patch v4.1 Patch 21）：清空该步及下游旧产物与完成标记。 */
   onResetFromStage?: (
     episodeId: string,
@@ -147,7 +157,15 @@ interface EpisodeStudioViewProps {
     episodeId: string,
     options: EpisodeRenderOptions
   ) => Promise<void> | void;
-  onExportEpisode: (episodeId: string, format: 'mp4' | 'ass' | 'script') => void;
+  /**
+   * Patch v4.52：导出成片（可指定画质）。
+   * quality='draft' 下载审片草稿，'final' 下载正式成片，'auto' 由后端挑最新一版。
+   */
+  onExportEpisode: (
+    episodeId: string,
+    format: 'mp4' | 'ass' | 'script',
+    quality?: RenderQuality | 'auto'
+  ) => void;
   /** Patch v4.11：一键清理过程文件（只留成片），返回是否成功。 */
   onCleanupIntermediates?: (episodeId: string) => Promise<boolean>;
   /** Patch v4.12：单句重配 TTS，rerunFromS6=true 时顺带从 S6 提交出片任务。 */
@@ -2653,8 +2671,14 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const [needsTimelineRebuild, setNeedsTimelineRebuild] = useState(false);
   /** 正在发起的重跑阶段（非空时禁用步骤条按钮，避免重复提交）。 */
   const [rerunningStage, setRerunningStage] = useState<StageId | null>(null);
-  /** 待用户裁决的重跑（草稿改了送音内容，但用户想从 S6/S7 直接跑）。 */
-  const [pendingRerunChoice, setPendingRerunChoice] = useState<StageId | null>(null);
+  /**
+   * 待用户裁决的重跑（草稿改了送音内容，但用户想从 S6/S7 直接跑）。
+   * Patch v4.52：连同出片画质一起记——草稿出片被横幅打断时也不会把画质丢掉。
+   */
+  const [pendingRerunChoice, setPendingRerunChoice] = useState<{
+    stageId: StageId;
+    quality?: RenderQuality;
+  } | null>(null);
   /** 重跑相关的内联说明（例如停顿已更新、自动升级到 S6）。 */
   const [rerunNotice, setRerunNotice] = useState('');
 
@@ -2686,6 +2710,51 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   const isVideoReady = episode.stages.find((s) => s.id === 's7_renderer')?.status === 'done';
   const epFolderName = `ep_${String(episode.episode_no).padStart(3, '0')}`;
   const localOutputPath = `workspace/${seriesId}/episodes/${epFolderName}/07_out/${episode.episode_id}.mp4`;
+
+  // ---- Patch v4.52：出片画质状态（正式高清 / 审片草稿）与真片审核台 ----
+  /** 后端给的出片状态；没有这一字段说明是旧数据，按 Stage 7 完成标记兜底。 */
+  const renderStatus = episode.render_status;
+  /** 正式高清是否就绪（可交付）。 */
+  const hasFinalVideo = renderStatus ? renderStatus.final_ready : isVideoReady;
+  /** 审片草稿是否就绪（只落在 07_out/_draft/，不是交付物）。 */
+  const hasDraftVideo = renderStatus?.draft_ready ?? false;
+  /** 最新一版的画质；'' = 还没出片。 */
+  const latestRenderQuality: RenderQuality | '' = renderStatus
+    ? renderStatus.latest_quality
+    : hasFinalVideo
+      ? 'final'
+      : '';
+  /** 真实成片试看要播哪一版。 */
+  const playableQuality: RenderQuality | 'auto' = latestRenderQuality || 'auto';
+  /** 草稿态：只有审片草稿、正式版还没出。 */
+  const isDraftStage = !hasFinalVideo || latestRenderQuality === 'draft';
+
+  /**
+   * Patch v4.52：preview Tab 的两种视图。
+   * 'real' = 真实成片试看（播后端出好的 mp4）；'sim' = 分镜实时模拟（既有模拟器）。
+   */
+  const [previewMode, setPreviewMode] = useState<'real' | 'sim'>('sim');
+  /** 用户手动切过视图后就不再自动切换（出片完成后不把用户从模拟视图抢走）。 */
+  const previewModeTouchedRef = useRef(false);
+  /**
+   * Patch v4.52：真实成片试看的缓存绕过时间戳。
+   * 只在成片版本变化时刷新，避免每次重渲染都把 <video> 重新加载一遍。
+   */
+  const [videoCacheKey, setVideoCacheKey] = useState(() => Date.now());
+
+  useEffect(() => {
+    setVideoCacheKey(Date.now());
+  }, [
+    episode.render_status?.latest_quality,
+    episode.render_status?.final_ready,
+    episode.render_status?.draft_ready,
+  ]);
+
+  // 有可播放的成片时默认进「真实成片试看」；用户手动切过就不抢。
+  useEffect(() => {
+    if (previewModeTouchedRef.current) return;
+    setPreviewMode(hasFinalVideo || hasDraftVideo ? 'real' : 'sim');
+  }, [hasFinalVideo, hasDraftVideo]);
 
   useEffect(() => {
     // 后台会定时刷新剧集数据并回填 episode.beats；只要本话还有未保存的改动
@@ -4325,7 +4394,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
    * 拆出来是为了让 Patch v4.23 的角色名确认弹窗可以在用户确认后接着跑。
    */
   const runStageRerun = useCallback(
-    async (stageId: StageId, voiceChanged: boolean) => {
+    async (stageId: StageId, voiceChanged: boolean, quality?: RenderQuality) => {
       // ③ 停顿改过却要跳过 S6 → 自动升级起点，保证新停顿进入成片。
       let targetStage = stageId;
       if (stageId === 's7_renderer' && needsTimelineRebuild) {
@@ -4336,7 +4405,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
 
       // ④ 草稿改了送音内容却要从 S6/S7 跑 → 内联横幅让用户决定。
       if (voiceChanged && (targetStage === 's6_timeline' || targetStage === 's7_renderer')) {
-        setPendingRerunChoice(targetStage);
+        // Patch v4.52：画质随横幅一起保留。
+        setPendingRerunChoice({ stageId: targetStage, quality });
         setRerunNotice('');
         return;
       }
@@ -4344,7 +4414,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
       setPendingRerunChoice(null);
       setRerunningStage(targetStage);
       try {
-        await onRerunFromStage(episode.episode_id, targetStage);
+        // Patch v4.52：画质透传给后端（正式高清 / 审片草稿）。
+        await onRerunFromStage(episode.episode_id, targetStage, quality);
         // 从 S6 或更早阶段重跑会连带重建时间轴，停顿标记可以清掉。
         if (targetStage !== 's7_renderer') {
           setNeedsTimelineRebuild(false);
@@ -4367,9 +4438,12 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
    * 3. 停顿被改过却想跳过 S6 → 自动把起点升级成 S6（0 TTS 成本），并说明原因。
    *
    * Patch v4.23：落盘前先做角色名写法的**只读**检查，有告警就弹确认框。
+   *
+   * Patch v4.52：quality 可选——'draft' 出审片草稿（540p），缺省走正式高清。
+   * 三道保护（自动落盘 / 送音改动横幅 / 停顿升级起点）在两种画质下一视同仁。
    */
   const handleStageRerunClick = useCallback(
-    async (stageId: StageId) => {
+    async (stageId: StageId, quality?: RenderQuality) => {
       if (rerunningStage) return;
 
       // ① 草稿是否影响配音（必须在自动保存之前比较：保存后两边就一致了）。
@@ -4398,7 +4472,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
             triggerFromStage5: false,
             busy: false,
             onDone: () => {
-              void runStageRerun(stageId, voiceChanged);
+              void runStageRerun(stageId, voiceChanged, quality);
             },
           });
           return;
@@ -4410,7 +4484,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
         }
       }
 
-      await runStageRerun(stageId, voiceChanged);
+      await runStageRerun(stageId, voiceChanged, quality);
     },
     [
       checkCharacters,
@@ -4618,12 +4692,14 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
 
   /** 横幅里的「仍从当前阶段重跑」：放弃重跑配音，继续用旧音频出片。 */
   const handleRerunKeepStage = useCallback(async () => {
-    const stage = pendingRerunChoice;
+    const stage = pendingRerunChoice?.stageId;
+    const quality = pendingRerunChoice?.quality;
     if (!stage) return;
     setPendingRerunChoice(null);
     setRerunningStage(stage);
     try {
-      await onRerunFromStage(episode.episode_id, stage);
+      // Patch v4.52：画质随横幅一起带回来。
+      await onRerunFromStage(episode.episode_id, stage, quality);
       if (stage !== 's7_renderer') {
         setNeedsTimelineRebuild(false);
       }
@@ -5879,6 +5955,20 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                   >
                     {rerunningStage === st.id ? '正在重跑…' : '从此步重跑'}
                   </button>
+                  {/* Patch v4.52：S7 卡片加「快速草稿 (540p)」快捷入口。
+                      走既有 handleStageRerunClick，自动落盘 / 送音改动横幅 / 停顿升级起点
+                      三道保护一视同仁，只多带一个 quality='draft'。 */}
+                  {st.id === 's7_renderer' && (
+                    <button
+                      type="button"
+                      disabled={rerunningStage !== null}
+                      onClick={() => void handleStageRerunClick('s7_renderer', 'draft')}
+                      title="按审片草稿画质出片（540×960 · 15fps），不写入 exports/ 正式目录"
+                      className="w-full py-1 px-2 text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded hover:border-amber-400 hover:text-amber-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      快速草稿 (540p)
+                    </button>
+                  )}
                   {st.id !== 's0_catalog' && (
                     <button
                       type="button"
@@ -5990,7 +6080,9 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
             <button
               type="button"
               disabled={
-                !isVideoReady ||
+                // Patch v4.52：只有正式高清成片才算已交付；只有审片草稿时不许清理
+                // （否则草稿会被当成成片，连带把它的过程文件也清掉）。
+                !hasFinalVideo ||
                 episode.status === 'running' ||
                 episode.status === 'queued' ||
                 cleanupBusy ||
@@ -6067,7 +6159,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
               </p>
               <p className="text-amber-800/90">
                 直接从{' '}
-                {pendingRerunChoice === 's7_renderer' ? 'Stage 7' : 'Stage 6'}{' '}
+                {pendingRerunChoice.stageId === 's7_renderer' ? 'Stage 7' : 'Stage 6'}{' '}
                 重跑会沿用旧配音，新改动不会出现在成片里。草稿已自动保存，请选择重跑起点：
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -6251,7 +6343,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                 },
                 { id: 'script', label: `解说与多音字审核 (${draftBeats.length})` },
                 { id: 'timeline', label: '时间轴与执行日志' },
-                { id: 'preview', label: '成片动态预览' },
+                { id: 'preview', label: '成片预览' },
               ] as const
             ).map((tab) => (
               <button
@@ -7585,10 +7677,85 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
               </div>
             )}
 
-            {/* TAB 4: Video Dynamic Previewer */}
+            {/* TAB 4: Video Dynamic Previewer —— Patch v4.52：真片审核台 */}
             {activeTab === 'preview' && (
-              <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="p-5 space-y-4">
+                {/* Patch v4.52：真实成片试看 / 分镜实时模拟 */}
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        previewModeTouchedRef.current = true;
+                        setPreviewMode('real');
+                      }}
+                      title="直接播放后端出好的 mp4（审片草稿或正式成片）"
+                      className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        previewMode === 'real'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      真实成片试看 (.mp4)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        previewModeTouchedRef.current = true;
+                        setPreviewMode('sim');
+                      }}
+                      title="按分镜与 ASS 字幕实时模拟运镜效果（不需要先出片）"
+                      className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        previewMode === 'sim'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      分镜实时模拟
+                    </button>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    {hasFinalVideo
+                      ? '正式高清 1080×1920 · 30fps 已就绪'
+                      : hasDraftVideo
+                        ? '审片草稿 540×960 · 15fps 已就绪（未写入 exports/）'
+                        : '本话尚未出片，先跑 S7 再来试看'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 <div className="lg:col-span-7 flex flex-col items-center bg-slate-900 rounded-xl p-6">
+                  {previewMode === 'real' ? (
+                    <>
+                      <div className="w-full flex items-center justify-between mb-4 text-xs text-slate-300">
+                        <span className="inline-flex items-center gap-1.5 font-medium">
+                          <Film className="w-4 h-4 text-blue-400" />
+                          真实成片试看（{playableQuality === 'draft'
+                            ? '审片草稿 540×960 · 15fps'
+                            : playableQuality === 'final'
+                              ? '正式高清 1080×1920 · 30fps'
+                              : '自动选择最新一版'}）
+                        </span>
+                        <span className="px-2.5 py-1 text-[11px] font-mono-tabular bg-slate-800 text-slate-200 rounded-md">
+                          9:16 竖屏
+                        </span>
+                      </div>
+                      {/* 真实 mp4 播放器：t= 时间戳用于绕过缓存，出片后能立刻看到新版本 */}
+                      <video
+                        controls
+                        playsInline
+                        preload="metadata"
+                        src={`/api/episodes/${episode.episode_id}/video?quality=${playableQuality}&t=${videoCacheKey}`}
+                        className="w-[280px] aspect-[9/16] object-contain bg-black rounded-xl border border-slate-700"
+                      />
+                      {!hasFinalVideo && !hasDraftVideo && (
+                        <p className="mt-3 text-[11px] text-slate-400">
+                          本话还没有成片。跑一次 S7 就能在这里试看。
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <>
                   <div className="w-full flex items-center justify-between mb-4 text-xs text-slate-300">
                     <span className="inline-flex items-center gap-1.5 font-medium">
                       <Film className="w-4 h-4 text-blue-400" />
@@ -7695,10 +7862,105 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                       </span>
                     </div>
                   </div>
+                    </>
+                  )}
                 </div>
 
                 {/* Right Side: Export & Current Beat Telemetry */}
                 <div className="lg:col-span-5 space-y-4">
+                  {/* Patch v4.52：审片交付状态（审片草稿 / 正式高清） */}
+                  <div
+                    className={`p-4 rounded-xl border space-y-3 ${
+                      isDraftStage
+                        ? 'border-amber-200 bg-amber-50/70'
+                        : 'border-emerald-200 bg-emerald-50/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                        {isDraftStage ? (
+                          <Film className="w-4 h-4 text-amber-600" />
+                        ) : (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                        )}
+                        审片交付状态
+                      </div>
+                      <span
+                        className={`text-[11px] font-mono-tabular ${
+                          isDraftStage ? 'text-amber-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {isDraftStage ? '审片草稿 · 540p' : '正式成片 · 1080p'}
+                      </span>
+                    </div>
+
+                    {isDraftStage ? (
+                      <>
+                        <p className="text-xs leading-relaxed text-amber-900">
+                          {hasDraftVideo
+                            ? '当前为低画质审片草稿（540×960 · 15fps），未写入 `exports/` 正式目录。'
+                            : '本话还没有正式成片。审片草稿（540×960 · 15fps）只落在 `07_out/_draft/`，未写入 `exports/` 正式目录。'}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onRerunFromStage(episode.episode_id, 's7_renderer', 'final')
+                            }
+                            title="审核无误后按正式高清 1080×1920 · 30fps 重跑这一步，成片同步至 exports/"
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            审核无误 · 一键正式高清出片 (1080p)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={rerunningStage !== null}
+                            onClick={() => void handleStageRerunClick('s7_renderer', 'draft')}
+                            title="再出一版审片草稿（540×960 · 15fps），只用于审片，不写 exports/"
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-amber-700 bg-white border border-amber-300 rounded-lg hover:bg-amber-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {hasDraftVideo ? '再出一版草稿 (540p)' : '先出一版草稿 (540p)'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!hasDraftVideo}
+                            onClick={() => onExportEpisode(episode.episode_id, 'mp4', 'draft')}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            下载草稿 (.mp4)
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-xs leading-relaxed text-emerald-900">
+                          正式高清成片已就绪（1080×1920 · 30fps），已同步至 `exports/`。
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onExportEpisode(episode.episode_id, 'mp4', 'final')}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            下载正式成片 (.mp4)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={rerunningStage !== null}
+                            onClick={() => void handleStageRerunClick('s7_renderer', 'draft')}
+                            title="再出一版审片草稿（540×960 · 15fps），只用于审片，不写 exports/"
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            重新出草稿 (540p)
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
                   {/* Export & Delivery Box */}
                   <div className="p-4 border border-slate-200 rounded-xl space-y-3 bg-white">
                     <div className="flex items-center justify-between">
@@ -7788,6 +8050,7 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                     系统统一锁定 9:16（1080×1920）竖屏标准以完整呈现条漫构图。成品默认保存在{' '}
                     <code className="font-mono-tabular text-slate-800">07_out/*.mp4</code>，并支持浏览器一键下载 MP4、外挂 ASS 字幕或解说文稿。
                   </div>
+                </div>
                 </div>
               </div>
             )}

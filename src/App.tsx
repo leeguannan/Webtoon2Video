@@ -30,9 +30,11 @@ import type {
   EpisodeDigest,
   EpisodeItem,
   EpisodeRenderOptions,
+  EpisodeRenderStatus,
   EpisodeResetResponse,
   PlotThread,
   PronunciationRule,
+  RenderQuality,
   RunMode,
   ScriptBeat,
   ScriptSaveOutcome,
@@ -46,6 +48,11 @@ import type {
   StudioConfig,
   VideoEncoder,
   VoiceOption,
+} from './types/studio';
+import {
+  isFinalReady,
+  readStoredRenderQuality,
+  storeRenderQuality,
 } from './types/studio';
 import { CatalogView } from './components/CatalogView';
 import { EpisodeStudioView } from './components/EpisodeStudioView';
@@ -174,6 +181,8 @@ type RawEpisode = {
   archived?: boolean;
   disk_bytes?: number;
   reclaimable_bytes?: number;
+  /** Patch v4.52：出片画质状态（正式高清 / 审片草稿）。 */
+  render_status?: EpisodeRenderStatus;
 };
 
 type RawSeries = {
@@ -337,6 +346,8 @@ function toSeriesItem(raw: RawSeries, prev?: SeriesItem): SeriesItem {
       archived: item.archived ?? false,
       disk_bytes: item.disk_bytes ?? 0,
       reclaimable_bytes: item.reclaimable_bytes ?? 0,
+      // Patch v4.52：出片画质状态（没有就是老数据，前端按 Stage 7 口径回退）。
+      render_status: item.render_status,
     };
     const old = prevEpisodes.find((ep) => ep.episode_id === next.episode_id);
     if (!old) return next;
@@ -459,6 +470,18 @@ export default function App() {
     } catch {
       /* localStorage 不可用时不影响本次会话 */
     }
+  };
+  /**
+   * Patch v4.52：出片画质（正式高清 1080p / 审片草稿 540p）。
+   * 目录页顶部的分段开关改它；批量出片与「重跑本话全流程」按它下发。
+   */
+  const [renderQuality, setRenderQuality] = useState<RenderQuality>(() =>
+    readStoredRenderQuality()
+  );
+  /** 目录页切换出片画质时上抛，顺手落盘记住。 */
+  const handleRenderQualityChange = (quality: RenderQuality) => {
+    setRenderQuality(quality);
+    storeRenderQuality(quality);
   };
   const [config, setConfig] = useState<StudioConfig | null>(null);
   const [rules, setRules] = useState<PronunciationRule[]>([]);
@@ -1081,10 +1104,13 @@ export default function App() {
             episode_no: ep.episode_no,
           })),
           mode: runMode,
+          // Patch v4.52：批量出片画质跟随目录页顶部的「出片画质」开关。
+          quality: renderQuality,
         }),
       });
       showToast(
-        `已将《${activeSeries.series_title}》${targets.length} 话加入本作品调度队列`
+        `已将《${activeSeries.series_title}》${targets.length} 话加入本作品调度队列` +
+          `（${renderQuality === 'draft' ? '审片草稿 540p' : '正式高清 1080p'}）`
       );
       void refreshSeries(activeSeries.series_id);
     } catch (err) {
@@ -1095,7 +1121,8 @@ export default function App() {
   const rerunEpisode = async (
     episodeId: string,
     fromStage: StageId,
-    mode: RunMode
+    mode: RunMode,
+    quality?: RenderQuality
   ) => {
     /* 阶段重跑同样在用户手势里解锁音频上下文：S7 跑完时（往往已经离开
        了这次点击）提示音才播，提前解锁才不会静音。 */
@@ -1103,10 +1130,17 @@ export default function App() {
     try {
       await apiFetch(`/episodes/${encodeURIComponent(episodeId)}/rerun`, {
         method: 'POST',
-        body: JSON.stringify({ from_stage: fromStage, mode }),
+        // Patch v4.52：quality 决定这一版是正式高清还是审片草稿；缺省按正式。
+        body: JSON.stringify({
+          from_stage: fromStage,
+          mode,
+          quality: quality ?? 'final',
+        }),
       });
       showToast(
-        `${episodeId} 已从 ${fromStage} 重新排队（${RUN_MODE_LABELS[mode] ?? mode}）`
+        `${episodeId} 已从 ${fromStage} 重新排队（${RUN_MODE_LABELS[mode] ?? mode}${
+          quality === 'draft' ? ' · 审片草稿 540p' : ''
+        }）`
       );
       void refreshSeries(seriesIdOf(episodeId));
     } catch (err) {
@@ -1114,7 +1148,11 @@ export default function App() {
     }
   };
 
-  const handleRerunFromStage = (episodeId: string, stageId: StageId) => {
+  const handleRerunFromStage = (
+    episodeId: string,
+    stageId: StageId,
+    quality?: RenderQuality
+  ) => {
     const idx = STAGE_ORDER.indexOf(stageId);
     // Patch v4.36：
     // - 点 S5 及之后 → 一路跑到成片；
@@ -1128,7 +1166,8 @@ export default function App() {
       mode = 'phase1_only';
     }
     // Patch v4.8：把 Promise 交回给审核台，便于它在重跑前先保存草稿 / 提示升级起点。
-    return rerunEpisode(episodeId, stageId, mode);
+    // Patch v4.52：quality 原样透传给后端（正式高清 / 审片草稿）。
+    return rerunEpisode(episodeId, stageId, mode, quality);
   };
 
   /** 按步向后级联清理：清空该步及下游的旧产物与完成标记，状态回到「待执行」。 */
@@ -1451,7 +1490,8 @@ export default function App() {
 
   const handleExportEpisode = async (
     episodeId: string,
-    format: 'mp4' | 'ass' | 'script'
+    format: 'mp4' | 'ass' | 'script',
+    quality?: RenderQuality | 'auto'
   ) => {
     const fallback =
       format === 'mp4'
@@ -1459,9 +1499,11 @@ export default function App() {
         : format === 'ass'
         ? `${episodeId}.ass`
         : `${episodeId}_script.md`;
+    // Patch v4.52：quality 决定下载正式版还是审片草稿版（auto = 后端挑最新一版）。
+    const qualityParam = quality ?? 'auto';
     try {
       await downloadFromApi(
-        `/episodes/${encodeURIComponent(episodeId)}/export?format=${format}`,
+        `/episodes/${encodeURIComponent(episodeId)}/export?format=${format}&quality=${qualityParam}`,
         fallback
       );
       showToast(`已导出 ${format.toUpperCase()}：${fallback}`);
@@ -1473,9 +1515,8 @@ export default function App() {
   const handleExportSeriesZip = async (seriesId: string) => {
     const target = seriesList.find((s) => s.series_id === seriesId);
     if (!target) return;
-    const readyEps = target.episodes.filter(
-      (e) => e.stages.find((s) => s.id === 's7_renderer')?.status === 'done'
-    );
+    // Patch v4.52：只有正式高清成片才算可交付（审片草稿不进包）。
+    const readyEps = target.episodes.filter((e) => isFinalReady(e));
     try {
       await downloadFromApi(
         `/series/${encodeURIComponent(seriesId)}/export-zip`,
@@ -2059,17 +2100,26 @@ export default function App() {
             {navView === 'studio' ? (
               <>
                 {activeEpisode &&
-                  activeEpisode.stages.find((s) => s.id === 's7_renderer')?.status ===
-                    'done' && (
+                  (activeEpisode.render_status?.draft_ready ||
+                    activeEpisode.render_status?.final_ready ||
+                    activeEpisode.stages.find((s) => s.id === 's7_renderer')
+                      ?.status === 'done') && (
                     <button
                       type="button"
                       onClick={() =>
-                        void handleExportEpisode(activeEpisode.episode_id, 'mp4')
+                        void handleExportEpisode(
+                          activeEpisode.episode_id,
+                          'mp4',
+                          // Patch v4.52：正式版优先；只有草稿时交给后端 auto（会回落到草稿）。
+                          isFinalReady(activeEpisode) ? 'final' : 'auto'
+                        )
                       }
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      导出 9:16 成片
+                      {isFinalReady(activeEpisode)
+                        ? '导出 9:16 成片'
+                        : '导出审片草稿'}
                     </button>
                   )}
                 <button
@@ -2077,7 +2127,13 @@ export default function App() {
                   disabled={!activeEpisode}
                   onClick={() => {
                     if (!activeEpisode) return;
-                    void rerunEpisode(activeEpisode.episode_id, 's1_crawler', 'full_video');
+                    void rerunEpisode(
+                      activeEpisode.episode_id,
+                      's1_crawler',
+                      'full_video',
+                      // Patch v4.52：全流程重跑沿用当前出片画质开关。
+                      renderQuality
+                    );
                   }}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                 >
@@ -2121,6 +2177,9 @@ export default function App() {
               onToggleEpisode={handleToggleEpisode}
               onApplyRangeSelection={handleApplyRangeSelection}
               onStartBatch={handleStartBatch}
+              onRerunFromStage={handleRerunFromStage}
+              renderQuality={renderQuality}
+              onChangeRenderQuality={handleRenderQualityChange}
               onOpenEpisode={(epId) => {
                 setActiveEpisodeId(epId);
                 setNavView('studio');

@@ -306,6 +306,7 @@ class JobRunner:
         *,
         from_stage: str = "s1_crawler",
         mode: str = "phase1_only",
+        quality: str = "final",
     ) -> dict[str, Any]:
         """提交一话的重跑任务（后台执行）。"""
         if from_stage not in STAGE_IDS:
@@ -317,11 +318,18 @@ class JobRunner:
         state.error = ""
         state.finished_at = 0.0
         state.stages = {}
-        self._log(state, f"[调度器] 已入队：{from_stage} 起，模式 {mode}")
+        quality_label = "审片草稿" if quality == "draft" else "正式高清"
+        self._log(state, f"[调度器] 已入队：{from_stage} 起，模式 {mode}，出片画质 {quality_label}")
         self._publish_state(state)
 
         task = asyncio.create_task(
-            self._run_episode(series_id, episode_no, from_stage=from_stage, mode=mode)
+            self._run_episode(
+                series_id,
+                episode_no,
+                from_stage=from_stage,
+                mode=mode,
+                quality=quality,
+            )
         )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -338,6 +346,7 @@ class JobRunner:
         items: list[dict[str, Any]],
         *,
         mode: str = "phase1_only",
+        quality: str = "final",
     ) -> list[dict[str, Any]]:
         """按作品分组下发批量任务（跨作品并发，同作品内部保持入队顺序）。"""
         grouped: dict[str, list[int]] = {}
@@ -359,6 +368,7 @@ class JobRunner:
                         episode_no,
                         from_stage=from_stages[series_id],
                         mode=modes[series_id],
+                        quality=quality,
                     )
                 )
         return submitted
@@ -378,6 +388,7 @@ class JobRunner:
         *,
         from_stage: str,
         mode: str,
+        quality: str = "final",
     ) -> None:
         state = self.state_of(series_id, episode_no)
         state.status = "running"
@@ -454,6 +465,9 @@ class JobRunner:
                     # Patch v4.16：后台重跑保留 Stage 5 音频合成缓存，
                     # 没改的句子直接复用缓存音频，不必重新调 TTS。
                     preserve_tts_cache=True,
+                    # Patch v4.52：后台重跑保留 Stage 7 分段缓存，
+                    # 没变的分段直接复用，不必重新编码。
+                    preserve_seg_cache=True,
                 )
                 self._log(state, f"[清理重置] 已清空 {reset_stage} 及下游的旧产物")
             except Exception as exc:  # noqa: BLE001 - 清理失败不应阻断重跑
@@ -478,6 +492,7 @@ class JobRunner:
                     script_model=script_model,
                     story_model=story_model,
                     series_title=catalog.series_title,
+                    quality=quality,
                 )
                 if stage == "s3_vision" and mode == "storyboard_prep":
                     # Patch v4.36：S3 跑完立刻做语义切幕（Stage 3b），
@@ -521,6 +536,7 @@ class JobRunner:
         script_model: str,
         story_model: str,
         series_title: str,
+        quality: str = "final",
     ) -> None:
         state.current_stage = stage
         state.stages[stage] = {"status": "running", "started_at": time.time()}
@@ -586,6 +602,7 @@ class JobRunner:
                     fps=self.config.video.fps,
                 )
             elif stage == "s7_renderer":
+                # Patch v4.52：出片画质（final = 正式高清；draft = 540×960 审片草稿）。
                 await asyncio.to_thread(
                     s7_renderer.render_episode,
                     series_dir,
@@ -594,6 +611,7 @@ class JobRunner:
                     ffmpeg_bin=self.config.render.ffmpeg_bin,
                     config=self.config,
                     title=series_title,
+                    quality="draft" if quality == "draft" else "final",
                 )
             else:  # pragma: no cover - STAGE_IDS 已穷举
                 raise JobError(f"未知阶段：{stage}")
@@ -613,11 +631,19 @@ class JobRunner:
             raise
 
         elapsed = round(time.time() - started, 3)
-        state.stages[stage] = {
+        stage_state: dict[str, Any] = {
             "status": "done",
             "duration_sec": elapsed,
             "finished_at": time.time(),
         }
+        if stage == "s7_renderer":
+            # Patch v4.52：出片画质摘要（审片草稿 / 正式高清）。
+            stage_state["summary"] = (
+                "审片草稿 540×960·15fps"
+                if quality == "draft"
+                else "正式高清 1080×1920·30fps"
+            )
+        state.stages[stage] = stage_state
         try:
             manifest.mark_done(
                 episode.episode_no, stage, artifact=self._stage_artifact(stage, series_dir, episode)

@@ -32,6 +32,8 @@ import binascii
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -413,11 +415,131 @@ class MemoryUpdateRequest(BaseModel):
     sync_snapshots: bool = True
 
 
+def _probe_video_geometry(path: Path) -> dict[str, Any]:
+    """探测成片的分辨率与帧率（Patch v4.52）。
+
+    ``render_meta.json`` 缺失的历史成片需要现场兜底；ffprobe 不可用或
+    文件不是合法视频时返回空字典（调用方按 0 处理）。
+    """
+    if not path.is_file() or shutil.which("ffprobe") is None:
+        return {}
+    try:
+        completed = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height,r_frame_rate",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if completed.returncode != 0:
+            return {}
+        streams = (json.loads(completed.stdout or "{}") or {}).get("streams") or []
+        if not streams:
+            return {}
+        stream = streams[0]
+        rate = str(stream.get("r_frame_rate") or "")
+        fps = 0.0
+        if "/" in rate:
+            num, _, den = rate.partition("/")
+            try:
+                fps = float(num) / float(den or 1)
+            except ValueError:
+                fps = 0.0
+        return {
+            "width": int(stream.get("width") or 0),
+            "height": int(stream.get("height") or 0),
+            "fps": round(fps, 3),
+        }
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _resolve_export_mp4(
+    episode_dir: Path,
+    episode_id: str,
+    episode_no: int,
+    render_status: dict[str, Any],
+    quality: str,
+) -> tuple[Path, str]:
+    """定位要下载的 mp4，返回 ``(路径, 下载文件名)``。
+
+    Patch v4.52：``quality`` 三档——
+
+    * ``final``：严格要求正式高清成片（``07_out/*.mp4`` 或 ``exports/EP*_*.mp4``）；
+    * ``draft``：只认审片草稿（``07_out/_draft/*.mp4``）；
+    * ``auto``（默认）：优先正式版；没有正式版但有草稿时返回草稿版，
+      并把下载文件名改成 ``ep_XXX_draft.mp4``——避免下载到正式名却是草稿。
+    """
+    out_dir = episode_dir / "07_out"
+    final_path: Path | None = None
+    draft_path: Path | None = None
+    if out_dir.is_dir():
+        finals = sorted(
+            p for p in out_dir.glob("*.mp4") if p.is_file() and p.stat().st_size > 0
+        )
+        if finals:
+            final_path = finals[0]
+        draft_dir = out_dir / "_draft"
+        drafts = (
+            sorted(
+                p
+                for p in draft_dir.glob("*.mp4")
+                if p.is_file() and p.stat().st_size > 0
+            )
+            if draft_dir.is_dir()
+            else []
+        )
+        if drafts:
+            draft_path = drafts[0]
+    if final_path is None:
+        series_dir = episode_dir.parent.parent
+        exports_dir = series_dir / "exports"
+        if exports_dir.is_dir():
+            exports = sorted(
+                p
+                for p in exports_dir.glob(f"EP{episode_no:03d}_*.mp4")
+                if p.is_file() and p.stat().st_size > 0
+            )
+            if exports:
+                final_path = exports[0]
+
+    if quality == "draft":
+        target = draft_path
+        filename = f"ep_{episode_no:03d}_draft.mp4"
+    elif quality == "final":
+        target = final_path
+        filename = f"ep_{episode_no:03d}.mp4"
+    else:
+        target = final_path or draft_path
+        filename = (
+            f"ep_{episode_no:03d}.mp4"
+            if final_path is not None
+            else f"ep_{episode_no:03d}_draft.mp4"
+        )
+    if target is None:
+        # 没有任何可下载的成片：返回一个必然不存在的路径，交由上层返回 404。
+        return out_dir / f"__missing_{episode_id}.mp4", filename
+    return target, filename
+
+
 class JobBatchRequest(BaseModel):
     """``POST /api/jobs/batch`` 请求体。"""
 
     items: list[dict[str, Any]] = Field(default_factory=list)
     mode: str = "phase1_only"
+    #: Patch v4.52：出片画质（final = 正式高清；draft = 540×960 审片草稿）。
+    quality: Literal["final", "draft"] = "final"
 
 
 class RerunRequest(BaseModel):
@@ -425,6 +547,8 @@ class RerunRequest(BaseModel):
 
     from_stage: str = "s1_crawler"
     mode: str = "phase1_only"
+    #: Patch v4.52：出片画质（final = 正式高清；draft = 540×960 审片草稿）。
+    quality: Literal["final", "draft"] = "final"
 
 
 class EpisodeResetRequest(BaseModel):
@@ -456,6 +580,8 @@ class ScriptUpdateRequest(BaseModel):
     beats: list[dict[str, Any]] = Field(default_factory=list)
     from_stage: str | None = None
     mode: str = "full_video"
+    #: Patch v4.52：保存后重跑出片的画质（final = 正式高清；draft = 审片草稿）。
+    quality: Literal["final", "draft"] = "final"
     #: Patch v4.23：人工保存**默认不**强制恢复角色名（用户改的写法原样落盘）；
     #: 只有显式打开这个开关才按规范名归一。
     auto_unify_characters: bool = False
@@ -1999,6 +2125,10 @@ class WorkspaceView:
             "panels": panels,
             "beats": beats,
             "render_options": load_episode_render_options(episode_dir).model_dump(),
+            # Patch v4.52：正式高清 / 审片草稿的出片状态（前端据此显示徽章与按钮）。
+            "render_status": self.episode_render_status(
+                series_id, episode_no, episode_dir
+            ),
             "logs": logs,
         }
 
@@ -2052,7 +2182,10 @@ class WorkspaceView:
                     status = str(runtime.get("status") or status)
                     if runtime.get("duration_sec") is not None:
                         duration = float(runtime["duration_sec"])
-                    if status == "done" and not summary:
+                    if runtime.get("summary"):
+                        # Patch v4.52：S7 的出片画质摘要（审片草稿 / 正式高清）。
+                        summary = str(runtime["summary"])
+                    elif status == "done" and not summary:
                         summary = f"{definition['label']}已完成"
             item: dict[str, Any] = {
                 "id": stage_id,
@@ -2110,6 +2243,99 @@ class WorkspaceView:
                 return exports[0]
         return None
 
+    def episode_render_status(
+        self, series_id: str, episode_no: int, episode_dir: Path | None = None
+    ) -> dict[str, Any]:
+        """返回本话的出片画质状态（Patch v4.52）。
+
+        正式高清（``07_out/{ep}.mp4`` 或 ``exports/EP{no}_*.mp4``）与
+        审片草稿（``07_out/_draft/{ep}_draft.mp4``）分开统计，
+        前端据此决定显示「正式成片」还是「审片草稿」徽章与按钮。
+        """
+        base = episode_dir or self.episode_dir(series_id, episode_no)
+        out_dir = base / "07_out"
+        meta_path = out_dir / "render_meta.json"
+        meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, ValueError):
+                meta = {}
+
+        final_path = out_dir / f"ep_{episode_no:03d}.mp4"
+        if not final_path.is_file():
+            final_path = out_dir / f"{base.name}.mp4"
+        # 兼容非标准命名的历史成片：07_out 下任意非空 mp4（_draft 在子目录，不会被匹配）。
+        if not final_path.is_file() and out_dir.is_dir():
+            candidates = sorted(
+                p for p in out_dir.glob("*.mp4") if p.is_file() and p.stat().st_size > 0
+            )
+            if candidates:
+                final_path = candidates[0]
+        exports_dir = self.registry.series_dir(series_id) / "exports"
+        export_candidates = (
+            sorted(
+                p
+                for p in exports_dir.glob(f"EP{episode_no:03d}_*.mp4")
+                if p.is_file() and p.stat().st_size > 0
+            )
+            if exports_dir.is_dir()
+            else []
+        )
+        final_ready = (final_path.is_file() and final_path.stat().st_size > 0) or bool(
+            export_candidates
+        )
+
+        draft_path = out_dir / "_draft" / f"{final_path.stem}_draft.mp4"
+        if not draft_path.is_file():
+            draft_dir = out_dir / "_draft"
+            draft_candidates = (
+                sorted(
+                    p
+                    for p in draft_dir.glob("*.mp4")
+                    if p.is_file() and p.stat().st_size > 0
+                )
+                if draft_dir.is_dir()
+                else []
+            )
+            draft_path = draft_candidates[0] if draft_candidates else draft_path
+        draft_ready = draft_path.is_file() and draft_path.stat().st_size > 0
+
+        latest_quality = str(meta.get("latest_quality") or "")
+        if latest_quality not in ("draft", "final"):
+            if draft_ready and final_ready:
+                latest_quality = "final"
+            elif draft_ready:
+                latest_quality = "draft"
+            elif final_ready:
+                latest_quality = "final"
+
+        def _info(payload: Any, path: Path) -> dict[str, Any] | None:
+            info = dict(payload) if isinstance(payload, dict) else {}
+            info.setdefault("width", 0)
+            info.setdefault("height", 0)
+            info.setdefault("fps", 0)
+            info.setdefault("size_bytes", path.stat().st_size if path.is_file() else 0)
+            info.setdefault("rendered_at", "")
+            if not info.get("width") or not info.get("height"):
+                # 历史成片没有 render_meta.json：现场探测一次分辨率与帧率。
+                geometry = _probe_video_geometry(path)
+                info["width"] = int(geometry.get("width") or 0)
+                info["height"] = int(geometry.get("height") or 0)
+                info["fps"] = int(geometry.get("fps") or 0)
+            info["path"] = str(path)
+            return info
+
+        return {
+            "draft_ready": draft_ready,
+            "final_ready": final_ready,
+            "latest_quality": latest_quality,
+            "draft_info": _info(meta.get("draft"), draft_path) if draft_ready else None,
+            "final_info": _info(meta.get("final"), final_path) if final_ready else None,
+        }
+
     def episode_disk_metrics(
         self, series_id: str, episode_no: int
     ) -> tuple[int, int]:
@@ -2123,6 +2349,9 @@ class WorkspaceView:
         Patch v4.51 收尾：``07_out/_seg_cache``（Stage 7 分段级增量缓存）
         位于单话目录、无法跨话复用，归档时与 ``_work`` 一并删除，因此
         **计入可回收字节**，与前后端口径一致。
+
+        Patch v4.52：``07_out/_draft``（审片草稿）同样在归档时一并删除，
+        因此也计入可回收字节。
         """
         episode_dir = self.episode_dir(series_id, episode_no)
         disk_bytes = dir_size(episode_dir)
@@ -2131,6 +2360,7 @@ class WorkspaceView:
             reclaimable += dir_size(episode_dir / dirname)
         reclaimable += dir_size(episode_dir / "07_out" / "_work")
         reclaimable += dir_size(episode_dir / "07_out" / SEG_CACHE_DIR_NAME)
+        reclaimable += dir_size(episode_dir / "07_out" / "_draft")
         snapshot = (
             self.registry.series_dir(series_id)
             / "bible_snapshots"
@@ -3368,7 +3598,9 @@ def create_app(
                 raise HTTPException(
                     status_code=400, detail="任务项需要 series_id 与 episode_no"
                 )
-        jobs = await job_runner.submit_batch(payload.items, mode=payload.mode)
+        jobs = await job_runner.submit_batch(
+            payload.items, mode=payload.mode, quality=payload.quality
+        )
         return {"jobs": jobs}
 
     @app.post("/api/episodes/{episode_id}/rerun")
@@ -3388,6 +3620,7 @@ def create_app(
                 episode_no,
                 from_stage=payload.from_stage,
                 mode=payload.mode,
+                quality=payload.quality,
             )
         except JobError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3452,6 +3685,9 @@ def create_app(
             )
         try:
             summary = manager.archive_episode_keep_video(episode_no)
+        except FileNotFoundError as exc:
+            # Patch v4.52：只有审片草稿、没有正式成片 → 明确拒绝归档。
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -3486,8 +3722,8 @@ def create_app(
                 continue
             try:
                 summary = manager.archive_episode_keep_video(episode.episode_no)
-            except ValueError:
-                # 没有成片的话次直接跳过，不阻断整批清理。
+            except (ValueError, FileNotFoundError):
+                # 没有成片（含只有审片草稿）的话次直接跳过，不阻断整批清理。
                 skipped_episode_ids.append(episode_id)
                 continue
             cleaned_count += 1
@@ -3591,6 +3827,7 @@ def create_app(
                 episode_no,
                 from_stage=payload.from_stage,
                 mode=payload.mode,
+                quality=payload.quality,
             )
             result["job"] = job
         return result
@@ -4757,28 +4994,106 @@ def create_app(
     # ------------------------------------------------------------------
     # 导出
     # ------------------------------------------------------------------
+    @app.get("/api/episodes/{episode_id}/video")
+    async def episode_video(
+        episode_id: str,
+        quality: Literal["auto", "draft", "final"] = Query("auto"),
+    ):
+        """内联播放成片（Patch v4.52）。
+
+        ``auto``：优先 ``render_status.latest_quality`` 指向的那一版，
+        两版都在时取修改时间较新的；``draft`` / ``final``：严格指定那一版。
+
+        返回 ``FileResponse``（**不带 attachment**），浏览器 ``<video>`` 可直接
+        播放并支持 Range 拖动进度条。
+        """
+        located = view.find_episode(episode_id)
+        if located is None:
+            raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
+        series_id, episode_no = located
+        episode_dir = view.episode_dir(series_id, episode_no)
+        status = view.episode_render_status(series_id, episode_no, episode_dir)
+        out_dir = episode_dir / "07_out"
+        final_path: Path | None = None
+        draft_path: Path | None = None
+        if out_dir.is_dir():
+            finals = sorted(
+                p for p in out_dir.glob("*.mp4") if p.is_file() and p.stat().st_size > 0
+            )
+            if finals:
+                final_path = finals[0]
+            draft_dir = out_dir / "_draft"
+            drafts = (
+                sorted(
+                    p
+                    for p in draft_dir.glob("*.mp4")
+                    if p.is_file() and p.stat().st_size > 0
+                )
+                if draft_dir.is_dir()
+                else []
+            )
+            if drafts:
+                draft_path = drafts[0]
+        exports_dir = view.registry.series_dir(series_id) / "exports"
+        if final_path is None and exports_dir.is_dir():
+            exports = sorted(
+                p
+                for p in exports_dir.glob(f"EP{episode_no:03d}_*.mp4")
+                if p.is_file() and p.stat().st_size > 0
+            )
+            if exports:
+                final_path = exports[0]
+
+        if quality == "draft":
+            target = draft_path
+        elif quality == "final":
+            target = final_path
+        else:
+            latest = str(status.get("latest_quality") or "")
+            if latest == "draft" and draft_path is not None:
+                target = draft_path
+            elif latest == "final" and final_path is not None:
+                target = final_path
+            elif draft_path is not None and final_path is None:
+                target = draft_path
+            else:
+                target = final_path or draft_path
+        if target is None or not target.is_file():
+            raise HTTPException(status_code=404, detail="尚未生成可播放的成片")
+        return FileResponse(target, media_type="video/mp4")
+
     @app.get("/api/episodes/{episode_id}/export")
-    async def export_episode(episode_id: str, format: str = Query("mp4")):
+    async def export_episode(
+        episode_id: str,
+        format: str = Query("mp4"),
+        quality: Literal["auto", "draft", "final"] = Query("auto"),
+    ):
         located = view.find_episode(episode_id)
         if located is None:
             raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
         series_id, episode_no = located
         episode_dir = view.episode_dir(series_id, episode_no)
         if format == "mp4":
-            path = episode_dir / "07_out" / f"{episode_id}.mp4"
+            # Patch v4.52：quality 决定下载正式版还是审片草稿版。
+            status = view.episode_render_status(series_id, episode_no, episode_dir)
+            path, filename = _resolve_export_mp4(
+                episode_dir, episode_id, episode_no, status, quality
+            )
             media_type = "video/mp4"
         elif format == "ass":
             path = episode_dir / "06_plan" / "subtitles.ass"
+            filename = path.name
             media_type = "text/x-ssa"
         elif format == "script":
             path = episode_dir / "04_script" / "script_readable.md"
+            filename = path.name
             media_type = "text/markdown; charset=utf-8"
         else:
             raise HTTPException(status_code=400, detail="format 只支持 mp4 / ass / script")
         if not path.is_file():
             raise HTTPException(status_code=404, detail=f"文件尚未生成：{path.name}")
         return FileResponse(
-            path, media_type=media_type, filename=path.name, content_disposition_type="attachment"
+            path, media_type=media_type, filename=filename, content_disposition_type="attachment"
         )
 
     @app.get("/api/series/{series_id}/export-zip")

@@ -11,14 +11,18 @@ import {
   Play,
   ArrowRight,
   AlertCircle,
+  Sparkles,
 } from 'lucide-react';
 import type {
   EpisodeItem,
   EpisodeRenderOptions,
   OutroMode,
+  RenderQuality,
   RunMode,
   SeriesItem,
+  StageId,
 } from '../types/studio';
+import { isFinalReady } from '../types/studio';
 import { formatMs, parseEpisodeRangeExpression } from '../utils/pronunciation';
 import { formatBytes } from '../utils/format';
 import { SeriesBrandingPanel } from './SeriesBrandingPanel';
@@ -33,11 +37,27 @@ interface CatalogViewProps {
   onApplyRangeSelection: (epNos: number[]) => void;
   onStartBatch: () => void;
   onOpenEpisode: (episodeId: string) => void;
-  onExportEpisode: (episodeId: string, format: 'mp4' | 'ass' | 'script') => void;
+  onExportEpisode: (
+    episodeId: string,
+    format: 'mp4' | 'ass' | 'script',
+    quality?: RenderQuality | 'auto'
+  ) => void;
   onExportSeriesZip: (seriesId: string) => void;
   onUpdateEpisodeRenderOptions: (episodeId: string, options: EpisodeRenderOptions) => void;
   /** Patch v4.11：作品级批量清理已出片话次的过程文件，返回是否实际清理了话次。 */
   onCleanupSeriesIntermediates?: (seriesId: string) => Promise<boolean>;
+  /**
+   * Patch v4.52：出片画质（正式高清 1080p / 审片草稿 540p）。
+   * 由 App.tsx 持有并落盘到 localStorage（key `w2v.renderQuality`）。
+   */
+  renderQuality?: RenderQuality;
+  onChangeRenderQuality?: (quality: RenderQuality) => void;
+  /** Patch v4.52：从指定阶段重跑（可指定画质），用于「转高清」快捷入口。 */
+  onRerunFromStage?: (
+    episodeId: string,
+    stageId: StageId,
+    quality?: RenderQuality
+  ) => void;
 }
 
 const OUTRO_MODE_OPTIONS: Array<{ value: OutroMode; label: string }> = [
@@ -62,6 +82,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   onExportSeriesZip,
   onUpdateEpisodeRenderOptions,
   onCleanupSeriesIntermediates,
+  renderQuality = 'final',
+  onChangeRenderQuality,
+  onRerunFromStage,
 }) => {
   const [urlInput, setUrlInput] = useState(series.list_url);
   const [rangeInput, setRangeInput] = useState('1-3');
@@ -79,14 +102,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   const selectedCount = series.episodes.filter((e) => e.selected && !e.is_locked).length;
   const doneCount = series.episodes.filter((e) => e.status === 'done').length;
-  const renderedCount = series.episodes.filter(
-    (e) => e.stages.find((s) => s.id === 's7_renderer')?.status === 'done'
-  ).length;
+  // Patch v4.52：口径收口到 isFinalReady —— 只有草稿的话次不算「已出正式片」。
+  const renderedCount = series.episodes.filter((e) => isFinalReady(e)).length;
 
-  // Patch v4.11：可一键清理的话次 = 已出片、未归档、非运行中；汇总可回收空间。
+  // Patch v4.11：可一键清理的话次 = 已出正式片、未归档、非运行中；汇总可回收空间。
+  // Patch v4.52：同样按 isFinalReady 收口，草稿不算已出片（别把审片物当成交付物清理掉）。
   const cleanableEpisodes = series.episodes.filter(
     (e) =>
-      e.stages.find((s) => s.id === 's7_renderer')?.status === 'done' &&
+      isFinalReady(e) &&
       !e.archived &&
       e.status !== 'running' &&
       e.status !== 'queued'
@@ -333,6 +356,39 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               </span>
             )}
 
+            {/* Patch v4.52：出片画质开关（正式高清 / 审片草稿） */}
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-slate-500 whitespace-nowrap shrink-0">
+                出片画质
+              </span>
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => onChangeRenderQuality?.('final')}
+                  title="正式高清 1080×1920 · 30fps，成片写入 exports/ 正式目录"
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    renderQuality === 'final'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  正式高清 1080p
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeRenderQuality?.('draft')}
+                  title="审片草稿 540×960 · 15fps，只落在 07_out/_draft/，绝不写入 exports/ 正式目录"
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    renderQuality === 'draft'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  审片草稿 540p
+                </button>
+              </div>
+            </div>
+
             <button
               type="button"
               disabled={selectedCount === 0}
@@ -483,7 +539,44 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                         </span>
                       </div>
                     </td>
-                    <td className="py-3 px-3">{renderStatusText(ep)}</td>
+                    <td className="py-3 px-3">
+                      <div className="flex flex-col items-start gap-1">
+                        {renderStatusText(ep)}
+                        {/* Patch v4.52：出片画质标签 + 「转高清」快捷入口 */}
+                        {ep.render_status &&
+                          !ep.render_status.final_ready &&
+                          ep.render_status.draft_ready && (
+                            <>
+                              <span className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 whitespace-nowrap">
+                                审片草稿 · 540p
+                              </span>
+                              {onRerunFromStage && (
+                                <button
+                                  type="button"
+                                  disabled={ep.is_locked}
+                                  onClick={() =>
+                                    onRerunFromStage(
+                                      ep.episode_id,
+                                      's7_renderer',
+                                      'final'
+                                    )
+                                  }
+                                  title="审核无误后按正式高清 1080p 重跑这一步"
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-700 disabled:text-slate-400 disabled:cursor-not-allowed whitespace-nowrap cursor-pointer"
+                                >
+                                  <Sparkles className="w-3 h-3" />
+                                  转高清
+                                </button>
+                              )}
+                            </>
+                          )}
+                        {ep.render_status?.final_ready && (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 whitespace-nowrap">
+                            正式成片 · 1080p
+                          </span>
+                        )}
+                      </div>
+                    </td>
                     <td className="py-3 px-3 text-right font-mono-tabular text-xs text-slate-700">
                       {ep.video_duration_ms > 0 ? formatMs(ep.video_duration_ms) : '—'}
                     </td>
@@ -516,7 +609,18 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                         {isVideoReady && (
                           <button
                             type="button"
-                            onClick={() => onExportEpisode(ep.episode_id, 'mp4')}
+                            onClick={() =>
+                              onExportEpisode(
+                                ep.episode_id,
+                                'mp4',
+                                // Patch v4.52：有正式版就下正式版，只有草稿就下草稿。
+                                isFinalReady(ep)
+                                  ? 'final'
+                                  : ep.render_status?.draft_ready
+                                  ? 'draft'
+                                  : 'auto'
+                              )
+                            }
                             className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 hover:text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
                           >
                             <Download className="w-3.5 h-3.5" />

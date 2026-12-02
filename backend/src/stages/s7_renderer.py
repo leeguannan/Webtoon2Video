@@ -40,8 +40,9 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from core.branding_render import (
     load_episode_render_options,
@@ -125,6 +126,34 @@ PAN_HOLD_SECONDS = 0.18
 #: 营造沉浸暗调，彻底消除黑/白边生硬感。
 BACKGROUND_BLUR_FILTER = "boxblur=30:4"
 BACKGROUND_EQ_FILTER = "eq=brightness=-0.38:saturation=0.75"
+
+# --------------------------------------------------------------------------
+# Patch v4.52：审片草稿（draft）极速出片档位
+# --------------------------------------------------------------------------
+#: 出片画质档位：``final`` = 正式高清 1080×1920；``draft`` = 审片草稿 540×960。
+#:
+#: **Stage 6 完全不动**：草稿复用同一份 ``timeline.json`` 与 1080×1920 字幕 PNG，
+#: 因此草稿与正式版的**时间轴、换行、音效落点 100% 一致**——审完草稿只需重跑 S7。
+RenderQuality = Literal["final", "draft"]
+
+#: 草稿成片子目录名（``07_out/_draft/``）：草稿只落在这里，绝不进 ``exports/``。
+_DRAFT_DIR_NAME = "_draft"
+#: 出片元信息文件名（``07_out/render_meta.json``）：记录 final / draft 两版的产出情况。
+_RENDER_META_FILENAME = "render_meta.json"
+#: 草稿帧率（正式版 30fps）。
+_DRAFT_FPS = 15
+#: 草稿画幅缩放系数（1080×1920 → 540×960，像素吞吐降到 1/4，再叠加帧率 1/2 = 1/8）。
+_DRAFT_SCALE = 0.5
+#: 草稿 x264 预设（``ultrafast``：审片只求快，不追求压缩率）。
+_DRAFT_VIDEO_PRESET = "ultrafast"
+#: 草稿 x264 CRF（配合 ``ultrafast``，画质够看清字幕与运镜即可）。
+_DRAFT_VIDEO_CRF = 26
+#: 草稿码率三件套（900k / 1400k / 1800k）。
+_DRAFT_VIDEO_BITRATE = "900k"
+_DRAFT_VIDEO_MAXRATE = "1400k"
+_DRAFT_VIDEO_BUFSIZE = "1800k"
+#: 草稿背景模糊（正式版 ``boxblur=30:4`` 降级为 ``boxblur=10:2``，省掉高斯模糊开销）。
+_DRAFT_BACKGROUND_BLUR_FILTER = "boxblur=10:2"
 
 #: 内部音频统一参数：sidechaincompress 要求主/侧链采样率一致，所以先统一再闪避。
 _AUDIO_RATE = 44100
@@ -640,6 +669,55 @@ def _even(value: float) -> int:
     return max(2, number)
 
 
+def _layout_geometry(
+    width: int,
+    height: int,
+    *,
+    fast_draft: bool = False,
+) -> tuple[int, int, int, int, int, int]:
+    """按画布尺寸推导版式几何。
+
+    返回 ``(safe_w, safe_h, safe_top, safe_zone_h, ss_w, ss_h)``：
+
+    * ``safe_w`` / ``safe_h``：主画面安全框（前景等比缩放进这个包围盒，不裁内容）；
+    * ``safe_top`` / ``safe_zone_h``：安全区上沿与纵向带总高（前景 overlay 的 y）；
+    * ``ss_w`` / ``ss_h``：平移运镜的**超采样画布**（滑动取景窗所在画布）。
+
+    **1080×1920 且非草稿**：严格返回现网常量
+    ``(1020, 1220, 180, 1260, 2040, 2440)``，保证既有渲染与单测逐字不变。
+
+    **其它尺寸**（含 540×960 草稿）：按 ``ratio = width / DEFAULT_WIDTH``
+    等比缩放并对齐到偶数——540×960 得到 ``(510, 610, 90, 630)``。
+
+    **草稿取消 2x 超采样**：``fast_draft=True`` 时 ``ss_w/ss_h`` 直接等于安全框，
+    取景窗与输出同尺寸。配合 :func:`_pan_axis_expressions` 里按 ``ss_w / SS_WIDTH``
+    等比缩放的 ``speed_cap``，扫镜的**视觉位移比例与 1080p 完全一致**
+    （草稿在 510 画布上移动 130px/秒 = 归一化 0.255，1080p 在 2040 画布上
+    移动 520px/秒、缩到 1020 输出后同样是 0.255）。
+    """
+    canvas_w = max(2, int(width or DEFAULT_WIDTH))
+    canvas_h = max(2, int(height or DEFAULT_HEIGHT))
+    if canvas_w == DEFAULT_WIDTH and canvas_h == DEFAULT_HEIGHT and not fast_draft:
+        return (
+            SAFE_WIDTH,
+            SAFE_BOX_HEIGHT,
+            SAFE_TOP,
+            SAFE_ZONE_HEIGHT,
+            SS_WIDTH,
+            SS_HEIGHT,
+        )
+
+    ratio = canvas_w / float(DEFAULT_WIDTH)
+    safe_w = _even(SAFE_WIDTH * ratio)
+    safe_h = _even(SAFE_BOX_HEIGHT * ratio)
+    safe_top = max(0, int(round(SAFE_TOP * ratio)))
+    safe_zone_h = _even(SAFE_ZONE_HEIGHT * ratio)
+    if fast_draft:
+        # 草稿不做 2x 超采样：取景窗即输出尺寸。
+        return (safe_w, safe_h, safe_top, safe_zone_h, safe_w, safe_h)
+    return (safe_w, safe_h, safe_top, safe_zone_h, _even(safe_w * 2), _even(safe_h * 2))
+
+
 def _effective_source_size(
     scene: TimelineScene,
     source_size: tuple[int, int] | None,
@@ -670,29 +748,34 @@ def _effective_source_size(
 def _pan_plan(
     motion: str,
     source_size: tuple[int, int] | None,
+    *,
+    safe_w: int = SAFE_WIDTH,
+    safe_h: int = SAFE_BOX_HEIGHT,
+    ss_w: int = SS_WIDTH,
+    ss_h: int = SS_HEIGHT,
 ) -> tuple[str, str | None, int | None, int | None]:
     """计算平移运镜的「等比缩放 + 透明边补齐」方案。
 
     返回 ``(scale 片段, pad 片段, 画布宽, 画布高)``；
     画布尺寸为 ``None`` 表示运行期才能确定（此时 crop 用居中表达式自适应）。
 
-    * **长竖格（纵向扫镜）**：按宽 ``2040`` 等比缩放，高度远超视窗，可全程匀速扫过；
-    * **普通宽图（横向扫镜）**：按高 ``2440`` 等比缩放，宽度必然超过 ``2040``，
+    * **长竖格（纵向扫镜）**：按宽 ``ss_w`` 等比缩放，高度远超视窗，可全程匀速扫过；
+    * **普通宽图（横向扫镜）**：按高 ``ss_h`` 等比缩放，宽度必然超过 ``ss_w``，
       可横向滑动；超窄横幅额外限制放大倍率（<= 2.2x）并补透明边，防止发糊；
     * **其余画面**：等比适配安全框后额外放大 ``1.16`` 倍，留出滑动余量。
 
-    **所有分支都统一补 ``pad``**（画布至少 ``2040×2440``）：滑动 crop 要求输入
+    **所有分支都统一补 ``pad``**（画布至少 ``ss_w×ss_h``）：滑动 crop 要求输入
     不小于取景窗，一旦比例判定与实际画面有偏差（例如运行期才知道尺寸的兜底分支），
     少了这层保护就会直接报 ``Invalid too big or non positive size`` 让整条渲染失败。
     """
     vertical = motion in ("pan_down", "pan_up")
-    fit_expr = f"min({SS_WIDTH}.0/iw,{SS_HEIGHT}.0/ih)"
+    fit_expr = f"min({ss_w}.0/iw,{ss_h}.0/ih)"
     fit_scale = (
         f"scale=w='trunc({fit_expr}*{PAN_MARGIN}*iw/2)*2'"
         f":h='trunc({fit_expr}*{PAN_MARGIN}*ih/2)*2':flags=lanczos"
     )
     fit_pad = (
-        f"pad=w='max({SS_WIDTH},iw)':h='max({SS_HEIGHT},ih)'"
+        f"pad=w='max({ss_w},iw)':h='max({ss_h},ih)'"
         f":x='(ow-iw)/2':y='(oh-ih)/2':color=black@0.0"
     )
 
@@ -705,23 +788,23 @@ def _pan_plan(
     ratio = src_w / src_h
 
     if vertical:
-        scaled_h = SS_WIDTH * src_h / src_w
-        if scaled_h > 2 * SAFE_BOX_HEIGHT * TALL_PAN_SS_MARGIN:
-            # 超长竖格：宽度铺满 2040，高度等比（必然远超 2440），纵向滑动取景。
-            return (f"scale={SS_WIDTH}:-2:flags=lanczos", fit_pad, SS_WIDTH, _even(scaled_h))
+        scaled_h = ss_w * src_h / src_w
+        if scaled_h > 2 * safe_h * TALL_PAN_SS_MARGIN:
+            # 超长竖格：宽度铺满 ss_w，高度等比（必然远超 ss_h），纵向滑动取景。
+            return (f"scale={ss_w}:-2:flags=lanczos", fit_pad, ss_w, _even(scaled_h))
         return (fit_scale, fit_pad, None, None)
 
-    if ratio > SAFE_WIDTH / SAFE_BOX_HEIGHT:
+    if ratio > safe_w / safe_h:
         if ratio > PAN_BANNER_RATIO:
             # 超窄横幅：放大倍率封顶 2.2x，避免过度放大发糊；高度不足时补透明边。
             banner_scale = (
-                f"scale=w='trunc(min({SS_HEIGHT}.0/ih,{PAN_MAX_BANNER_SCALE})*iw/2)*2'"
-                f":h='trunc(min({SS_HEIGHT}.0/ih,{PAN_MAX_BANNER_SCALE})*ih/2)*2'"
+                f"scale=w='trunc(min({ss_h}.0/ih,{PAN_MAX_BANNER_SCALE})*iw/2)*2'"
+                f":h='trunc(min({ss_h}.0/ih,{PAN_MAX_BANNER_SCALE})*ih/2)*2'"
                 ":flags=lanczos"
             )
-            return (banner_scale, fit_pad, None, SS_HEIGHT)
-        # 普通宽图：按高 2440 等比放大，宽度必然 > 2040，可横向滑动。
-        return (f"scale=-2:{SS_HEIGHT}:flags=lanczos", fit_pad, None, SS_HEIGHT)
+            return (banner_scale, fit_pad, None, ss_h)
+        # 普通宽图：按高 ss_h 等比放大，宽度必然 > ss_w，可横向滑动。
+        return (f"scale=-2:{ss_h}:flags=lanczos", fit_pad, None, ss_h)
 
     return (fit_scale, fit_pad, None, None)
 
@@ -748,6 +831,8 @@ def _pan_axis_expressions(
     focus_centered: bool,
     canvas_w: int | None,
     canvas_h: int | None,
+    ss_w: int = SS_WIDTH,
+    ss_h: int = SS_HEIGHT,
 ) -> tuple[str, str]:
     """生成滑动取景窗的 ``x`` / ``y`` 位置表达式（Patch v4.30）。
 
@@ -768,8 +853,11 @@ def _pan_axis_expressions(
     """
     vertical = motion in ("pan_down", "pan_up")
     direction = 1 if motion in ("pan_down", "pan_right") else -1
-    full = f"(ih-{SS_HEIGHT})" if vertical else f"(iw-{SS_WIDTH})"
+    full = f"(ih-{ss_h})" if vertical else f"(iw-{ss_w})"
     speed_cap = PAN_MAX_SPEED_Y_SS if vertical else PAN_MAX_SPEED_X_SS
+    # Patch v4.52：超采样画布变小（草稿取消 2x 超采样）→ 舒适速度同步等比缩放，
+    # 保证扫镜的视觉位移比例与 1080p 完全一致。
+    speed_cap *= max(0.0, float(ss_w) / float(SS_WIDTH))
 
     hold = _pan_hold_frames(frames, fps)
     active_frames = max(1, int(frames) - 2 * hold)
@@ -805,10 +893,10 @@ def _pan_axis_expressions(
 
     axis_expr = f"{base}{'+' if direction > 0 else '-'}{travel}*{eased}"
     if vertical:
-        x_expr = "0" if canvas_w == SS_WIDTH else f"(iw-{SS_WIDTH})/2"
+        x_expr = "0" if canvas_w == ss_w else f"(iw-{ss_w})/2"
         return (x_expr, axis_expr)
     x_expr = axis_expr
-    y_expr = "0" if canvas_h == SS_HEIGHT else f"(ih-{SS_HEIGHT})/2"
+    y_expr = "0" if canvas_h == ss_h else f"(ih-{ss_h})/2"
     return (x_expr, y_expr)
 
 
@@ -823,6 +911,10 @@ def _pan_filter_chain(
     pan_start_ratio: float | None = None,
     pan_end_ratio: float | None = None,
     focus_centered: bool = False,
+    safe_w: int = SAFE_WIDTH,
+    safe_h: int = SAFE_BOX_HEIGHT,
+    ss_w: int = SS_WIDTH,
+    ss_h: int = SS_HEIGHT,
 ) -> str:
     """生成平移运镜（上下扫 / 左右横扫）的前景滤镜链（Patch v4.28 / v4.30）。
 
@@ -845,7 +937,14 @@ def _pan_filter_chain(
     速度封顶 + 起止定格 + Smoothstep 缓动；``pan_start_ratio`` /
     ``pan_end_ratio`` 用于接力扫镜（同格连续多句首尾相接）。
     """
-    scale, pad, canvas_w, canvas_h = _pan_plan(motion, source_size)
+    scale, pad, canvas_w, canvas_h = _pan_plan(
+        motion,
+        source_size,
+        safe_w=safe_w,
+        safe_h=safe_h,
+        ss_w=ss_w,
+        ss_h=ss_h,
+    )
     x_expr, y_expr = _pan_axis_expressions(
         motion,
         frames,
@@ -855,6 +954,8 @@ def _pan_filter_chain(
         focus_centered=focus_centered,
         canvas_w=canvas_w,
         canvas_h=canvas_h,
+        ss_w=ss_w,
+        ss_h=ss_h,
     )
 
     parts: list[str] = [
@@ -870,8 +971,8 @@ def _pan_filter_chain(
         "loop=loop=-1:size=1:start=0",
         f"trim=end_frame={frames}",
         f"setpts=N/({fps}*TB)",
-        f"crop=w={SS_WIDTH}:h={SS_HEIGHT}:x='{x_expr}':y='{y_expr}'",
-        f"scale={SAFE_WIDTH}:{SAFE_BOX_HEIGHT}:flags=lanczos",
+        f"crop=w={ss_w}:h={ss_h}:x='{x_expr}':y='{y_expr}'",
+        f"scale={safe_w}:{safe_h}:flags=lanczos",
         "setsar=1",
         f"fps={fps}",
     ]
@@ -889,6 +990,9 @@ def build_scene_filter(
     background_index: int | None = None,
     foreground_index: int | None = None,
     source_size: tuple[int, int] | None = None,
+    fast_draft: bool = False,
+    out_width: int | None = None,
+    out_height: int | None = None,
 ) -> str:
     """生成单个场景的 ``filter_complex`` 片段。
 
@@ -927,9 +1031,15 @@ def build_scene_filter(
     缩回 1020×1220**，画面零压缩、滑动无抖动；``source_size`` 缺失时退回
     「等比适配安全框 + 1.16x 余量」的表达式方案，离线单测不传也能工作。
     """
-    width = int(getattr(timeline, "width", DEFAULT_WIDTH) or DEFAULT_WIDTH)
-    height = int(getattr(timeline, "height", DEFAULT_HEIGHT) or DEFAULT_HEIGHT)
+    width = int(out_width or getattr(timeline, "width", DEFAULT_WIDTH) or DEFAULT_WIDTH)
+    height = int(out_height or getattr(timeline, "height", DEFAULT_HEIGHT) or DEFAULT_HEIGHT)
     fps = int(fps or getattr(timeline, "fps", DEFAULT_FPS) or DEFAULT_FPS)
+    # Patch v4.52：版式几何按实际输出画布推导（草稿 540×960 自动缩到 510×610）。
+    safe_w, safe_h, safe_top, safe_zone_h, ss_w, ss_h = _layout_geometry(
+        width,
+        height,
+        fast_draft=fast_draft,
+    )
     index = int(scene.scene_index)
     frames = max(1, int(round(float(scene.duration_ms) / 1000.0 * fps)))
     motion = _motion_of(scene)
@@ -978,26 +1088,30 @@ def build_scene_filter(
                 pan_end_ratio=getattr(scene, "pan_end_ratio", None),
                 # 有取景带时，围绕焦点范围居中扫，而不是一头撞到边角。
                 focus_centered=bool(crop),
+                safe_w=safe_w,
+                safe_h=safe_h,
+                ss_w=ss_w,
+                ss_h=ss_h,
             )
         )
     elif motion == "static":
         # static 不加 zoompan：直接用输入的每一帧，保证长度与场景时长一致。
         chains.append(
-            f"[{fg_label}]scale={SAFE_WIDTH}:{SAFE_BOX_HEIGHT}:force_original_aspect_ratio=decrease,setsar=1,"
-            f"format=yuva420p,pad={SAFE_WIDTH}:{SAFE_BOX_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black@0.0[f{index}]"
+            f"[{fg_label}]scale={safe_w}:{safe_h}:force_original_aspect_ratio=decrease,setsar=1,"
+            f"format=yuva420p,pad={safe_w}:{safe_h}:(ow-iw)/2:(oh-ih)/2:color=black@0.0[f{index}]"
         )
     else:
         zoom, pan_x, pan_y = _motion_expressions(motion, frames)
         chains.append(
             f"[{fg_label}]trim=end_frame=1,setpts=PTS-STARTPTS,"
-            f"scale={SAFE_WIDTH}:{SAFE_BOX_HEIGHT}:force_original_aspect_ratio=decrease,setsar=1,"
-            f"format=yuva420p,pad={SAFE_WIDTH}:{SAFE_BOX_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black@0.0,"
-            f"zoompan=z='{zoom}':x='{pan_x}':y='{pan_y}':d={frames}:s={SAFE_WIDTH}x{SAFE_BOX_HEIGHT}:fps={fps}[f{index}]"
+            f"scale={safe_w}:{safe_h}:force_original_aspect_ratio=decrease,setsar=1,"
+            f"format=yuva420p,pad={safe_w}:{safe_h}:(ow-iw)/2:(oh-ih)/2:color=black@0.0,"
+            f"zoompan=z='{zoom}':x='{pan_x}':y='{pan_y}':d={frames}:s={safe_w}x{safe_h}:fps={fps}[f{index}]"
         )
 
     # Patch v3.0-8：前景固定 1020×1220，在 y=180~1440 安全带内居中（h=1220 时 y=200、下沿 1420）。
     chains.append(
-        f"[b{index}][f{index}]overlay=x=(W-w)/2:y={SAFE_TOP}+({SAFE_ZONE_HEIGHT}-h)/2[s{index}]"
+        f"[b{index}][f{index}]overlay=x=(W-w)/2:y={safe_top}+({safe_zone_h}-h)/2[s{index}]"
     )
     return ";".join(chains)
 
@@ -1247,6 +1361,7 @@ def _build_video_encode_args(
     video_maxrate: str | None,
     video_bufsize: str | None,
     video_crf: int | None,
+    fast_draft: bool = False,
 ) -> list[str]:
     """按编码器拼装视频编码参数。
 
@@ -1261,6 +1376,9 @@ def _build_video_encode_args(
     * ``h264_nvenc``：``-c:v h264_nvenc -pix_fmt yuv420p -preset p4 -rc vbr
       -cq 19``（``-preset p4`` 是 NVENC 自己的档位，与 x264 的 preset 无关），
       有码率时追加 ``-b:v/-maxrate/-bufsize``。
+
+    **Patch v4.52（草稿档）**：``fast_draft=True`` 时 libx264 分支**去掉**
+    ``-x264-params aq-mode=3``（自适应量化在 ultrafast 下纯属浪费时间）。
     """
     name = str(encoder or _ENCODER_FALLBACK).strip() or _ENCODER_FALLBACK
 
@@ -1304,13 +1422,18 @@ def _build_video_encode_args(
         "-preset", video_preset,
     ]
     if video_bitrate:
+        args += ["-b:v", video_bitrate]
+        if not fast_draft:
+            # Patch v4.52：草稿档码率低（900k），再带 ``-minrate 2500k`` 会自相矛盾，
+            # 因此草稿只给目标码率 + 峰值码率 + 缓冲区，不给最小码率。
+            args += ["-minrate", _VIDEO_MINRATE]
         args += [
-            "-b:v", video_bitrate,
-            "-minrate", _VIDEO_MINRATE,
             "-maxrate", video_maxrate or video_bitrate,
             "-bufsize", video_bufsize or video_bitrate,
-            "-x264-params", "aq-mode=3",
         ]
+        if not fast_draft:
+            # 草稿档跳过自适应量化（ultrafast 下纯属浪费时间）。
+            args += ["-x264-params", "aq-mode=3"]
     else:
         args += ["-crf", str(video_crf if video_crf is not None else 17)]
     return args
@@ -1362,6 +1485,8 @@ def _compute_segment_hash(
     outro_duration_ms: int,
     outro_fade_in_ms: int,
     outro_fade_out_ms: int,
+    quality: str = "final",
+    fast_draft: bool = False,
 ) -> str:
     """算分段缓存键（内容寻址）。
 
@@ -1382,6 +1507,8 @@ def _compute_segment_hash(
     段内相对时间用 ``seg_begin_ms`` 作基准，所以分段切分点变了哈希也会变。
     """
     parts: list[str] = [f"v={_SEG_HASH_VERSION}"]
+    # Patch v4.52：画质档位进哈希——草稿分段缓存与正式高清分段缓存互不污染。
+    parts.append(f"quality={str(quality or 'final')}|draft={int(bool(fast_draft))}")
     parts.append(f"canvas={int(width)}x{int(height)}@{int(fps)}")
     parts.append(f"bg={int(background_blur)}/{float(background_darken)}")
     parts.append(
@@ -2419,6 +2546,7 @@ def _mix_and_master_audio(
     total_s: float,
     work_dir: Path,
     ffmpeg_bin: str = "ffmpeg",
+    fast_draft: bool = False,
 ) -> Path:
     """把三条备音轨混成**一条整片母带**，返回 ``master.wav``。
 
@@ -2437,6 +2565,11 @@ def _mix_and_master_audio(
 
     全静音 / 解析异常时**平滑降级**：直接复制 ``pre_master.wav`` 为
     ``master.wav``，绝不抛异常把整条渲染打断。
+
+    **Patch v4.52（草稿档）**：``fast_draft=True`` 时**跳过两遍 loudnorm**
+    （那是整条链路里最慢的一步），直接把 ``pre_master.wav`` 复制为
+    ``master.wav``。混音本身（人声 + 双源侧链 BGM + SFX + alimiter）照旧执行，
+    因此草稿里仍能听清真实的配音、音效与 BGM 平衡——审片要听的正是这个。
     """
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -2523,6 +2656,12 @@ def _mix_and_master_audio(
     ]
     run_ffmpeg(mix_args, ffmpeg_bin=ffmpeg_bin)
 
+    # ---- Patch v4.52：草稿档跳过两遍 loudnorm（单遍快速混音）----
+    if fast_draft:
+        print("[s7] 母带（草稿档）：跳过两遍 loudnorm，直接使用预混结果")
+        shutil.copyfile(pre_master, master_path)
+        return master_path
+
     # ---- 3. 两遍 loudnorm 母带 ----
     loudnorm_base = (
         f"loudnorm=I={_MASTER_TARGET_LUFS}:TP={_MASTER_TRUE_PEAK}:LRA={_MASTER_LRA}"
@@ -2600,6 +2739,7 @@ def _prepare_background(
     background_blur: int,
     background_darken: float,
     ffmpeg_bin: str = "ffmpeg",
+    fast_draft: bool = False,
 ) -> Path:
     """把「放大裁切 + 高斯模糊 + 暗化降饱和」的背景一次性渲染成静态图。
 
@@ -2611,10 +2751,14 @@ def _prepare_background(
     Patch v3.0-8：滤镜规格按抖音安全分区规范固定为
     ``boxblur=30:4,eq=brightness=-0.38:saturation=0.75``；
     ``background_blur`` / ``background_darken`` 参数仅为接口兼容保留，不再参与渲染。
+
+    **Patch v4.52（草稿档）**：``fast_draft=True`` 时模糊降级为 ``boxblur=10:2``，
+    背景只作氛围垫底，不必付出正式版的高斯模糊开销。
     """
+    blur_filter = _DRAFT_BACKGROUND_BLUR_FILTER if fast_draft else BACKGROUND_BLUR_FILTER
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},{BACKGROUND_BLUR_FILTER},{BACKGROUND_EQ_FILTER}"
+        f"crop={width}:{height},{blur_filter},{BACKGROUND_EQ_FILTER}"
     )
     run_ffmpeg(
         [
@@ -2634,15 +2778,30 @@ def _prepare_background(
     return out_path
 
 
-def _prepare_subtitle_png(png_path: Path, out_path: Path) -> tuple[int, int]:
+def _prepare_subtitle_png(
+    png_path: Path,
+    out_path: Path,
+    *,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+) -> tuple[int, int]:
     """把整帧字幕 PNG 裁成只含文字的最小矩形，返回它在整帧里的 ``(x, y)`` 偏移。
 
     **为什么裁**：Stage 6 产出的是整帧 1080×1920 RGBA，但实测文字只占 4.8% 面积。
     ``overlay`` 要对整帧做 alpha 混合，等于每帧白做 95% 的无用混合；
     73 条字幕串行叠加时，这项开销直接压垮渲染速度。
     裁剪后 overlay 只需混合文字那一小块。
+
+    **Patch v4.52（草稿档）**：Stage 6 只产出一套 1080×1920 字幕 PNG，
+    草稿（540×960）通过 ``scale_x`` / ``scale_y`` 把**裁剪后的文字块**等比缩放，
+    再返回缩放后的坐标——排版与字号比例与正式版 1:1 一致，
+    且草稿与正式版共用同一份时间轴（换行、落点完全相同）。
     """
     from PIL import Image
+
+    sx = float(scale_x) if scale_x else 1.0
+    sy = float(scale_y) if scale_y else 1.0
+    needs_resize = abs(sx - 1.0) > 1e-6 or abs(sy - 1.0) > 1e-6
 
     with Image.open(png_path) as image:
         rgba = image.convert("RGBA")
@@ -2652,8 +2811,13 @@ def _prepare_subtitle_png(png_path: Path, out_path: Path) -> tuple[int, int]:
             rgba.save(out_path)
             return 0, 0
         x0, y0, _x1, _y1 = bbox
-        rgba.crop(bbox).save(out_path)
-    return int(x0), int(y0)
+        cropped = rgba.crop(bbox)
+        if needs_resize:
+            new_w = max(2, int(round(cropped.width * sx)))
+            new_h = max(2, int(round(cropped.height * sy)))
+            cropped = cropped.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        cropped.save(out_path)
+    return int(round(x0 * sx)), int(round(y0 * sy))
 
 
 def _render_segment(
@@ -2697,6 +2861,8 @@ def _render_segment(
     # ---- Patch v4.51：编码器选择 + 纯视频流模式（默认 = 历史行为）----
     video_encoder: str = "libx264",
     video_only: bool = False,
+    # ---- Patch v4.52：草稿档（默认 = 历史行为）----
+    fast_draft: bool = False,
 ) -> Path:
     """渲染一个分段，输出带音轨的独立 mp4。
 
@@ -2837,6 +3003,10 @@ def _render_segment(
                 background_index=offset,
                 foreground_index=scene_count + offset,
                 source_size=_read_image_size(foregrounds[offset]),
+                # Patch v4.52：草稿档按 540×960 画布推导版式几何。
+                fast_draft=fast_draft,
+                out_width=width,
+                out_height=height,
             )
         )
     chains.append(
@@ -2977,6 +3147,7 @@ def _render_segment(
         video_maxrate=video_maxrate,
         video_bufsize=video_bufsize,
         video_crf=video_crf,
+        fast_draft=fast_draft,
     )
     if not video_only:
         args += [
@@ -3035,6 +3206,8 @@ def render_timeline(
     # ---- Patch v4.51：编码器选择 + 分段级内容寻址缓存 ----
     video_encoder: str = "auto",
     enable_segment_cache: bool = True,
+    # ---- Patch v4.52：出片画质档位（final = 1080×1920 正式；draft = 540×960 审片草稿）----
+    quality: RenderQuality = "final",
 ) -> Path:
     """按时间轴渲染成片，返回成片路径。
 
@@ -3059,12 +3232,22 @@ def render_timeline(
     Patch v4.41：``inline_sfx_gain_db`` 是句内内联音效（``[sfx:key]`` 标签，
     ``SfxEvent.source == "inline"``）专用的增益档，比 ``sfx_gain_db`` 更轻——
     内联音效落在解说正文中间，与人声同段共存，整句级音效（句首/句末）不受影响。
+
+    **Patch v4.52（草稿档）**：``quality="draft"`` 时输出降为
+    540×960 / 15fps / ultrafast / 900k，背景模糊降级、取消 2x 超采样、
+    母带跳过两遍 loudnorm——像素吞吐约为正式版的 1/8。
+    **时间轴完全不动**：``timeline.json`` 与字幕 PNG 都还是 Stage 6 的原样，
+    因此草稿与正式版的换行、音效落点 100% 一致。
     """
     episode_dir = Path(episode_dir).expanduser()
     out_path = Path(out_path).expanduser()
     work_dir = Path(work_dir).expanduser() if work_dir else out_path.parent / "_s7_work"
     work_dir.mkdir(parents=True, exist_ok=True)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # ---- Patch v4.52：画质档位 → 输出画布 / 帧率 / 编码参数 ----
+    draft_mode = str(quality or "final").strip().lower() == "draft"
+    fast_draft = draft_mode
 
     scenes = sorted(timeline.scenes or [], key=lambda s: int(s.scene_index))
     if not scenes:
@@ -3075,6 +3258,21 @@ def render_timeline(
     fps = int(timeline.fps or DEFAULT_FPS) or DEFAULT_FPS
     width = int(timeline.width or DEFAULT_WIDTH) or DEFAULT_WIDTH
     height = int(timeline.height or DEFAULT_HEIGHT) or DEFAULT_HEIGHT
+
+    # ---- Patch v4.52：草稿档输出画布 / 帧率（时间轴本身不动）----
+    # 1080×1920 → 540×960（严格 9:16 偶数宽高），30fps → 15fps。
+    # 像素吞吐降到约 1/8，字幕/音效落点与正式版完全一致。
+    out_w = _even(max(270, round(width * _DRAFT_SCALE))) if fast_draft else width
+    out_h = _even(max(480, round(height * _DRAFT_SCALE))) if fast_draft else height
+    out_fps = min(fps, _DRAFT_FPS) if fast_draft else fps
+
+    # ---- Patch v4.52：草稿档编码参数（ultrafast + 低码率）----
+    if fast_draft:
+        video_preset = _DRAFT_VIDEO_PRESET
+        video_crf = _DRAFT_VIDEO_CRF
+        video_bitrate = _DRAFT_VIDEO_BITRATE
+        video_maxrate = _DRAFT_VIDEO_MAXRATE
+        video_bufsize = _DRAFT_VIDEO_BUFSIZE
     total_ms = int(timeline.total_duration_ms or 0)
     if total_ms <= 0:
         raise RenderError(f"时间轴总时长非法：{total_ms} ms")
@@ -3133,6 +3331,7 @@ def render_timeline(
         total_s=total_s,
         work_dir=work_dir,
         ffmpeg_bin=ffmpeg_bin,
+        fast_draft=fast_draft,
     )
 
     # ---- 字幕 PNG ----
@@ -3157,20 +3356,34 @@ def render_timeline(
             _prepare_background(
                 path,
                 cached,
-                width=width,
-                height=height,
+                width=out_w,
+                height=out_h,
                 background_blur=background_blur,
                 background_darken=background_darken,
                 ffmpeg_bin=ffmpeg_bin,
+                fast_draft=fast_draft,
             )
             background_cache[path] = cached
         background_paths.append(cached)
 
     # ---- 字幕裁剪（只留文字区域，overlay 不再对整帧做 alpha 混合）----
+    # Patch v4.52：草稿档把裁剪后的文字块按 540/1080 = 0.5 等比缩放，
+    # 因此草稿与正式版的字号比例、换行、落点 100% 一致（Stage 6 只产一套 PNG）。
     subtitle_inputs: list[tuple[SubtitleLine, Path, int, int]] = []
     for line, png in subtitle_paths:
         cropped = work_dir / f"sub_{line.index:04d}.png"
-        offset_x, offset_y = _prepare_subtitle_png(png, cropped)
+        scale_x = 1.0
+        scale_y = 1.0
+        png_size = _read_image_size(png)
+        if png_size and (png_size[0] != out_w or png_size[1] != out_h):
+            scale_x = out_w / float(png_size[0])
+            scale_y = out_h / float(png_size[1])
+        offset_x, offset_y = _prepare_subtitle_png(
+            png,
+            cropped,
+            scale_x=scale_x,
+            scale_y=scale_y,
+        )
         subtitle_inputs.append((line, cropped, offset_x, offset_y))
 
     # ---- Patch v4.51：编码器选择（auto = 探测硬件编码器，失败回退 libx264）----
@@ -3241,9 +3454,9 @@ def render_timeline(
                 "voice_path": voice_path,
                 "bgm_path": bgm_norm_path,
                 "sfx_path": sfx_norm_path,
-                "fps": fps,
-                "width": width,
-                "height": height,
+                "fps": out_fps,
+                "width": out_w,
+                "height": out_h,
                 "background_blur": background_blur,
                 "background_darken": background_darken,
                 "ffmpeg_bin": ffmpeg_bin,
@@ -3264,6 +3477,8 @@ def render_timeline(
                 "seg_audio_len_ms": seg_audio_len_ms,
                 "subtitle_shift_ms": seg_cover_ms,
                 "video_encoder": encoder,
+                # Patch v4.52：草稿档版式几何与编码参数。
+                "fast_draft": fast_draft,
             }
 
             if not enable_segment_cache:
@@ -3278,9 +3493,9 @@ def render_timeline(
 
             # ---- Patch v4.51：内容寻址缓存（纯视频流分段）----
             seg_hash = _compute_segment_hash(
-                width=width,
-                height=height,
-                fps=fps,
+                width=out_w,
+                height=out_h,
+                fps=out_fps,
                 background_blur=background_blur,
                 background_darken=background_darken,
                 video_encoder=encoder,
@@ -3302,6 +3517,8 @@ def render_timeline(
                 outro_duration_ms=outro_duration_ms,
                 outro_fade_in_ms=outro_fade_in_ms,
                 outro_fade_out_ms=outro_fade_out_ms,
+                quality="draft" if draft_mode else "final",
+                fast_draft=fast_draft,
             )
             cache_file = cache_dir / f"{_SEG_CACHE_PREFIX}{seg_hash}.mp4"
             if cache_file.is_file() and cache_file.stat().st_size > 0:
@@ -3444,6 +3661,22 @@ def _series_title(series_dir: Path) -> str | None:
     return title or None
 
 
+def _scale_composed_image(src: Path, dst: Path, *, width: int, height: int) -> None:
+    """把已合成的静态图（封页 / 结尾）整图缩放到目标画布。
+
+    **Patch v4.52**：片包在标准尺寸（1080×1920）合成后再整体缩放，
+    这样草稿与正式版的排版、字号比例 1:1 一致（而不是重新按小画布排一遍版）。
+    """
+    from PIL import Image
+
+    with Image.open(src) as image:
+        resized = image.convert("RGBA").resize(
+            (max(2, int(width)), max(2, int(height))),
+            Image.Resampling.LANCZOS,
+        )
+        resized.save(dst)
+
+
 def render_episode(
     series_dir: str | Path,
     episode_no: int,
@@ -3453,11 +3686,19 @@ def render_episode(
     ffmpeg_bin: str = "ffmpeg",
     config: AppConfig | None = None,
     title: str | None = None,
+    quality: RenderQuality = "final",
 ) -> Path:
-    """渲染一话的成片，返回 ``07_out/{episode_id}.mp4`` 的路径。
+    """渲染一话的成片，返回成片路径。
 
-    流程：读 ``06_plan/timeline.json`` → 渲染 → 落 ``07_out/`` → 复制到 ``exports/``。
-    BGM 缺省时从作品级 ``series_config.yaml`` 的 ``bgm`` 字段读取。
+    ``quality="final"``（默认）：落到 ``07_out/{episode_id}.mp4``，
+    并同步一份到 ``exports/EP{话次:03d}_{安全标题}.mp4``。
+
+    **Patch v4.52（审片草稿）**：``quality="draft"`` 时落到
+    ``07_out/_draft/{episode_id}_draft.mp4``——**绝不写入正式
+    ``07_out/{episode_id}.mp4``，也绝不写入 ``exports/``**，
+    避免审片草稿被当成正式交付物（或被批量导出打包）。
+    两档共用同一份 ``06_plan/timeline.json`` 与字幕 PNG，
+    因此时间轴、换行与音效落点完全一致。
     """
     series_dir = Path(series_dir).expanduser()
     episode_dir = _episode_dir(series_dir, episode_no)
@@ -3493,7 +3734,19 @@ def render_episode(
 
     out_dir = out_dir_for(series_dir, episode_no)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{resolved_episode_id}.mp4"
+
+    # ---- Patch v4.52：画质档位决定输出路径（草稿隔离在 _draft/ 子目录）----
+    draft_mode = str(quality or "final").strip().lower() == "draft"
+    base_w = int(getattr(settings.video, "width", DEFAULT_WIDTH) or DEFAULT_WIDTH)
+    base_h = int(getattr(settings.video, "height", DEFAULT_HEIGHT) or DEFAULT_HEIGHT)
+    out_w = _even(max(270, round(base_w * _DRAFT_SCALE))) if draft_mode else base_w
+    out_h = _even(max(480, round(base_h * _DRAFT_SCALE))) if draft_mode else base_h
+    if draft_mode:
+        draft_dir = out_dir / _DRAFT_DIR_NAME
+        draft_dir.mkdir(parents=True, exist_ok=True)
+        out_path = draft_dir / f"{resolved_episode_id}_draft.mp4"
+    else:
+        out_path = out_dir / f"{resolved_episode_id}.mp4"
     work_dir = out_dir / "_work"
     # Patch v4.11：开跑前先清上轮崩溃残留的工作目录，避免旧分段/临时音轨混入本次渲染。
     shutil.rmtree(work_dir, ignore_errors=True)
@@ -3520,6 +3773,16 @@ def render_episode(
             except Exception as exc:  # noqa: BLE001 - 片包是增强项，失败只降级不阻断
                 print(f"[s7] 警告：封页渲染失败，本话跳过片头：{exc}")
                 cover_composed = None
+            # Patch v4.52：草稿档把片包整图缩放到 540×960（排版比例与正式版一致）。
+            if cover_composed is not None and draft_mode:
+                scaled_cover = work_dir / "cover_draft.png"
+                _scale_composed_image(
+                    cover_composed,
+                    scaled_cover,
+                    width=out_w,
+                    height=out_h,
+                )
+                cover_composed = scaled_cover
 
         outro_composed: Path | None = None
         if effective.outro_mode != "none" and effective.outro_image_path is not None:
@@ -3534,6 +3797,16 @@ def render_episode(
             except Exception as exc:  # noqa: BLE001 - 片包是增强项，失败只降级不阻断
                 print(f"[s7] 警告：结尾图渲染失败，本话跳过片尾：{exc}")
                 outro_composed = None
+            # Patch v4.52：草稿档把片尾整图缩放到 540×960。
+            if outro_composed is not None and draft_mode:
+                scaled_outro = work_dir / "outro_draft.png"
+                _scale_composed_image(
+                    outro_composed,
+                    scaled_outro,
+                    width=out_w,
+                    height=out_h,
+                )
+                outro_composed = scaled_outro
 
         # ---- Patch v4.7：按幕 BGM 多轨平滑混音（失败只降级，绝不阻断出片）----
         # 与 render_timeline 内部夹取口径保持一致：片包实际生效时长。
@@ -3635,14 +3908,54 @@ def render_episode(
             enable_segment_cache=bool(
                 getattr(settings.render, "enable_segment_cache", True)
             ),
+            # Patch v4.52：画质档位（draft = 540×960 审片草稿）。
+            quality="draft" if draft_mode else "final",
+        )
+
+        # ---- Patch v4.52：出片登记（render_meta.json）----
+        # 正式版与草稿版各记一段，互不覆盖；latest_quality 供前端判断当前可看哪一版。
+        meta_path = out_dir / _RENDER_META_FILENAME
+        meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+        meta.setdefault("episode_id", resolved_episode_id)
+        meta.setdefault("episode_no", int(episode_no))
+        rendered_at = datetime.now().isoformat(timespec="seconds")
+        info = {
+            "width": int(out_w),
+            "height": int(out_h),
+            "fps": int(min(int(timeline.fps or DEFAULT_FPS), _DRAFT_FPS))
+            if draft_mode
+            else int(timeline.fps or DEFAULT_FPS),
+            "size_bytes": int(out_path.stat().st_size) if out_path.is_file() else 0,
+            "rendered_at": rendered_at,
+            "duration_ms": int(timeline.total_duration_ms or 0),
+            "path": str(out_path),
+        }
+        if draft_mode:
+            meta["draft"] = info
+            meta["latest_quality"] = "draft"
+        else:
+            meta["final"] = info
+            meta["latest_quality"] = "final"
+        meta_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
         )
 
         # ---- 双份落盘：07_out/ + exports/（Patch v2.5-3：EP{话次:03d}_{安全标题}.mp4） ----
-        resolved_title = title or _series_title(series_dir) or resolved_episode_id
-        exports_dir = exports_dir_for(series_dir)
-        exports_dir.mkdir(parents=True, exist_ok=True)
-        export_path = exports_dir / f"EP{int(episode_no):03d}_{_safe_filename(resolved_title)}.mp4"
-        _link_or_copy(out_path, export_path)
+        # Patch v4.52：草稿版**不写 exports/**——审片草稿不是交付物。
+        if not draft_mode:
+            resolved_title = title or _series_title(series_dir) or resolved_episode_id
+            exports_dir = exports_dir_for(series_dir)
+            exports_dir.mkdir(parents=True, exist_ok=True)
+            export_path = exports_dir / f"EP{int(episode_no):03d}_{_safe_filename(resolved_title)}.mp4"
+            _link_or_copy(out_path, export_path)
     finally:
         # Patch v4.11：成功或异常都清 07_out/_work，杜绝工作目录残留占盘。
         shutil.rmtree(work_dir, ignore_errors=True)
