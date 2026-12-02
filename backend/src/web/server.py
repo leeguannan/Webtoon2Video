@@ -1376,6 +1376,10 @@ class ConfigUpdateRequest(BaseModel):
     calibratorModel: str | None = None
     #: Patch v4.47c：S4 出稿后是否自动跑 AI 校正（默认关，人工改完再手动触发）。
     autoCalibrateAfterS4: bool | None = None
+    #: Patch v4.51：Stage 7 视频编码器（auto / libx264 / h264_videotoolbox / h264_nvenc）。
+    videoEncoder: str | None = None
+    #: Patch v4.51：Stage 7 分段级内容寻址增量缓存开关（07_out/_seg_cache/）。
+    enableSegmentCache: bool | None = None
     #: Patch v3.3 Patch 15：Stage 4A 说书体模型（qwen4-max / qwen3.8-max …）。
     storyModel: str | None = None
     ttsModel: str | None = None
@@ -2111,6 +2115,10 @@ class WorkspaceView:
         可回收口径与 ``ManifestManager.archive_episode_keep_video`` 的删除
         范围严格一致：过程目录（含 ``03b_scenes``）、``07_out/_work``、
         本话 bible 快照；成片与 ``manifest.json`` 不算可回收。
+
+        Patch v4.51：``07_out/_seg_cache``（Stage 7 分段级增量缓存）计入
+        ``disk_bytes`` 但**不算可回收** —— 归档时保留，供后续话次复用未改动
+        的画面分段。
         """
         episode_dir = self.episode_dir(series_id, episode_no)
         disk_bytes = dir_size(episode_dir)
@@ -4840,6 +4848,12 @@ def create_app(
         if payload.autoCalibrateAfterS4 is not None:
             # Patch v4.47c：S4 出稿后自动校正开关，落在 config.yaml 根键。
             data["auto_calibrate_after_s4"] = bool(payload.autoCalibrateAfterS4)
+        if payload.videoEncoder is not None:
+            # Patch v4.51：Stage 7 编码器策略（auto = 自动探测硬件编码并回退 libx264）。
+            render["video_encoder"] = str(payload.videoEncoder).strip() or "auto"
+        if payload.enableSegmentCache is not None:
+            # Patch v4.51：分段级内容寻址增量缓存开关。
+            render["enable_segment_cache"] = bool(payload.enableSegmentCache)
         if payload.storyModel:
             # Patch v3.3 Patch 15：4A 故事模型可在 Web 端切换（留空则回退 script）。
             models["story_model"] = payload.storyModel
@@ -4966,6 +4980,9 @@ def _config_payload(config: AppConfig) -> dict[str, Any]:
         "calibratorModelOptions": list(CALIBRATOR_MODEL_OPTIONS),
         # Patch v4.47c：S4 出稿后是否自动跑 AI 校正（默认关）。
         "autoCalibrateAfterS4": config.auto_calibrate_after_s4,
+        # Patch v4.51：Stage 7 编码器策略 + 分段级增量缓存开关。
+        "videoEncoder": config.render.video_encoder,
+        "enableSegmentCache": config.render.enable_segment_cache,
         "ttsModel": config.models.tts,
         # Patch v3.4 Patch 16：TTS 模型下拉（百炼 / MiniMax / Edge）。
         "ttsModelOptions": list(TTS_MODEL_OPTIONS),

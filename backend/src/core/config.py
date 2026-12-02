@@ -155,6 +155,15 @@ class RenderConfig(_StrictModel):
     #: Patch v4.10：码率上限（maxrate）与 VBV 缓冲区大小。
     video_maxrate: str | None = "5500k"
     video_bufsize: str | None = "7000k"
+    #: Patch v4.51：视频编码器策略。
+    #:
+    #: - ``auto``：自动探测 ``h264_videotoolbox``（Apple）/ ``h264_nvenc``（NVIDIA），
+    #:   都不可用时回退 ``libx264``；
+    #: - 其余值：显式指定，硬件编码器不可用时告警并回退 ``libx264``。
+    video_encoder: Literal["auto", "libx264", "h264_videotoolbox", "h264_nvenc"] = "auto"
+    #: Patch v4.51：是否开启 Stage 7 分段级内容寻址增量缓存（``07_out/_seg_cache/``）。
+    #: 开启后只改配音 / 停顿 / BGM 时，未改动的画面分段直接复用缓存。
+    enable_segment_cache: bool = True
 
 
 class VoiceSpec(_StrictModel):
@@ -228,6 +237,11 @@ class ConcurrencyConfig(_StrictModel):
 
     series: int = 8
     stage: int = 6
+    #: Patch v4.51：Stage 4B 单话内章节 / 幕的并发拆拍上限（默认 4 路并发）。
+    #:
+    #: 配合「失败幕精准单幕局部重试」，重试时只重跑出错的那一幕，
+    #: 已通过的幕零重复请求。
+    s4_chapters: int = 4
 
 
 class AppConfig(_StrictModel):

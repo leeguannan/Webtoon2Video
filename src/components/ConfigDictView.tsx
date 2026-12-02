@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, Save, Check } from 'lucide-react';
-import type { PronunciationRule, StudioConfig, VoiceOption } from '../types/studio';
+import type { PronunciationRule, StudioConfig, VideoEncoder, VoiceOption } from '../types/studio';
 import { VoicePreviewButton, VoiceSelect, findVoiceOption, useVoicePreview } from './VoicePicker';
 
 interface ConfigDictViewProps {
@@ -101,6 +101,18 @@ const CALIBRATOR_MODEL_LABELS: Record<string, string> = {
   'qwen-plus': 'qwen-plus (高性价比)',
   'deepseek-v4.1-flash-1017': 'deepseek-v4.1-flash-1017 (百炼 · DeepSeek 高性价比)',
 };
+
+/**
+ * Patch v4.51：Stage 7 视频编码器候选（与后端 ``RenderConfig.video_encoder`` 对齐）。
+ *
+ * auto = 自动探测 h264_videotoolbox / h264_nvenc，两者都不可用时回退 libx264。
+ */
+const VIDEO_ENCODER_OPTIONS: Array<{ value: VideoEncoder; label: string }> = [
+  { value: 'auto', label: '自动（优先硬件加速，不可用时回退软编码）' },
+  { value: 'libx264', label: 'libx264（软编码，兼容性最好）' },
+  { value: 'h264_videotoolbox', label: 'h264_videotoolbox（Apple 硬件加速）' },
+  { value: 'h264_nvenc', label: 'h264_nvenc（NVIDIA 硬件加速）' },
+];
 
 export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
   config,
@@ -494,6 +506,55 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
                 className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
               />
             </div>
+          </div>
+
+          {/* Patch v4.51：Stage 7 渲染参数（config.yaml 的 render 段）。 */}
+          <div className="border-t border-slate-100 pt-4 space-y-4">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-700">渲染参数（Stage 7）</h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                写入 config.yaml 的 render 段：视频编码器与分段缓存开关
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                视频编码器 (Stage 7)
+              </label>
+              <select
+                value={draft.videoEncoder ?? 'auto'}
+                onChange={(e) =>
+                  setDraft({ ...draft, videoEncoder: e.target.value as VideoEncoder })
+                }
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              >
+                {VIDEO_ENCODER_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-slate-400 mt-1">
+                自动模式先探测 h264_videotoolbox / h264_nvenc，两者都不可用时回退 libx264 软编码
+              </p>
+            </div>
+
+            <label className="flex items-start gap-2.5 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.enableSegmentCache ?? true}
+                onChange={(e) =>
+                  setDraft({ ...draft, enableSegmentCache: e.target.checked })
+                }
+                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+              />
+              <span className="text-xs text-slate-700 leading-relaxed">
+                启用 Stage 7 分段缓存（改配音/BGM 时复用未改画面分段）
+                <span className="block text-[11px] text-slate-400 mt-0.5">
+                  缓存目录 07_out/_seg_cache/：画面没变的分段直接复用，只重渲染改动部分。
+                </span>
+              </span>
+            </label>
           </div>
         </div>
       </form>

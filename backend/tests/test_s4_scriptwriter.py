@@ -896,14 +896,18 @@ async def test_retry_feedback_is_routed_to_owning_chapter_only(tmp_path) -> None
         await s4_scriptwriter.run_stage4(
             series_dir, 2, client, model="qwen-plus", episode_id="wt_test_ep_002"
         )
-    # calls: 0=overview 1=story 2..4=第1轮三章 5..7=第2轮三章
-    assert route.call_count == 8
+    # Patch v4.51：重试范围从「全量重跑三章」收窄为「只重跑出错的那一幕」，
+    # 已通过校验的幕零重复请求（错误归因见 _map_alignment_errors_to_plans）。
+    # calls: 0=overview 1=story 2..4=第1轮三章 5=第2轮只重跑第 2 幕
+    assert route.call_count == 6
     round_two = [call.request.content.decode("utf-8") for call in route.calls[5:]]
-    chapter_one_retry, chapter_two_retry, _chapter_three_retry = round_two
-    # 章 1 的候选窗口没有 panel_011，反馈必须被过滤掉。
-    assert "把镜头拉回" not in chapter_one_retry
+    assert len(round_two) == 1
+    chapter_two_retry = round_two[0]
     # 章 2 拥有 panel_011，必须收到这条它能修的错误。
     assert "把镜头拉回" in chapter_two_retry and "panel_011" in chapter_two_retry
+    # 章 1 / 章 3 已通过校验，本轮零重复请求（请求里不该出现它们的候选分镜）。
+    assert "panel_001：" not in chapter_two_retry
+    assert "panel_022：" not in chapter_two_retry
 
 @pytest.mark.anyio
 @respx.mock

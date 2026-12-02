@@ -30,11 +30,13 @@ label**——一旦两边都是图内 label，ffmpeg 会把 label 当成 *stream
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -200,6 +202,30 @@ _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\}", re.S)
 #: 码率稳定在 3~4Mbps，清晰度提升明显，编码耗时增加有限。
 #: ``aq-mode=3`` 让 x264 按帧的宏观复杂度分配码率，暗部噪点更少。
 _VIDEO_MINRATE = "2500k"
+
+# --------------------------------------------------------------------------
+# Patch v4.51：硬件编码器探测 + 分段级内容寻址增量缓存
+# --------------------------------------------------------------------------
+#: ``auto`` 模式下的硬件编码器探测顺序（首个通过空测的即采用）。
+_ENCODER_AUTO_CANDIDATES: tuple[str, ...] = ("h264_videotoolbox", "h264_nvenc")
+#: 兜底软件编码器（任何机器都有 libx264）。
+_ENCODER_FALLBACK = "libx264"
+#: 编码器空测超时（秒）——硬件编码器驱动挂死时不能拖住整轮渲染。
+_ENCODER_PROBE_TIMEOUT_S = 5
+#: ``ffmpeg -encoders`` 列表查询超时（秒）。
+_ENCODER_LIST_TIMEOUT_S = 30
+
+#: 分段缓存目录名（相对成片所在目录，即 ``07_out/_seg_cache/``）。
+#:
+#: **为什么不能放进 ``07_out/_work``**：``render_episode`` 的 ``finally`` 会在
+#: 渲染结束时（成功或失败）整目录删掉 ``_work``，缓存放进去会被一起清掉。
+_SEG_CACHE_DIR_NAME = "_seg_cache"
+#: 分段缓存文件名前缀（``seg_v_{seg_hash}.mp4``）。
+_SEG_CACHE_PREFIX = "seg_v_"
+#: 分段缓存上限（个分段文件）；超出后按最近访问时间淘汰最久未访问的。
+_SEG_CACHE_MAX_FILES = 160
+#: 缓存键版本号：任何影响画面的实现变更都要 bump，否则旧缓存会被误复用。
+_SEG_HASH_VERSION = "s7-seg-cache-v1"
 
 #: 错误信息里保留的 stderr 末尾长度（够定位问题，又不会把整份 ffmpeg 日志塞进异常）。
 _STDERR_TAIL_CHARS = 2000
@@ -1035,6 +1061,427 @@ _MAX_SCENES_PER_SEGMENT = 4
 零字节进展而进程不死。降到 4 幕后每段滤镜输入降到 11~15 路，帧缓冲与
 解码线程减半，可在同样内存下稳定跑完全部分段（97 场景 → 25 段）。
 """
+
+
+# --------------------------------------------------------------------------
+# Patch v4.51：硬件编码器探测（自动挑选 + 失败回退）
+# --------------------------------------------------------------------------
+#: 编码器探测结果缓存：``(ffmpeg_bin, preferred) -> 实际使用的编码器名``。
+_ENCODER_CACHE: dict[tuple[str, str], str] = {}
+
+#: ``ffmpeg -encoders`` 输出缓存：``ffmpeg_bin -> 列表文本``（``None``=机制失败）。
+_ENCODER_LISTING_CACHE: dict[str, str | None] = {}
+
+
+def reset_video_encoder_cache() -> None:
+    """清空编码器探测缓存（含 ``-encoders`` 列表缓存）。
+
+    测试里把 ``_encoder_probe`` 换成假的之后必须调一次，否则会拿到上一轮
+    真实探测的结果。
+    """
+    _ENCODER_CACHE.clear()
+    _ENCODER_LISTING_CACHE.clear()
+
+
+def _ffmpeg_encoder_listing(ffmpeg_bin: str) -> str | None:
+    """``ffmpeg -encoders`` 的输出。
+
+    返回 ``None`` 表示**探测机制本身失败**（ffmpeg 不存在 / 起不来 / 超时），
+    返回空串表示 ffmpeg 跑通了但没吐出编码器列表。
+
+    **为什么不走 :func:`run_ffmpeg`**：探测是「环境能力体检」，必须问真正的
+    ffmpeg；渲染路径上的 ``run_ffmpeg`` 会被单测替换成桩实现（写占位文件），
+    走它会让渲染单测被编码器探测误伤。
+    """
+    key = str(ffmpeg_bin or "ffmpeg")
+    if key in _ENCODER_LISTING_CACHE:
+        return _ENCODER_LISTING_CACHE[key]
+    try:
+        completed = subprocess.run(
+            [key, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=_ENCODER_LIST_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        _ENCODER_LISTING_CACHE[key] = None
+        return None
+    if completed.returncode != 0:
+        _ENCODER_LISTING_CACHE[key] = None
+        return None
+    listing = completed.stdout or ""
+    _ENCODER_LISTING_CACHE[key] = listing
+    return listing
+
+
+def _encoder_is_listed(listing: str, encoder: str) -> bool:
+    """编码器名是否出现在 ``ffmpeg -encoders`` 列表里（全词匹配）。
+
+    **为什么不能直接用 ``in``**："h264" 是 "h264_videotoolbox" 的子串，
+    子串判断会把根本没装的编码器误判成可用。
+    """
+    if not listing:
+        return False
+    return re.search(rf"(?<![\w.]){re.escape(encoder)}(?![\w])", listing) is not None
+
+
+def _encoder_probe(ffmpeg_bin: str, encoder: str) -> bool | None:
+    """编码器可用性探测：先查列表，再跑 1 帧空测。
+
+    空测命令（黑场 64×64、单帧、丢进 null muxer）::
+
+        ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=black:s=64x64:d=0.05 \\
+               -frames:v 1 -c:v <encoder> -f null -
+
+    **为什么光查列表不够**：``-encoders`` 只反映编译期带上的编码器，运行时
+    驱动（CUDA / VideoToolbox）仍可能不可用；空测才能把驱动问题暴露出来。
+
+    返回值三态：``True``=可用，``False``=明确不可用，``None``=**探测机制
+    本身失败**（ffmpeg 起不来）。调用方据此区分「换编码器」与「没 ffmpeg」。
+    """
+    listing = _ffmpeg_encoder_listing(ffmpeg_bin)
+    if listing is None:
+        return None
+    if not _encoder_is_listed(listing, encoder):
+        return False
+    try:
+        completed = subprocess.run(
+            [
+                str(ffmpeg_bin),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.05",
+                "-frames:v",
+                "1",
+                "-c:v",
+                encoder,
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_ENCODER_PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0
+
+
+def detect_video_encoder(ffmpeg_bin: str = "ffmpeg", preferred: str = "auto") -> str:
+    """探测本机可用的视频编码器，返回编码器名。
+
+    * ``preferred="auto"``：依次探测 :data:`_ENCODER_AUTO_CANDIDATES`
+      （``h264_videotoolbox`` → ``h264_nvenc``），首个通过空测即采用；
+      都不通过则回退 ``libx264``。
+    * ``preferred="libx264"``：直接返回，不做探测（显式指定即最高优先级）。
+    * 显式指定其它编码器：探测通过则采用；失败则**打印一条告警**并回退
+      ``libx264``。
+
+    探测结果按 ``(ffmpeg_bin, preferred)`` 在进程内缓存，避免每话渲染都重跑
+    subprocess；测试可用 :func:`reset_video_encoder_cache` 清缓存。
+
+    **两种失败要分清**：ffmpeg 根本起不来（探测机制失败）→ 打印告警并回退
+    ``libx264``，不抛异常；ffmpeg 正常但 ``libx264`` 空测也过不去（这台机器
+    的 ffmpeg 没编 libx264）→ 抛 ``RuntimeError``，因为渲染必然失败，早点报错
+    好过渲到一半炸掉。
+    """
+    resolved_bin = str(ffmpeg_bin or "ffmpeg")
+    resolved_pref = str(preferred or "auto").strip() or "auto"
+    cache_key = (resolved_bin, resolved_pref)
+    cached = _ENCODER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    resolved = _resolve_video_encoder(resolved_bin, resolved_pref)
+    _ENCODER_CACHE[cache_key] = resolved
+    return resolved
+
+
+def _resolve_video_encoder(ffmpeg_bin: str, preferred: str) -> str:
+    """``detect_video_encoder`` 的实际探测逻辑（不含缓存）。"""
+    if preferred == _ENCODER_FALLBACK:
+        return _ENCODER_FALLBACK
+    # 探测机制本身失败（ffmpeg 不存在 / 起不来）→ 不抛异常，回退 libx264：
+    # 「能不能探测」和「编码器能不能用」是两回事，前者失败不代表后者不可用。
+    if _ffmpeg_encoder_listing(ffmpeg_bin) is None:
+        print(
+            f"[s7] 警告：ffmpeg 编码器探测失败（ffmpeg={ffmpeg_bin} 不可用），"
+            f"回退 {_ENCODER_FALLBACK}",
+            file=sys.stderr,
+        )
+        return _ENCODER_FALLBACK
+    if preferred == "auto":
+        for candidate in _ENCODER_AUTO_CANDIDATES:
+            if _encoder_probe(ffmpeg_bin, candidate) is True:
+                print(f"[s7] 使用硬件编码器：{candidate}", file=sys.stderr)
+                return candidate
+    else:
+        if _encoder_probe(ffmpeg_bin, preferred) is True:
+            return preferred
+        print(
+            f"[s7] 警告：编码器 {preferred} 不可用，回退 {_ENCODER_FALLBACK}",
+            file=sys.stderr,
+        )
+    # 回退 libx264：ffmpeg 装好了、列表也拿到了，却连 libx264 都测不过
+    # （没编 libx264 的机器）→ 渲染必然失败，早点报错好过渲到一半炸掉。
+    if _encoder_probe(ffmpeg_bin, _ENCODER_FALLBACK) is not False:
+        return _ENCODER_FALLBACK
+    raise RuntimeError(
+        f"ffmpeg 编码器探测失败：{preferred} 与 {_ENCODER_FALLBACK} 都不可用"
+        f"（ffmpeg={ffmpeg_bin}）"
+    )
+
+
+def _build_video_encode_args(
+    encoder: str,
+    *,
+    video_preset: str,
+    video_bitrate: str | None,
+    video_maxrate: str | None,
+    video_bufsize: str | None,
+    video_crf: int | None,
+) -> list[str]:
+    """按编码器拼装视频编码参数。
+
+    * ``libx264``（以及任何未知编码器）：**完全沿用历史参数**——
+      ``-c:v libx264 -pix_fmt yuv420p -preset {video_preset}``，有码率时追加
+      ``-b:v/-minrate/-maxrate/-bufsize/-x264-params aq-mode=3``，没码率才回落
+      ``-crf``。
+    * ``h264_videotoolbox``：``-c:v h264_videotoolbox -pix_fmt yuv420p
+      -profile:v high -allow_sw 1``；有码率时追加 ``-b:v/-maxrate/-bufsize``，
+      没码率用 ``-q:v 65``。**严禁**传 ``-preset`` / ``-x264-params`` / ``-crf``
+      （前两个 x264 专属，``-crf`` 会让 VideoToolbox 直接报错）。
+    * ``h264_nvenc``：``-c:v h264_nvenc -pix_fmt yuv420p -preset p4 -rc vbr
+      -cq 19``（``-preset p4`` 是 NVENC 自己的档位，与 x264 的 preset 无关），
+      有码率时追加 ``-b:v/-maxrate/-bufsize``。
+    """
+    name = str(encoder or _ENCODER_FALLBACK).strip() or _ENCODER_FALLBACK
+
+    if name == "h264_videotoolbox":
+        args = [
+            "-c:v", "h264_videotoolbox",
+            "-pix_fmt", "yuv420p",
+            "-profile:v", "high",
+            "-allow_sw", "1",
+        ]
+        if video_bitrate:
+            args += [
+                "-b:v", video_bitrate,
+                "-maxrate", video_maxrate or video_bitrate,
+                "-bufsize", video_bufsize or video_bitrate,
+            ]
+        else:
+            args += ["-q:v", "65"]
+        return args
+
+    if name == "h264_nvenc":
+        args = [
+            "-c:v", "h264_nvenc",
+            "-pix_fmt", "yuv420p",
+            "-preset", "p4",
+            "-rc", "vbr",
+            "-cq", "19",
+        ]
+        if video_bitrate:
+            args += [
+                "-b:v", video_bitrate,
+                "-maxrate", video_maxrate or video_bitrate,
+                "-bufsize", video_bufsize or video_bitrate,
+            ]
+        return args
+
+    # libx264 + 未知编码器：未知编码器按 libx264 处理（宁可慢也不出片）。
+    args = [
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-preset", video_preset,
+    ]
+    if video_bitrate:
+        args += [
+            "-b:v", video_bitrate,
+            "-minrate", _VIDEO_MINRATE,
+            "-maxrate", video_maxrate or video_bitrate,
+            "-bufsize", video_bufsize or video_bitrate,
+            "-x264-params", "aq-mode=3",
+        ]
+    else:
+        args += ["-crf", str(video_crf if video_crf is not None else 17)]
+    return args
+
+
+# --------------------------------------------------------------------------
+# Patch v4.51：分段级内容寻址缓存（seg_hash / 落盘 / 淘汰）
+# --------------------------------------------------------------------------
+def _sha256_file(path: str | Path) -> str:
+    """文件内容的 SHA-256（十六进制）。
+
+    读不到文件时返回 ``"-"``：调用方已经校验过素材存在，这里再抛异常只会
+    把「素材缺失」变成更难懂的编码错误。
+    """
+    target = Path(path)
+    try:
+        digest = hashlib.sha256()
+        with target.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return "-"
+
+
+def _compute_segment_hash(
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    background_blur: int,
+    background_darken: float,
+    video_encoder: str,
+    video_preset: str,
+    video_crf: int | None,
+    video_bitrate: str | None,
+    video_maxrate: str | None,
+    video_bufsize: str | None,
+    scenes: Sequence[TimelineScene],
+    scene_images: Sequence[Path],
+    seg_begin_ms: int,
+    subtitles: Sequence[tuple[SubtitleLine, Path, int, int]],
+    subtitle_shift_ms: int,
+    cover_png: Path | None,
+    cover_duration_ms: int,
+    cover_fade_in_ms: int,
+    cover_fade_out_ms: int,
+    outro_png: Path | None,
+    outro_duration_ms: int,
+    outro_fade_in_ms: int,
+    outro_fade_out_ms: int,
+) -> str:
+    """算分段缓存键（内容寻址）。
+
+    **覆盖清单**（任何一项变了，画面就可能变，必须进哈希）：
+
+    1. 画幅与帧率：``width`` / ``height`` / ``fps``；
+    2. 背景相关参数：``background_blur`` / ``background_darken``；
+    3. 编码器与码率参数：``video_encoder`` / ``video_preset`` / ``video_crf`` /
+       ``video_bitrate`` / ``video_maxrate`` / ``video_bufsize``；
+    4. 段内每个场景：图片文件内容 SHA-256、``duration_ms``、运镜 ``motion``、
+       ``focus_region``、``focus_band``、``pan_start_ratio`` / ``pan_end_ratio``、
+       相对起点 ``start_ms - seg_begin_ms``；
+    5. 段内每条字幕：相对起止 ``(start_ms - seg_begin_ms, end_ms - seg_begin_ms)``、
+       overlay 位置 ``(x, y)``、字幕 PNG 内容 SHA-256；
+    6. 字幕整体位移 ``subtitle_shift_ms``（片头时长）；
+    7. 首段封页 / 末段片包：PNG 内容 SHA-256 + 时长 + 淡入淡出参数。
+
+    段内相对时间用 ``seg_begin_ms`` 作基准，所以分段切分点变了哈希也会变。
+    """
+    parts: list[str] = [f"v={_SEG_HASH_VERSION}"]
+    parts.append(f"canvas={int(width)}x{int(height)}@{int(fps)}")
+    parts.append(f"bg={int(background_blur)}/{float(background_darken)}")
+    parts.append(
+        "enc={}|preset={}|crf={}|br={}|max={}|buf={}".format(
+            video_encoder,
+            video_preset,
+            video_crf,
+            video_bitrate,
+            video_maxrate,
+            video_bufsize,
+        )
+    )
+    for scene, image in zip(scenes, scene_images):
+        parts.append(
+            "scene|{}|{}|{}|{}|{}|{}|{}|{}|{}".format(
+                int(scene.scene_index),
+                _sha256_file(image),
+                int(scene.duration_ms),
+                _motion_of(scene),
+                repr(getattr(scene, "focus_region", None)),
+                bool(getattr(scene, "focus_band", False)),
+                repr(getattr(scene, "pan_start_ratio", None)),
+                repr(getattr(scene, "pan_end_ratio", None)),
+                int(scene.start_ms) - int(seg_begin_ms),
+            )
+        )
+    for line, png, offset_x, offset_y in subtitles:
+        parts.append(
+            "sub|{}|{}|{}|{}|{}|{}".format(
+                int(line.index),
+                int(line.start_ms) - int(seg_begin_ms),
+                int(line.end_ms) - int(seg_begin_ms),
+                int(offset_x),
+                int(offset_y),
+                _sha256_file(png),
+            )
+        )
+    parts.append(f"shift={int(subtitle_shift_ms)}")
+    parts.append(
+        "cover|{}|{}|{}|{}".format(
+            _sha256_file(cover_png) if cover_png is not None else "-",
+            int(cover_duration_ms),
+            int(cover_fade_in_ms),
+            int(cover_fade_out_ms),
+        )
+    )
+    parts.append(
+        "outro|{}|{}|{}|{}".format(
+            _sha256_file(outro_png) if outro_png is not None else "-",
+            int(outro_duration_ms),
+            int(outro_fade_in_ms),
+            int(outro_fade_out_ms),
+        )
+    )
+    return hashlib.sha256(";".join(parts).encode("utf-8")).hexdigest()
+
+
+def _segment_cache_dir(out_path: Path) -> Path:
+    """分段缓存目录：``<成片所在目录>/_seg_cache``（在 ``_work`` 之外，不会被清）。"""
+    return Path(out_path).parent / _SEG_CACHE_DIR_NAME
+
+
+def _prune_segment_cache(
+    cache_dir: Path,
+    *,
+    limit: int = _SEG_CACHE_MAX_FILES,
+    keep: Sequence[Path] = (),
+) -> list[Path]:
+    """按最近访问时间淘汰分段缓存，返回被删掉的文件。
+
+    排序键用 **atime**（访问时间）：命中缓存时 :func:`os.utime` 会刷新它，
+    所以「最近真正用过的分段」会被留在最后。``keep`` 里的文件本轮正在用，
+    永不淘汰。
+    """
+    directory = Path(cache_dir)
+    if not directory.is_dir():
+        return []
+    protected = {Path(path).resolve() for path in keep}
+    files = [
+        path
+        for path in directory.glob(f"{_SEG_CACHE_PREFIX}*.mp4")
+        if path.is_file()
+    ]
+    if len(files) <= int(limit):
+        return []
+    files.sort(key=lambda path: path.stat().st_atime)
+    excess = len(files) - int(limit)
+    removed: list[Path] = []
+    for path in files:
+        if excess <= 0:
+            break
+        try:
+            if path.resolve() in protected:
+                continue
+            path.unlink()
+        except OSError:
+            continue
+        removed.append(path)
+        excess -= 1
+    return removed
 
 
 def resolve_audio_asset(
@@ -2247,6 +2694,9 @@ def _render_segment(
     seg_audio_len_ms: int | None = None,
     subtitle_shift_ms: int = 0,
     master_audio_path: Path | None = None,
+    # ---- Patch v4.51：编码器选择 + 纯视频流模式（默认 = 历史行为）----
+    video_encoder: str = "libx264",
+    video_only: bool = False,
 ) -> Path:
     """渲染一个分段，输出带音轨的独立 mp4。
 
@@ -2349,7 +2799,11 @@ def _render_segment(
     voice_index = bgm_index
     sfx_index = voice_index + 1
     master_index: int | None = None
-    if master_audio_path is not None:
+    if video_only:
+        # Patch v4.51：纯视频流分段（分段缓存）——音频整片在最后一次性并入成片，
+        # 分段里既不加音频输入，也不建音频链。
+        master_index = None
+    elif master_audio_path is not None:
         # Patch v4.37：整片母带已在母带阶段混好并做过两遍 loudnorm，
         # 分段只需按时间窗切片直接并入 [aout]——不再各跑一次 sidechaincompress
         # 与多路 amix，消除分段接缝处的动态跳变。
@@ -2460,7 +2914,10 @@ def _render_segment(
         video_label = "vfinal"
 
     # ---- 音频链（切片/补齐时长统一用 audio_len_s，无片包时等于 seg_s）----
-    if master_audio_path is not None:
+    if video_only:
+        # Patch v4.51：纯视频流分段——没有音频链，音频整片在最后一次性并入。
+        pass
+    elif master_audio_path is not None:
         # Patch v4.37：整片母带直切直并（母带阶段已完成闪避与母带处理）。
         chains.append(
             f"[{master_index}:a]aformat=sample_fmts=fltp:sample_rates={_AUDIO_RATE}:"
@@ -2506,28 +2963,29 @@ def _render_segment(
         )
 
     args += ["-filter_complex", ";".join(chains)]
-    args += ["-map", f"[{video_label}]", "-map", "[aout]"]
-    args += [
-        "-c:v", "libx264",
-        "-pix_fmt", "yuv420p",
-        "-preset", video_preset,
-    ]
-    # Patch v4.10：码率优先（VBV 约束 + aq-mode=3）；未给码率时才回落到 CRF。
-    if video_bitrate:
-        args += [
-            "-b:v", video_bitrate,
-            "-minrate", _VIDEO_MINRATE,
-            "-maxrate", video_maxrate or video_bitrate,
-            "-bufsize", video_bufsize or video_bitrate,
-            "-x264-params", "aq-mode=3",
-        ]
+    args += ["-map", f"[{video_label}]"]
+    if video_only:
+        # Patch v4.51：纯视频流分段（分段缓存）——显式不带音频流。
+        args += ["-an"]
     else:
-        args += ["-crf", str(video_crf)]
+        args += ["-map", "[aout]"]
+    # Patch v4.51：编码参数按实际编码器拼装（libx264 分支与历史逐字一致）。
+    args += _build_video_encode_args(
+        video_encoder,
+        video_preset=video_preset,
+        video_bitrate=video_bitrate,
+        video_maxrate=video_maxrate,
+        video_bufsize=video_bufsize,
+        video_crf=video_crf,
+    )
+    if not video_only:
+        args += [
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", str(_AUDIO_RATE),
+            "-ac", "2",
+        ]
     args += [
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-ar", str(_AUDIO_RATE),
-        "-ac", "2",
         "-r", str(fps),
         "-s", f"{width}x{height}",
         "-t", f"{seg_total_s:.3f}",
@@ -2574,6 +3032,9 @@ def render_timeline(
     bgm_fade_in_ms: int = 0,
     bgm_fade_out_ms: int = 0,
     bgm_pre_mixed: bool = False,
+    # ---- Patch v4.51：编码器选择 + 分段级内容寻址缓存 ----
+    video_encoder: str = "auto",
+    enable_segment_cache: bool = True,
 ) -> Path:
     """按时间轴渲染成片，返回成片路径。
 
@@ -2712,86 +3173,197 @@ def render_timeline(
         offset_x, offset_y = _prepare_subtitle_png(png, cropped)
         subtitle_inputs.append((line, cropped, offset_x, offset_y))
 
+    # ---- Patch v4.51：编码器选择（auto = 探测硬件编码器，失败回退 libx264）----
+    requested_encoder = str(video_encoder or "auto").strip() or "auto"
+    resolved_encoder = _ENCODER_FALLBACK
+    if requested_encoder != _ENCODER_FALLBACK:
+        resolved_encoder = detect_video_encoder(
+            ffmpeg_bin=ffmpeg_bin,
+            preferred=requested_encoder,
+        )
+
     # ---- 分段渲染 ----
     # 整话塞进一个滤镜图会因为输入数过多（74 场景 = 222 个输入）把内存打爆，
     # 详见 _MAX_SCENES_PER_SEGMENT 的说明。这里按场景数切段，段产物再无损拼接。
     segment_paths: list[Path] = []
     segment_count = (len(scenes) + _MAX_SCENES_PER_SEGMENT - 1) // _MAX_SCENES_PER_SEGMENT
-    for seg_index, seg_start in enumerate(
-        range(0, len(scenes), _MAX_SCENES_PER_SEGMENT)
-    ):
-        seg_scenes = scenes[seg_start : seg_start + _MAX_SCENES_PER_SEGMENT]
-        seg_bg = background_paths[seg_start : seg_start + _MAX_SCENES_PER_SEGMENT]
-        seg_fg = image_paths[seg_start : seg_start + _MAX_SCENES_PER_SEGMENT]
-        seg_begin_ms = int(seg_scenes[0].start_ms)
-        seg_end_ms = int(seg_scenes[-1].end_ms)
-        seg_subs = [
-            item
-            for item in subtitle_inputs
-            if int(item[0].start_ms) < seg_end_ms and int(item[0].end_ms) > seg_begin_ms
-        ]
-        seg_len_ms = sum(int(scene.duration_ms) for scene in seg_scenes)
-        seg_out = work_dir / f"seg_{seg_index:04d}.mp4"
+    # Patch v4.51：分段缓存放在成片同级的 ``_seg_cache/``——**不能**放进 ``_work``：
+    # ``render_episode`` 的 finally 会把 ``_work`` 整目录删掉，缓存放进去会被清空。
+    cache_dir = _segment_cache_dir(out_path)
+    if enable_segment_cache:
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
-        # Patch v4.5：封页只接第一段、结尾只接最后一段（单段时两者同段）。
-        is_first_segment = seg_index == 0
-        is_last_segment = seg_index == segment_count - 1
-        seg_cover_ms = eff_cover_ms if is_first_segment else 0
-        seg_outro_ms = eff_outro_ms if is_last_segment else 0
-        if branding_on:
-            seg_audio_start_ms = (
-                0 if is_first_segment else eff_cover_ms + seg_begin_ms
+    def _encode_segments(encoder: str) -> list[tuple[str, Path]]:
+        """把全部分段渲出来，返回 ``[(缓存键, 段产物路径), ...]``。
+
+        缓存开启时每段只编码**纯视频流**并按内容寻址落盘到 ``_seg_cache``；
+        命中缓存的段零次编码，直接复用。
+        """
+        produced: list[tuple[str, Path]] = []
+        for seg_index, seg_start in enumerate(
+            range(0, len(scenes), _MAX_SCENES_PER_SEGMENT)
+        ):
+            seg_scenes = scenes[seg_start : seg_start + _MAX_SCENES_PER_SEGMENT]
+            seg_bg = background_paths[seg_start : seg_start + _MAX_SCENES_PER_SEGMENT]
+            seg_fg = image_paths[seg_start : seg_start + _MAX_SCENES_PER_SEGMENT]
+            seg_begin_ms = int(seg_scenes[0].start_ms)
+            seg_end_ms = int(seg_scenes[-1].end_ms)
+            seg_subs = [
+                item
+                for item in subtitle_inputs
+                if int(item[0].start_ms) < seg_end_ms and int(item[0].end_ms) > seg_begin_ms
+            ]
+            seg_len_ms = sum(int(scene.duration_ms) for scene in seg_scenes)
+            seg_out = work_dir / f"seg_{seg_index:04d}.mp4"
+
+            # Patch v4.5：封页只接第一段、结尾只接最后一段（单段时两者同段）。
+            is_first_segment = seg_index == 0
+            is_last_segment = seg_index == segment_count - 1
+            seg_cover_ms = eff_cover_ms if is_first_segment else 0
+            seg_outro_ms = eff_outro_ms if is_last_segment else 0
+            if branding_on:
+                seg_audio_start_ms = (
+                    0 if is_first_segment else eff_cover_ms + seg_begin_ms
+                )
+                seg_audio_len_ms = seg_len_ms + seg_cover_ms + seg_outro_ms
+            else:
+                seg_audio_start_ms = None
+                seg_audio_len_ms = None
+
+            segment_kwargs: dict[str, Any] = {
+                "timeline": timeline,
+                "scenes": seg_scenes,
+                "backgrounds": seg_bg,
+                "foregrounds": seg_fg,
+                "subtitles": seg_subs,
+                "seg_start_ms": seg_begin_ms,
+                "seg_len_ms": seg_len_ms,
+                "voice_path": voice_path,
+                "bgm_path": bgm_norm_path,
+                "sfx_path": sfx_norm_path,
+                "fps": fps,
+                "width": width,
+                "height": height,
+                "background_blur": background_blur,
+                "background_darken": background_darken,
+                "ffmpeg_bin": ffmpeg_bin,
+                "video_preset": video_preset,
+                "video_crf": video_crf,
+                "video_bitrate": video_bitrate,
+                "video_maxrate": video_maxrate,
+                "video_bufsize": video_bufsize,
+                "cover_png": cover_png if cover_active and is_first_segment else None,
+                "cover_duration_ms": cover_duration_ms,
+                "cover_fade_in_ms": cover_fade_in_ms,
+                "cover_fade_out_ms": cover_fade_out_ms,
+                "outro_png": outro_png if outro_active and is_last_segment else None,
+                "outro_duration_ms": outro_duration_ms,
+                "outro_fade_in_ms": outro_fade_in_ms,
+                "outro_fade_out_ms": outro_fade_out_ms,
+                "seg_audio_start_ms": seg_audio_start_ms,
+                "seg_audio_len_ms": seg_audio_len_ms,
+                "subtitle_shift_ms": seg_cover_ms,
+                "video_encoder": encoder,
+            }
+
+            if not enable_segment_cache:
+                # 老链路：每段自带音频，最后 concat -c copy 拼起来（行为零变化）。
+                _render_segment(
+                    **segment_kwargs,
+                    out_path=seg_out,
+                    master_audio_path=master_audio_path,
+                )
+                produced.append(("", seg_out))
+                continue
+
+            # ---- Patch v4.51：内容寻址缓存（纯视频流分段）----
+            seg_hash = _compute_segment_hash(
+                width=width,
+                height=height,
+                fps=fps,
+                background_blur=background_blur,
+                background_darken=background_darken,
+                video_encoder=encoder,
+                video_preset=video_preset,
+                video_crf=video_crf,
+                video_bitrate=video_bitrate,
+                video_maxrate=video_maxrate,
+                video_bufsize=video_bufsize,
+                scenes=seg_scenes,
+                scene_images=seg_fg,
+                seg_begin_ms=seg_begin_ms,
+                subtitles=seg_subs,
+                subtitle_shift_ms=seg_cover_ms,
+                cover_png=cover_png if cover_active and is_first_segment else None,
+                cover_duration_ms=cover_duration_ms,
+                cover_fade_in_ms=cover_fade_in_ms,
+                cover_fade_out_ms=cover_fade_out_ms,
+                outro_png=outro_png if outro_active and is_last_segment else None,
+                outro_duration_ms=outro_duration_ms,
+                outro_fade_in_ms=outro_fade_in_ms,
+                outro_fade_out_ms=outro_fade_out_ms,
             )
-            seg_audio_len_ms = seg_len_ms + seg_cover_ms + seg_outro_ms
-        else:
-            seg_audio_start_ms = None
-            seg_audio_len_ms = None
+            cache_file = cache_dir / f"{_SEG_CACHE_PREFIX}{seg_hash}.mp4"
+            if cache_file.is_file() and cache_file.stat().st_size > 0:
+                # 命中：零次视频编码，只刷新访问时间（淘汰按 atime 排序）。
+                os.utime(cache_file, None)
+            else:
+                tmp_file = cache_dir / f"{seg_hash}.tmp.mp4"
+                try:
+                    _render_segment(
+                        **segment_kwargs,
+                        out_path=tmp_file,
+                        master_audio_path=None,
+                        video_only=True,
+                    )
+                    # 原子落盘：先写 .tmp 再 replace，避免半截文件被当成命中缓存。
+                    os.replace(tmp_file, cache_file)
+                except BaseException:
+                    tmp_file.unlink(missing_ok=True)
+                    raise
+            # work_dir 里也留一份（硬链接优先）：老链路看到的段产物形态不变。
+            _link_or_copy(cache_file, seg_out)
+            produced.append((seg_hash, seg_out))
+        return produced
 
-        _render_segment(
-            timeline=timeline,
-            scenes=seg_scenes,
-            backgrounds=seg_bg,
-            foregrounds=seg_fg,
-            subtitles=seg_subs,
-            seg_start_ms=seg_begin_ms,
-            seg_len_ms=seg_len_ms,
-            voice_path=voice_path,
-            bgm_path=bgm_norm_path,
-            sfx_path=sfx_norm_path,
-            fps=fps,
-            width=width,
-            height=height,
-            background_blur=background_blur,
-            background_darken=background_darken,
-            out_path=seg_out,
-            ffmpeg_bin=ffmpeg_bin,
-            video_preset=video_preset,
-            video_crf=video_crf,
-            video_bitrate=video_bitrate,
-            video_maxrate=video_maxrate,
-            video_bufsize=video_bufsize,
-            cover_png=cover_png if cover_active and is_first_segment else None,
-            cover_duration_ms=cover_duration_ms,
-            cover_fade_in_ms=cover_fade_in_ms,
-            cover_fade_out_ms=cover_fade_out_ms,
-            outro_png=outro_png if outro_active and is_last_segment else None,
-            outro_duration_ms=outro_duration_ms,
-            outro_fade_in_ms=outro_fade_in_ms,
-            outro_fade_out_ms=outro_fade_out_ms,
-            seg_audio_start_ms=seg_audio_start_ms,
-            seg_audio_len_ms=seg_audio_len_ms,
-            subtitle_shift_ms=seg_cover_ms,
-            master_audio_path=master_audio_path,
-        )
-        segment_paths.append(seg_out)
+    def _finalize(produced: list[tuple[str, Path]]) -> None:
+        """把分段产物封装成成片。"""
+        if not enable_segment_cache:
+            # 老链路：段产物自带音频，concat -c copy 拼起来（无二次编码损失）。
+            paths = [path for _name, path in produced]
+            if len(paths) == 1:
+                shutil.copyfile(paths[0], out_path)
+                return
+            list_path = work_dir / "segments.txt"
+            list_path.write_text(
+                "\n".join(f"file '{path.resolve()}'" for path in paths) + "\n",
+                encoding="utf-8",
+            )
+            run_ffmpeg(
+                [
+                    "-y",
+                    "-hide_banner",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(list_path),
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ],
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            return
 
-    # ---- 拼接分段（-c copy，无二次编码损失）----
-    if len(segment_paths) == 1:
-        shutil.copyfile(segment_paths[0], out_path)
-    else:
-        list_path = work_dir / "segments.txt"
+        # Patch v4.51：缓存链路——视频分段一次性 concat，再并入整片母带音频。
+        # 列表与分段缓存同目录，里面写相对文件名（``-safe 0`` 允许）。
+        list_path = cache_dir / "v_list.txt"
         list_path.write_text(
-            "\n".join(f"file '{path.resolve()}'" for path in segment_paths) + "\n",
+            "\n".join(f"file '{_SEG_CACHE_PREFIX}{name}.mp4'" for name, _ in produced) + "\n",
             encoding="utf-8",
         )
         run_ffmpeg(
@@ -2804,14 +3376,53 @@ def render_timeline(
                 "0",
                 "-i",
                 str(list_path),
-                "-c",
+                "-i",
+                str(master_audio_path),
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
                 "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                str(_AUDIO_RATE),
+                "-ac",
+                "2",
+                "-t",
+                f"{total_s:.3f}",
                 "-movflags",
                 "+faststart",
                 str(out_path),
             ],
             ffmpeg_bin=ffmpeg_bin,
         )
+
+    try:
+        produced = _encode_segments(resolved_encoder)
+        _finalize(produced)
+    except RenderError:
+        if resolved_encoder == _ENCODER_FALLBACK:
+            raise
+        # Patch v4.51：硬件编码失败 → 整轮降级 libx264 重跑。
+        # **必须整轮降级**：concat -c copy 要求同一轮所有分段的流参数完全同构，
+        # 只降级个别分段会让拼接直接失败。
+        print(
+            f"[s7] 警告：编码器 {resolved_encoder} 分段渲染失败，"
+            f"整轮降级 {_ENCODER_FALLBACK} 重跑",
+            file=sys.stderr,
+        )
+        resolved_encoder = _ENCODER_FALLBACK
+        produced = _encode_segments(resolved_encoder)
+        _finalize(produced)
+
+    segment_paths = [path for _name, path in produced]
+    if enable_segment_cache:
+        # 缓存淘汰：按最近访问时间排序，超出上限的先删最久未访问的。
+        _prune_segment_cache(cache_dir, keep=segment_paths)
     if not out_path.is_file() or out_path.stat().st_size <= 0:
         raise RenderError(f"成片未生成或为空文件：{out_path}")
     return out_path
@@ -3018,6 +3629,12 @@ def render_episode(
             bgm_fade_in_ms=effective.cover_fade_in_ms if cover_composed is not None else 0,
             bgm_fade_out_ms=effective.outro_fade_out_ms if outro_composed is not None else 0,
             bgm_pre_mixed=bgm_pre_mixed,
+            # Patch v4.51：编码器 + 分段缓存。用 getattr 读，配置项还没上线时
+            # 也能安全跑（不会因为属性不存在而 import/调用崩溃）。
+            video_encoder=str(getattr(settings.render, "video_encoder", "auto") or "auto"),
+            enable_segment_cache=bool(
+                getattr(settings.render, "enable_segment_cache", True)
+            ),
         )
 
         # ---- 双份落盘：07_out/ + exports/（Patch v2.5-3：EP{话次:03d}_{安全标题}.mp4） ----
@@ -3055,6 +3672,7 @@ __all__ = [
     "build_scene_bgm_spans",
     "build_scene_filter",
     "dedupe_series_export_links",
+    "detect_video_encoder",
     "exports_dir_for",
     "list_bgm_library",
     "load_beat_scene_map",
@@ -3063,6 +3681,7 @@ __all__ = [
     "probe_duration_ms",
     "render_episode",
     "render_timeline",
+    "reset_video_encoder_cache",
     "resolve_audio_asset",
     "resolve_default_bgm",
     "resolve_scene_bgm_path",

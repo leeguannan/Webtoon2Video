@@ -617,6 +617,19 @@ export interface SeriesItem {
   episodes: EpisodeItem[];
 }
 
+// ---------------------------------------------------------------------------
+// Patch v4.51：Stage 7 渲染参数（视频编码器 / 分段缓存）
+// ---------------------------------------------------------------------------
+/**
+ * Patch v4.51：Stage 7 视频编码器（与后端 ``RenderConfig.video_encoder`` 对齐）。
+ *
+ * - `auto`：自动探测 `h264_videotoolbox` / `h264_nvenc`，两者都不可用时回退 `libx264`；
+ * - `libx264`：软编码，兼容性最好；
+ * - `h264_videotoolbox`：Apple 硬件加速；
+ * - `h264_nvenc`：NVIDIA 硬件加速。
+ */
+export type VideoEncoder = 'auto' | 'libx264' | 'h264_videotoolbox' | 'h264_nvenc';
+
 export interface StudioConfig {
   bailianBaseUrl: string;
   visionModel: string;
@@ -643,6 +656,10 @@ export interface StudioConfig {
   maxImageLongEdge: number;
   aspectRatio: '9:16';
   bgmDuckingDb: number;
+  /** Patch v4.51：Stage 7 视频编码器（缺省 auto：自动探测硬件加速，不可用时回退软编码）。 */
+  videoEncoder?: VideoEncoder;
+  /** Patch v4.51：Stage 7 分段级内容寻址缓存（缺省 true；缓存目录 07_out/_seg_cache/）。 */
+  enableSegmentCache?: boolean;
 }
 
 export interface PronunciationRule {

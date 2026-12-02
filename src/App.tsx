@@ -44,6 +44,7 @@ import type {
   StageId,
   StageStatus,
   StudioConfig,
+  VideoEncoder,
   VoiceOption,
 } from './types/studio';
 import { CatalogView } from './components/CatalogView';
@@ -133,6 +134,10 @@ const FALLBACK_CONFIG: StudioConfig = {
   maxImageLongEdge: 1280,
   aspectRatio: '9:16',
   bgmDuckingDb: -18,
+  /** Patch v4.51：后端未就绪时的视频编码器兜底（与后端默认值一致）。 */
+  videoEncoder: 'auto',
+  /** Patch v4.51：后端未就绪时的分段缓存兜底（与后端默认值一致）。 */
+  enableSegmentCache: true,
 };
 
 /* ------------------------------------------------------------------ *
@@ -204,6 +209,10 @@ type RawConfig = {
   bgmDuckingDb: number;
   timeoutS?: number;
   maxRetries?: number;
+  /** Patch v4.51：Stage 7 视频编码器（后端 render.video_encoder，camelCase 下发）。 */
+  videoEncoder?: VideoEncoder;
+  /** Patch v4.51：Stage 7 分段级内容寻址缓存（后端 render.enable_segment_cache）。 */
+  enableSegmentCache?: boolean;
 };
 
 type RawRule = {
@@ -363,6 +372,16 @@ function toSeriesItem(raw: RawSeries, prev?: SeriesItem): SeriesItem {
   };
 }
 
+/**
+ * Patch v4.51：视频编码器白名单（后端回显非法值时回落到 auto）。
+ */
+const VIDEO_ENCODER_VALUES: readonly VideoEncoder[] = [
+  'auto',
+  'libx264',
+  'h264_videotoolbox',
+  'h264_nvenc',
+];
+
 function toStudioConfig(raw: RawConfig): StudioConfig {
   return {
     bailianBaseUrl: raw.bailianBaseUrl,
@@ -384,6 +403,12 @@ function toStudioConfig(raw: RawConfig): StudioConfig {
     maxImageLongEdge: raw.maxImageLongEdge,
     aspectRatio: '9:16',
     bgmDuckingDb: raw.bgmDuckingDb,
+    // Patch v4.51：后端未回显 / 回显非法值时按后端默认值处理（auto / 开启分段缓存）。
+    videoEncoder:
+      raw.videoEncoder && VIDEO_ENCODER_VALUES.includes(raw.videoEncoder)
+        ? raw.videoEncoder
+        : 'auto',
+    enableSegmentCache: raw.enableSegmentCache ?? true,
   };
 }
 
@@ -1604,6 +1629,10 @@ export default function App() {
           maxImageLongEdge: next.maxImageLongEdge,
           aspectRatio: next.aspectRatio,
           bgmDuckingDb: next.bgmDuckingDb,
+          /** Patch v4.51：Stage 7 视频编码器（缺省 auto = 自动探测硬件加速）。 */
+          videoEncoder: next.videoEncoder ?? 'auto',
+          /** Patch v4.51：Stage 7 分段级内容寻址缓存（缺省开启）。 */
+          enableSegmentCache: next.enableSegmentCache ?? true,
         }),
       });
       setConfig(toStudioConfig(raw));

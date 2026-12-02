@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
 import logging
 import re
@@ -26,7 +28,7 @@ from core.character_unify import (
     are_homophone_name_variants,
     build_character_canonicalizer,
 )
-from core.config import SeriesConfig, load_series_config
+from core.config import ConcurrencyConfig, SeriesConfig, load_series_config
 from core.normalize import (
     EMOTION_VALUES,
     INLINE_SFX_TAG_RE,
@@ -37,6 +39,7 @@ from core.normalize import (
     apply_dialogue_speaker_inheritance,
     apply_dialogue_turn_state_machine,
     coerce_float,
+    coerce_int,
     coerce_str,
     coerce_str_list,
     deduplicate_adjacent_beats,
@@ -3932,6 +3935,111 @@ def _tail_narration(beats: list[dict]) -> str:
     return ""
 
 
+def _chapter_handoff_tail(
+    prev_chapter: StoryChapter | None, *, max_chars: int = 120
+) -> str:
+    """Patch v4.51：取上一章正文的末尾 1~2 句，作为下一章的确定性衔接上下文。
+
+    逐幕并发拆拍时，相邻两幕**不能**再靠「上一幕产出的最后一句解说」串行衔接
+    （那会把两幕重新绑成串行依赖）。改用上一章 ``story_prose`` 的尾巴做衔接：
+    它是定稿正文，与模型输出无关，因此各幕可以完全独立并发。
+    """
+    if prev_chapter is None:
+        return ""
+    prose = coerce_str(getattr(prev_chapter, "story_prose", "")) or ""
+    prose = prose.strip()
+    if not prose:
+        return ""
+    limit = max(1, int(max_chars))
+    if len(prose) <= limit:
+        return prose
+    tail = prose[-limit:]
+    # 尽量从句子边界切，避免半句衔接。
+    for separator in ("。", "！", "？", "\n"):
+        position = tail.find(separator)
+        if 0 <= position <= limit // 3:
+            tail = tail[position + len(separator) :]
+            break
+    tail = tail.strip()
+    return tail or prose[-limit:].strip()
+
+
+def _map_alignment_errors_to_plans(
+    errors: Sequence[str],
+    beats: Sequence[dict],
+    chapter_plan: Sequence[tuple[StoryChapter, list[str], StoryboardScene | None]],
+) -> set[int]:
+    """Patch v4.51：把校验错误精确归因到需要重跑的幕。
+
+    归因顺序：
+
+    1. 错误文案里的「第 N 条解说」→ 该 beat 的 ``scene_id`` → 幕序号；
+       没有幕归属时退回用该 beat 的目标分镜反查候选窗口；
+    2. 错误文案里的「第 N 章」→ 章序号 → 幕序号；
+    3. 错误文案里出现的分镜 id → 包含它的候选窗口 → 幕序号。
+
+    只要有**任何一条**错误无法定位到具体哪一幕，就保守回退成「全量重跑」，
+    宁可多花一次请求，也不能漏改出错的那一幕。
+    """
+    plan_count = len(chapter_plan)
+    if plan_count <= 0:
+        return set()
+    plans: set[int] = set()
+    unattributed = False
+
+    scene_to_plan: dict[str, int] = {}
+    for index, (_chapter, _window, scene) in enumerate(chapter_plan):
+        scene_id = coerce_str(getattr(scene, "scene_id", "")) if scene is not None else ""
+        if scene_id:
+            scene_to_plan.setdefault(scene_id, index)
+
+    def _plan_by_panel(panel_id: str) -> int | None:
+        for index, (_chapter, window, _scene) in enumerate(chapter_plan):
+            if panel_id in window:
+                return index
+        return None
+
+    for error in errors:
+        matched = False
+        position_match = re.search(r"第\s*(\d+)\s*条解说", error)
+        if position_match:
+            position = int(position_match.group(1)) - 1
+            if 0 <= position < len(beats):
+                beat = beats[position]
+                scene_id = coerce_str(beat.get("scene_id"))
+                if scene_id and scene_id in scene_to_plan:
+                    plans.add(scene_to_plan[scene_id])
+                    matched = True
+                if not matched:
+                    for panel_id in _beat_target_panel_ids(beat):
+                        plan_index = _plan_by_panel(panel_id)
+                        if plan_index is not None:
+                            plans.add(plan_index)
+                            matched = True
+                            break
+        if not matched:
+            chapter_match = re.search(r"第\s*(\d+)\s*章", error)
+            if chapter_match:
+                chapter_index = int(chapter_match.group(1))
+                for index, (chapter, _window, _scene) in enumerate(chapter_plan):
+                    if coerce_int(getattr(chapter, "chapter_index", 0)) == chapter_index:
+                        plans.add(index)
+                        matched = True
+                        break
+        if not matched:
+            for index, (_chapter, window, _scene) in enumerate(chapter_plan):
+                if any(panel_id and panel_id in error for panel_id in window):
+                    plans.add(index)
+                    matched = True
+                    break
+        if not matched:
+            unattributed = True
+
+    if unattributed or not plans:
+        return set(range(plan_count))
+    return plans
+
+
 def render_readable_script(script: NarrationScript, *, base_source: str = "") -> str:
     """渲染可读版解说稿（``script_readable.md``）。
 
@@ -4500,6 +4608,112 @@ def _strip_pinyin_from_beats(beats: Sequence[dict]) -> None:
         beat["tts_text"] = cleaned or None
 
 
+def _repair_isolated_lookahead_beats(
+    beats: Sequence[dict],
+    ordered_panel_ids: list[str],
+    scenes: Sequence[StoryboardScene] | None = None,
+) -> list[str]:
+    """Patch v4.51：回拉「单条抢跑」的分镜绑定，避免带偏整段。
+
+    线上症状是「分镜头画面比解说内容快 1~2 格」。根因不是模型整体乱序，
+    而是**某一条解说单独抢跑**：它把目标分镜绑到了后面某一格，于是
+    :func:`_clamp_regressive_beats` 的全局单调钳制会把紧随其后的所有句子
+    一起前推到那一格——一条错绑 → 整段错位。
+
+    这里做一次**只动单条**的回拉：
+
+    * 遍历 beat，跟踪前驱的合法分镜下标 ``prev_idx``（优先同 ``scene_id``，
+      没有同幕前驱再退到最近的前驱）；
+    * 若某条 beat 的首个分镜下标 ``cur_first`` 越过了 ``prev_idx``（往前跳格），
+      而紧跟其后的 1~3 条同幕 beat 的有效下标**全部**落在
+      ``[prev_idx, cur_first - 1]`` 区间里，说明后面几句仍在正常位置，
+      只有这一条抢跑；
+    * 此时把该 beat 的 ``target_panel_ids`` 平滑回拉到区间内的合规分镜
+      （优先取后面相邻句子的首个分镜，保持与后文连续而不是超前抢跑）。
+
+    只改 ``target_panel_ids``，解说与字幕文本一字不动；返回修复日志。
+    """
+    index_of = {panel_id: index for index, panel_id in enumerate(ordered_panel_ids)}
+    beat_list = [beat for beat in beats if isinstance(beat, dict)]
+    if len(beat_list) < 2 or not index_of:
+        return []
+
+    # 每条 beat 的首个有效分镜下标（None 表示没有绑定合法分镜）。
+    first_index: list[int | None] = []
+    first_panel: list[str | None] = []
+    for beat in beat_list:
+        pairs = [
+            (panel_id, index_of[panel_id])
+            for panel_id in _beat_target_panel_ids(beat)
+            if panel_id in index_of
+        ]
+        if pairs:
+            first_index.append(min(index for _, index in pairs))
+            first_panel.append(min(pairs, key=lambda item: item[1])[0])
+        else:
+            first_index.append(None)
+            first_panel.append(None)
+
+    logs: list[str] = []
+    for position, beat in enumerate(beat_list):
+        cur_first = first_index[position]
+        if cur_first is None:
+            continue
+        scene_id = coerce_str(beat.get("scene_id"))
+
+        # 前驱合法分镜下标：优先同幕，其次最近的前驱。
+        prev_index: int | None = None
+        for back in range(position - 1, -1, -1):
+            if first_index[back] is None:
+                continue
+            if coerce_str(beat_list[back].get("scene_id")) == scene_id:
+                prev_index = first_index[back]
+                break
+        if prev_index is None:
+            for back in range(position - 1, -1, -1):
+                if first_index[back] is not None:
+                    prev_index = first_index[back]
+                    break
+        if prev_index is None or cur_first <= prev_index:
+            continue
+
+        # 后继 1~3 条同幕 beat：它们必须都还停在 prev_index ~ cur_first-1 之间。
+        follower_indexes: list[int] = []
+        follower_panel: str | None = None
+        for ahead in range(position + 1, min(position + 4, len(beat_list))):
+            if coerce_str(beat_list[ahead].get("scene_id")) != scene_id:
+                break
+            follower_index = first_index[ahead]
+            if follower_index is None:
+                continue
+            follower_indexes.append(follower_index)
+            if follower_panel is None:
+                follower_panel = first_panel[ahead]
+        if not follower_indexes:
+            continue
+        if any(not (prev_index <= item < cur_first) for item in follower_indexes):
+            continue
+
+        next_valid_index = min(follower_indexes)
+        next_valid_panel = follower_panel or ordered_panel_ids[next_valid_index]
+        original_ids = _beat_target_panel_ids(beat)
+        kept = [
+            panel_id
+            for panel_id in original_ids
+            if panel_id in index_of
+            and prev_index <= index_of[panel_id] <= next_valid_index
+        ]
+        repaired = kept or [next_valid_panel]
+        beat["target_panel_ids"] = repaired
+        first_index[position] = min(index_of[panel_id] for panel_id in repaired)
+        first_panel[position] = repaired[0]
+        logs.append(
+            f"第 {position + 1} 条解说抢跑绑定 {original_ids}，已回拉至 {repaired}"
+            f"（后文从 {next_valid_panel} 继续）"
+        )
+    return logs
+
+
 def _clamp_regressive_beats(
     beats: Sequence[dict],
     ordered_panel_ids: list[str],
@@ -4673,6 +4887,7 @@ async def write_episode_script(
     canonicalizer: CharacterNameCanonicalizer | None = None,
     series_dir: str | Path | None = None,
     style_profile: StyleProfileSpec | None = None,
+    chapter_concurrency: int | None = None,
 ) -> NarrationScript:
     """Story-First 两步撰稿：先讲清故事，再顺着故事挑图配解说。
 
@@ -5024,11 +5239,26 @@ async def write_episode_script(
     style_feedback = _story_style_feedback(story_draft)
     if style_feedback:
         print(f"[s4_scriptwriter] {style_feedback}", file=sys.stderr)
+    # Patch v4.51：Stage 4B 逐幕并发拆拍 + 失败幕精准单幕局部重试。
+    #
+    # * 相邻两幕不再串行：上一幕的衔接上下文改用上一章**定稿正文**的尾巴
+    #   （:func:`_chapter_handoff_tail`），各幕可完全独立并发；
+    # * 重试轮只重跑「校验出错的那几幕」，已通过的幕零重复请求
+    #   （:func:`_map_alignment_errors_to_plans` 负责精确归因）。
+    effective_concurrency = max(
+        1,
+        int(chapter_concurrency)
+        if chapter_concurrency is not None
+        else ConcurrencyConfig().s4_chapters,
+    )
+    beats_by_plan: list[list[dict]] = [[] for _ in chapter_plan]
+    pending_plans: list[int] = list(range(len(chapter_plan)))
     for attempt in range(ALIGNMENT_MAX_RETRIES + 1):
         merged_beats = []
         chapter_errors: list[str] = []
-        previous_tail = ""
-        for plan_index, (chapter, window, scene) in enumerate(chapter_plan):
+
+        async def _run_plan(plan_index: int) -> tuple[int, list[dict], str]:
+            chapter, window, scene = chapter_plan[plan_index]
             # 真机修复：反馈按章过滤，模型只收到自己候选窗口内能修的错误
             # （不含 panel id 的拼音/空绑定类错误仍全局广播）。
             chapter_feedback = "\n".join(
@@ -5042,6 +5272,13 @@ async def write_episode_script(
                 scene_budgets[plan_index]
                 if scene_budgets and plan_index < len(scene_budgets)
                 else f"{budget_low}~{budget_high} 条"
+            )
+            # Patch v4.51：衔接上下文用上一章定稿正文的尾巴（并发安全，
+            # 不再依赖上一幕「产出结果」，两幕之间解耦）。
+            previous_tail = (
+                _chapter_handoff_tail(chapter_plan[plan_index - 1][0])
+                if plan_index > 0
+                else ""
             )
             raw_beats = await _write_narration_chapter(
                 client,
@@ -5065,8 +5302,9 @@ async def write_episode_script(
                     off_camera_notes_by_panel, window
                 ),
             )
+            plan_error = ""
             if not raw_beats:
-                chapter_errors.append(
+                plan_error = (
                     f"第 {chapter.chapter_index} 章"
                     f"（{chapter.chapter_title or '未命名'}）没有产出解说句"
                 )
@@ -5074,8 +5312,38 @@ async def write_episode_script(
             _assign_scene_id(raw_beats, scene)
             # Patch v4.13：单句语速收敛到合法区间。
             _clamp_beat_speed_overrides(raw_beats)
-            merged_beats.extend(raw_beats)
-            previous_tail = _tail_narration(raw_beats)
+            return plan_index, raw_beats, plan_error
+
+        semaphore = asyncio.Semaphore(effective_concurrency)
+
+        async def _guarded(plan_index: int) -> tuple[int, list[dict], str]:
+            async with semaphore:
+                try:
+                    return await _run_plan(plan_index)
+                except Exception as exc:  # noqa: BLE001 - 单幕失败不该炸掉整话
+                    # Patch v4.51：某一幕的网络 / 模型异常只记成本幕错误，
+                    # 由「失败幕精准单幕局部重试」兜住（重试耗尽后走覆盖不足
+                    # 补写），其余幕的结果照常保留 —— 并发下更不能因为一幕
+                    # 抖动把整话的解说全丢掉。
+                    chapter, _window, _scene = chapter_plan[plan_index]
+                    return (
+                        plan_index,
+                        [],
+                        f"第 {chapter.chapter_index} 章"
+                        f"（{chapter.chapter_title or '未命名'}）生成失败：{exc}",
+                    )
+
+        results = await asyncio.gather(*[_guarded(index) for index in pending_plans])
+        # 严格按 plan_index 归位，保证合并顺序与串行版完全一致。
+        for plan_index, raw_beats, _plan_error in results:
+            # Patch v4.51：深拷贝后再存，重试轮复用时不会被上一轮的
+            # 拆分 / 重编号等原地修改污染。
+            beats_by_plan[plan_index] = copy.deepcopy(raw_beats)
+        for plan_index, _raw_beats, plan_error in sorted(results, key=lambda item: item[0]):
+            if plan_error:
+                chapter_errors.append(plan_error)
+        for plan_index in range(len(chapter_plan)):
+            merged_beats.extend(beats_by_plan[plan_index])
 
         # 各章模型可能各自从 b1 编号，合并后统一重排，保证 beat_id 全话唯一。
         for index, beat in enumerate(merged_beats, start=1):
@@ -5128,6 +5396,18 @@ async def write_episode_script(
         )
         for item in errors:
             print(f"[s4_scriptwriter]   - {item}", file=sys.stderr)
+        # Patch v4.51：精确归因出错的那几幕，下一轮只重跑它们。
+        retry_plans = sorted(
+            _map_alignment_errors_to_plans(errors, merged_beats, chapter_plan)
+        )
+        pending_plans = retry_plans or list(range(len(chapter_plan)))
+        if attempt + 1 < ALIGNMENT_MAX_RETRIES + 1:
+            print(
+                f"[s4_scriptwriter] 第 {attempt + 2} 轮只重跑第 "
+                f"{[index + 1 for index in pending_plans]} 幕"
+                f"（并发上限 {effective_concurrency}）。",
+                file=sys.stderr,
+            )
     if errors:
         print(
             "[s4_scriptwriter] 重写次数已用尽，采用最后一版结果（顺序可能仍有偏差）。",
@@ -5136,6 +5416,15 @@ async def write_episode_script(
         # 兜底 1：把 tts_text 里的拼音剥掉（字幕 narration_text 绝不受影响）。
         _strip_pinyin_from_beats(merged_beats)
         # 兜底 2：确定性钳制仍回看的 beat，保证落盘剧本 100% 全局单调不减。
+        # Patch v4.51：钳制前先回拉「单条抢跑」——一条解说抢跑会让后面整段
+        # 被钳制一起前推，正是「画面比解说快 1~2 格」的成因。
+        repair_logs = _repair_isolated_lookahead_beats(
+            merged_beats,
+            ordered_panel_ids,
+            scenes=active_scenes if scene_mode else None,
+        )
+        for line in repair_logs:
+            print(f"[s4_scriptwriter]   - 抢跑回拉：{line}", file=sys.stderr)
         clamp_logs = _clamp_regressive_beats(
             merged_beats,
             ordered_panel_ids,
@@ -5258,6 +5547,13 @@ async def write_episode_script(
                 # 与 4B 重试耗尽时走同一套兜底（剥拼音 + 夹逼顺位），
                 # 避免因为补写引入的异常直接漏到下游渲染。
                 _strip_pinyin_from_beats(merged_beats)
+                # Patch v4.51：同样先回拉单条抢跑，再走全局钳制。
+                for line in _repair_isolated_lookahead_beats(
+                    merged_beats,
+                    ordered_panel_ids,
+                    scenes=active_scenes if scene_mode else None,
+                ):
+                    print(f"[s4_scriptwriter]   - 抢跑回拉：{line}", file=sys.stderr)
                 _clamp_regressive_beats(
                     merged_beats,
                     ordered_panel_ids,

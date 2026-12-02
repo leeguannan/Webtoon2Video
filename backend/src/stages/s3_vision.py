@@ -1107,14 +1107,19 @@ async def _analyze_panel_batch(
     prev_id = Path(prev_context_path).stem if prev_context_path else ""
     if prev_id:
         prev_note = (
-            f"- 第 1 张图是**参考前格 `{prev_id}` 的缩略图**，只用来认人与延续上一格的"
-            f"说话人 / 动作，**禁止**把它的画面或台词写进下面任何一个面板对象。\n"
-            f"- 第 2~{len(paths) + 1} 张图依次对应待抽面板：{', '.join(panel_ids)}。"
+            f"- 第 1~{len(paths)} 张图依次对应待抽面板：{', '.join(panel_ids)}\n"
+            f"- 每张图**上方**都有一条 `【待抽取面板 i/N：`panel_id`】` 文本标签，"
+            f"请严格按标签里的 panel_id 写入，**不要**按图片顺序瞎猜。\n"
+            f"- 参考前格 `{prev_id}` 的缩略图位于**最后一张**，只用来认人与延续上一格的"
+            f"说话人 / 动作，**禁止**把它的画面或台词写进下面任何一个面板对象，"
+            f"**也禁止**把它当成某个待抽面板输出。"
         )
     else:
         prev_note = (
             f"- 本次**没有**参考前格；第 1~{len(paths)} 张图依次对应待抽面板："
-            f"{', '.join(panel_ids)}。"
+            f"{', '.join(panel_ids)}\n"
+            f"- 每张图**上方**都有一条 `【待抽取面板 i/N：`panel_id`】` 文本标签，"
+            f"请严格按标签里的 panel_id 写入。"
         )
     prompt = render_prompt(
         prompt_template,
@@ -1128,20 +1133,38 @@ async def _analyze_panel_batch(
         },
     )
     parts: list[ContentPart] = [ContentPart(type="text", text=prompt)]
+    # Patch v4.51：待抽主图在前、**每张图前都带显式 panel_id 文本锚点**——
+    # 旧版把参考前格放在第 1 张，模型会把「参考前格」当成第 1 个待抽面板，
+    # 后续所有格子整体错位一格（画面比解说快 1~2 格）。
+    for idx, (path, panel_id) in enumerate(zip(paths, panel_ids), start=1):
+        parts.append(
+            ContentPart(
+                type="text",
+                text=(
+                    f"【待抽取面板 {idx}/{len(panel_ids)}：`{panel_id}`"
+                    f"（请将此图严格写入 panel_id=\"{panel_id}\"）】"
+                ),
+            )
+        )
+        parts.append(ContentPart(type="image_url", image_url=encode_image_data_url(path)))
     if prev_context_path:
         try:
+            prev_data_url = encode_image_data_url(
+                prev_context_path, max_edge=NEIGHBOR_MAX_EDGE
+            )
+        except Exception:  # pragma: no cover - 前格读不到就当没有，不阻断
+            prev_data_url = ""
+        if prev_data_url:
             parts.append(
                 ContentPart(
-                    type="image_url",
-                    image_url=encode_image_data_url(
-                        prev_context_path, max_edge=NEIGHBOR_MAX_EDGE
+                    type="text",
+                    text=(
+                        f"【仅作参考的前格 `{prev_id}`（位于末尾；仅用于认人与延续说话人，"
+                        f"严禁写入 panels 输出数组）】"
                     ),
                 )
             )
-        except Exception:  # pragma: no cover - 前格读不到就当没有，不阻断
-            pass
-    for path in paths:
-        parts.append(ContentPart(type="image_url", image_url=encode_image_data_url(path)))
+            parts.append(ContentPart(type="image_url", image_url=prev_data_url))
     message = ChatMessage(role="user", content=parts)
     response = await _call_vision_chat(
         client,
@@ -1160,12 +1183,22 @@ async def _analyze_panel_batch(
     if not isinstance(panels, list) or not panels:
         raise VisionError("模型返回的 panels 为空")
     wanted = set(panel_ids)
+    # Patch v4.51：模型可能把「参考前格」当成待抽面板写进输出（错位根源），
+    # 这类异常项**直接丢弃**，绝不污染目标格。
+    clean_panels: list[dict[str, Any]] = []
+    for item in panels:
+        if not isinstance(item, dict):
+            continue
+        raw_id = str(item.get("panel_id") or "").strip()
+        if prev_id and raw_id == prev_id:
+            continue
+        clean_panels.append(item)
+    panels = clean_panels
+    if not panels:
+        raise VisionError("模型返回的 panels 为空")
     returned_ids: list[str] = []
     for item in panels:
-        if isinstance(item, dict):
-            returned_ids.append(str(item.get("panel_id") or "").strip())
-        else:
-            returned_ids.append("")
+        returned_ids.append(str(item.get("panel_id") or "").strip())
     # 模型给的 panel_id 全部合法且不重复 → 按 id 归档（能容忍「只回了几格」）；
     # 否则退回「按数组顺序对应」（提示词要求顺序严格一一对应）。
     by_id = (
@@ -1174,14 +1207,17 @@ async def _analyze_panel_batch(
     )
     found: dict[str, PanelVisionInfo] = {}
     for index, item in enumerate(panels):
-        if not isinstance(item, dict):
-            continue
         if by_id:
             panel_id = returned_ids[index]
-        elif index < len(panel_ids):
+        elif len(panels) == len(panel_ids):
+            # 数量一致才允许按下标硬对应（与旧行为一致）。
             panel_id = panel_ids[index]
         else:
-            continue
+            # Patch v4.51：数量对不上 → **不盲目按下标硬塞**，只认 item 自带的
+            # panel_id；没命中的格交给外层 extract_episode_vision 逐格补抽。
+            panel_id = returned_ids[index]
+            if panel_id not in wanted:
+                continue
         if panel_id in found:
             continue
         payload = dict(item)

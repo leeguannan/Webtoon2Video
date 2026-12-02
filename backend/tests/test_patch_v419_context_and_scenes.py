@@ -663,6 +663,21 @@ def _v419_beats_payload(panel_ids: list[str]) -> str:
     )
 
 
+def _chapter_story_section(prompt: str) -> str:
+    """截出提示词里「已定稿的故事正文」那一段。
+
+    Patch v4.51 起，4B 提示词额外带一段「上一句解说的结尾（用于衔接，不要重复）」
+    （并发拆拍时用上一章正文尾部做确定性衔接），那一段允许出现上一章的正文片段。
+    本用例要保护的是**本章正文段**不被别的章节串味，因此按段切片断言。
+    """
+
+    start_marker = "【已定稿的故事正文（唯一主干，严禁篡改）】"
+    end_marker = "【本话的故事全文（供上下文参考，禁止从中另起炉灶）】"
+    start = prompt.index(start_marker)
+    end = prompt.index(end_marker)
+    return prompt[start:end]
+
+
 @pytest.mark.anyio
 @respx.mock
 async def test_stage4_locks_chapters_to_scenes_one_to_one(tmp_path) -> None:
@@ -716,12 +731,12 @@ async def test_stage4_locks_chapters_to_scenes_one_to_one(tmp_path) -> None:
     assert scene_one_prompts and scene_two_prompts
 
     # 第 1 章只讲第 1 幕的正文。
-    assert _PROSE_ONE in scene_one_prompts[0]
-    assert _PROSE_TWO not in scene_one_prompts[0]
+    assert _PROSE_ONE in _chapter_story_section(scene_one_prompts[0])
+    assert _PROSE_TWO not in _chapter_story_section(scene_one_prompts[0])
 
     # 第 2 章只讲第 2 幕的正文（1:1 锁定后不再被并进第 1 章）。
-    assert _PROSE_TWO in scene_two_prompts[0]
-    assert _PROSE_ONE not in scene_two_prompts[0]
+    assert _PROSE_TWO in _chapter_story_section(scene_two_prompts[0])
+    assert _PROSE_ONE not in _chapter_story_section(scene_two_prompts[0])
 
 
 def test_pair_chapters_with_scenes_semantics_preserved() -> None:

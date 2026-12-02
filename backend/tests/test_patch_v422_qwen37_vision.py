@@ -118,6 +118,36 @@ def _image_sizes(message: ChatMessage) -> list[tuple[int, int]]:
     return sizes
 
 
+def _panel_anchors(message: ChatMessage) -> list[str]:
+    """每张**主图**前紧邻的 `【待抽取面板 i/N：`panel_id`】` 锚点（Patch v4.51）。"""
+    anchors: list[str] = []
+    for index, part in enumerate(message.content):
+        if part.type != "image_url":
+            continue
+        prev_text = ""
+        for back in range(index - 1, -1, -1):
+            if message.content[back].type == "text":
+                prev_text = message.content[back].text or ""
+                break
+        match = re.search(r"【待抽取面板 \d+/\d+：`(p_\d{3})`", prev_text)
+        if match:
+            anchors.append(match.group(1))
+    return anchors
+
+
+def _last_image_label(message: ChatMessage) -> str:
+    """最后一张图片**之前**紧邻的文本标签（Patch v4.51：参考前格说明）。"""
+    last_text = ""
+    for index, part in enumerate(message.content):
+        if part.type != "image_url":
+            continue
+        for back in range(index - 1, -1, -1):
+            if message.content[back].type == "text":
+                last_text = message.content[back].text or ""
+                break
+    return last_text
+
+
 def _batch_targets(prompt_text: str) -> list[str]:
     match = _BATCH_TARGETS_RE.search(prompt_text)
     assert match, f"批窗提示词里没有待抽面板清单：{prompt_text[:200]}"
@@ -189,9 +219,13 @@ async def test_qwen37_batches_four_panels_per_request(tmp_path) -> None:
     # 第一批 4 张主图（首格没有前格参考图）
     assert len(_image_sizes(first["messages"][0])) == 4
     assert all(size == _MAIN_SIZE for size in _image_sizes(first["messages"][0]))
-    # 第二批：1 张前格 640px 上下文参考图 + 2 张主图
+    # Patch v4.51：待抽主图在前、参考前格缩略图在**最后一张**
+    # （旧版参考前格排第 1 张 → 模型整体错位一格）。
     sizes = _image_sizes(second["messages"][0])
-    assert sizes == [_NEIGHBOR_SIZE, _MAIN_SIZE, _MAIN_SIZE]
+    assert sizes == [_MAIN_SIZE, _MAIN_SIZE, _NEIGHBOR_SIZE]
+    # 每张图前紧邻一条写明 panel_id 的文本锚点
+    assert _panel_anchors(second["messages"][0]) == ["p_005", "p_006"]
+    assert _last_image_label(second["messages"][0]).startswith("【仅作参考的前格")
 
     # 每次调用都关掉思考链
     for call in client.calls:
