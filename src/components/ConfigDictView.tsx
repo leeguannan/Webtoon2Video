@@ -556,6 +556,40 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
               </span>
             </label>
           </div>
+
+          {/* Patch v4.51 收尾：Stage 4B 章节并发（config.yaml 的 concurrency 段）。 */}
+          <div className="border-t border-slate-100 pt-4 space-y-4">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-700">并发设置（Stage 4B）</h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                写入 config.yaml 的 concurrency 段：单话内章节 / 幕的并发拆拍上限
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                章节并发数 (Stage 4B)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={16}
+                step={1}
+                value={draft.s4Chapters ?? 4}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setDraft({
+                    ...draft,
+                    s4Chapters: Number.isFinite(next) ? Math.min(16, Math.max(1, Math.round(next))) : 4,
+                  });
+                }}
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                同时拆拍的幕数（1~16，默认 4）。出错时只重跑出错的那一幕，已通过的幕零重复请求。
+              </p>
+            </div>
+          </div>
         </div>
       </form>
 

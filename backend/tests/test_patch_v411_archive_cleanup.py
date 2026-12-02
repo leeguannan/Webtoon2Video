@@ -24,7 +24,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from core.config import AppConfig, WorkspaceConfig
-from core.manifest import ARCHIVE_INTERMEDIATE_DIRS, ManifestManager
+from core.manifest import (
+    ARCHIVE_INTERMEDIATE_DIRS,
+    SEG_CACHE_DIR_NAME,
+    ManifestManager,
+)
 from stages import s0_catalog
 from web.job_runner import JobRunner
 from web.server import create_app
@@ -80,6 +84,12 @@ def _build_full_episode(
     # 模拟上轮崩溃残留的渲染工作目录（归档必须清掉）。
     (out_dir / "_work").mkdir(parents=True, exist_ok=True)
     (out_dir / "_work" / "seg_0000.mp4").write_bytes(b"stale-segment")
+    # Patch v4.51 收尾：Stage 7 分段级增量缓存（单话目录，无法跨话复用，
+    # 归档必须与 _work 一并清掉）。
+    (out_dir / SEG_CACHE_DIR_NAME).mkdir(parents=True, exist_ok=True)
+    (out_dir / SEG_CACHE_DIR_NAME / "seg_v_0123456789abcdef.mp4").write_bytes(
+        b"segment-cache"
+    )
 
     episode_id = f"{series_id}_ep_{episode_no:03d}"
     out_path = out_dir / f"{episode_id}.mp4"
@@ -145,6 +155,8 @@ def test_archive_clears_intermediates_and_merges_hardlinks(tmp_path: Path) -> No
 
     # 工作目录与本话快照删除；成片与 manifest 保留。
     assert not (ep_dir / "07_out" / "_work").exists()
+    # Patch v4.51 收尾：分段缓存（单话目录，无法跨话复用）随归档一并删除。
+    assert not (ep_dir / "07_out" / SEG_CACHE_DIR_NAME).exists()
     assert not (series_dir / "bible_snapshots" / "ep_001.json").exists()
     assert out_path.is_file()
     assert out_path.stat().st_size == len(VIDEO_BYTES)
@@ -247,6 +259,35 @@ def test_second_archive_is_safe_and_freed_zero(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # B. HTTP API 级
 # ---------------------------------------------------------------------------
+def test_seg_cache_counts_as_reclaimable_and_disappears_after_archive(
+    tmp_path: Path,
+) -> None:
+    """Patch v4.51 收尾：分段缓存计入可回收字节，归档后目录被清掉。"""
+    series_id, series_dir, config = _register_series(tmp_path)
+    ep_dir = _build_full_episode(series_dir, series_id=series_id)
+    seg_cache_dir = ep_dir / "07_out" / SEG_CACHE_DIR_NAME
+    seg_cache_bytes = sum(p.stat().st_size for p in seg_cache_dir.iterdir())
+    assert seg_cache_bytes > 0
+
+    client = TestClient(create_app(config))
+    episode_id = f"{series_id}_ep_001"
+
+    # 归档前：可回收字节必须包含分段缓存体积。
+    series_resp = client.get(f"/api/series/{series_id}")
+    assert series_resp.status_code == 200
+    items = {ep["episode_id"]: ep for ep in series_resp.json()["episodes"]}
+    assert items[episode_id]["reclaimable_bytes"] >= seg_cache_bytes
+
+    # 归档后：分段缓存目录消失，可回收字节归零。
+    resp = client.post(f"/api/episodes/{episode_id}/cleanup-intermediates")
+    assert resp.status_code == 200
+    assert not seg_cache_dir.exists()
+
+    series_resp = client.get(f"/api/series/{series_id}")
+    items = {ep["episode_id"]: ep for ep in series_resp.json()["episodes"]}
+    assert items[episode_id]["reclaimable_bytes"] == 0
+
+
 def test_cleanup_api_success_keeps_done_status_and_duration(tmp_path: Path) -> None:
     series_id, series_dir, config = _register_series(tmp_path)
     _build_full_episode(series_dir, series_id=series_id)

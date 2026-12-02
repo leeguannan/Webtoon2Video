@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from PIL import Image
 
 from core.schemas import (
@@ -774,3 +775,57 @@ def test_segment_cache_second_pass_is_all_hit(tmp_path: Path, monkeypatch: pytes
     assert [call for call in calls if "-an" in call] == [], "第二遍必须全段命中缓存"
     assert sorted(cache_dir.glob("seg_v_*.mp4")) == cached
     assert out_path.is_file() and out_path.stat().st_size > 0
+
+
+# ---------------------------------------------------------------------------
+# 配置 API：Stage 4B 章节并发（s4Chapters）往返（Patch v4.51 收尾）
+# ---------------------------------------------------------------------------
+def test_config_api_exposes_and_persists_s4_chapters(tmp_path: Path) -> None:
+    """GET /api/config 回显 s4Chapters；PUT 落 config.yaml 的 concurrency 段。"""
+    from fastapi.testclient import TestClient
+
+    from core.config import AppConfig, WorkspaceConfig
+    from web.server import create_app
+
+    config = AppConfig(workspace=WorkspaceConfig(root=tmp_path))
+    client = TestClient(create_app(config))
+
+    # 默认值：4（与后端 ConcurrencyConfig.s4_chapters 一致）。
+    resp = client.get("/api/config")
+    assert resp.status_code == 200
+    assert resp.json()["s4Chapters"] == 4
+
+    # PUT 改成 8 → 回显 + 落盘。
+    resp = client.put("/api/config", json={"s4Chapters": 8})
+    assert resp.status_code == 200
+    assert resp.json()["s4Chapters"] == 8
+    saved = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+    assert saved["concurrency"]["s4_chapters"] == 8
+
+    # 越界值直接 400，不写盘。
+    for bad in (0, 17):
+        resp = client.put("/api/config", json={"s4Chapters": bad})
+        assert resp.status_code == 400
+    saved = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+    assert saved["concurrency"]["s4_chapters"] == 8
+
+
+@pytest.mark.anyio
+async def test_stage4b_honors_chapter_concurrency_override(tmp_path) -> None:
+    """Patch v4.51 收尾：chapter_concurrency=1 时章节串行，峰值并发为 1。"""
+    series_dir, board_path = _make_series(tmp_path)
+    client = _ConcurrentLLM()
+
+    script, _script_path = await s4_scriptwriter.run_stage4(
+        series_dir,
+        2,
+        client,
+        model="qwen-plus",
+        episode_id="wt_v451_ep_002",
+        series_title="测试漫画",
+        storyboard_path=board_path,
+        chapter_concurrency=1,
+    )
+
+    assert client.max_active == 1, "并发上限 1 时章节必须串行"
+    assert script.beats

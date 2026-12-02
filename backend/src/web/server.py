@@ -81,6 +81,7 @@ from core.config import (
 from core.subtitle_render import FONT_CANDIDATES
 from core.manifest import (
     ARCHIVE_INTERMEDIATE_DIRS,
+    SEG_CACHE_DIR_NAME,
     ManifestManager,
     dir_size,
     infer_stage_artifacts,
@@ -1380,6 +1381,8 @@ class ConfigUpdateRequest(BaseModel):
     videoEncoder: str | None = None
     #: Patch v4.51：Stage 7 分段级内容寻址增量缓存开关（07_out/_seg_cache/）。
     enableSegmentCache: bool | None = None
+    #: Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发拆拍上限（1~16，默认 4）。
+    s4Chapters: int | None = None
     #: Patch v3.3 Patch 15：Stage 4A 说书体模型（qwen4-max / qwen3.8-max …）。
     storyModel: str | None = None
     ttsModel: str | None = None
@@ -2114,11 +2117,12 @@ class WorkspaceView:
 
         可回收口径与 ``ManifestManager.archive_episode_keep_video`` 的删除
         范围严格一致：过程目录（含 ``03b_scenes``）、``07_out/_work``、
-        本话 bible 快照；成片与 ``manifest.json`` 不算可回收。
+        ``07_out/_seg_cache``、本话 bible 快照；成片与 ``manifest.json``
+        不算可回收。
 
-        Patch v4.51：``07_out/_seg_cache``（Stage 7 分段级增量缓存）计入
-        ``disk_bytes`` 但**不算可回收** —— 归档时保留，供后续话次复用未改动
-        的画面分段。
+        Patch v4.51 收尾：``07_out/_seg_cache``（Stage 7 分段级增量缓存）
+        位于单话目录、无法跨话复用，归档时与 ``_work`` 一并删除，因此
+        **计入可回收字节**，与前后端口径一致。
         """
         episode_dir = self.episode_dir(series_id, episode_no)
         disk_bytes = dir_size(episode_dir)
@@ -2126,6 +2130,7 @@ class WorkspaceView:
         for dirname in ARCHIVE_INTERMEDIATE_DIRS:
             reclaimable += dir_size(episode_dir / dirname)
         reclaimable += dir_size(episode_dir / "07_out" / "_work")
+        reclaimable += dir_size(episode_dir / "07_out" / SEG_CACHE_DIR_NAME)
         snapshot = (
             self.registry.series_dir(series_id)
             / "bible_snapshots"
@@ -4831,6 +4836,7 @@ def create_app(
         models = dict(data.get("models") or {})
         render = dict(data.get("render") or {})
         tts = dict(data.get("tts") or {})
+        concurrency = dict(data.get("concurrency") or {})
         if payload.bailianBaseUrl:
             api["base_url"] = payload.bailianBaseUrl
         if payload.timeoutS is not None:
@@ -4854,6 +4860,16 @@ def create_app(
         if payload.enableSegmentCache is not None:
             # Patch v4.51：分段级内容寻址增量缓存开关。
             render["enable_segment_cache"] = bool(payload.enableSegmentCache)
+        if payload.s4Chapters is not None:
+            # Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发拆拍上限。
+            # 越界值直接 400，避免把单话并发开过猛拖垮模型端限流。
+            chapters = int(payload.s4Chapters)
+            if not 1 <= chapters <= 16:
+                raise HTTPException(
+                    status_code=400,
+                    detail="s4Chapters 必须在 1~16 之间（默认 4）",
+                )
+            concurrency["s4_chapters"] = chapters
         if payload.storyModel:
             # Patch v3.3 Patch 15：4A 故事模型可在 Web 端切换（留空则回退 script）。
             models["story_model"] = payload.storyModel
@@ -4886,6 +4902,8 @@ def create_app(
             data["render"] = render
         if tts:
             data["tts"] = tts
+        if concurrency:
+            data["concurrency"] = concurrency
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
@@ -4983,6 +5001,8 @@ def _config_payload(config: AppConfig) -> dict[str, Any]:
         # Patch v4.51：Stage 7 编码器策略 + 分段级增量缓存开关。
         "videoEncoder": config.render.video_encoder,
         "enableSegmentCache": config.render.enable_segment_cache,
+        # Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发拆拍上限。
+        "s4Chapters": config.concurrency.s4_chapters,
         "ttsModel": config.models.tts,
         # Patch v3.4 Patch 16：TTS 模型下拉（百炼 / MiniMax / Edge）。
         "ttsModelOptions": list(TTS_MODEL_OPTIONS),

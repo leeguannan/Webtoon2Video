@@ -5927,6 +5927,8 @@ async def run_stage4(
     vision_model: str = "",
     panels_dir: str | Path | None = None,
     reset_storyboard: bool = False,
+    #: Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发上限（None = 用配置默认值）。
+    chapter_concurrency: int | None = None,
 ) -> tuple[NarrationScript, Path]:
     """执行 Stage 4：出稿 → 落盘 → 更新记忆与快照，返回 ``(剧本, script.json 路径)``。
 
@@ -6010,6 +6012,8 @@ async def run_stage4(
         canonicalizer=episode_canonicalizer,
         series_dir=series_root,
         style_profile=style_profile,
+        # Patch v4.51 收尾：章节并发上限由配置下发（None 时用默认 4）。
+        chapter_concurrency=chapter_concurrency,
     )
     # Patch v4.0 Patch 20.1：auto 版镜头组**总是**回写（把整幕视觉复核得到的
     # visual_recap 落盘，下次打开镜头编排 Tab 直接能看到摘要）；

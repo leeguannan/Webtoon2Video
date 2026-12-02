@@ -241,7 +241,10 @@ class ConcurrencyConfig(_StrictModel):
     #:
     #: 配合「失败幕精准单幕局部重试」，重试时只重跑出错的那一幕，
     #: 已通过的幕零重复请求。
-    s4_chapters: int = 4
+    #:
+    #: Patch v4.51 收尾：接入 ``GET/PUT /api/config``（前端字段 ``s4Chapters``），
+    #: 上限 16 路，防止误填把单话并发开过猛。
+    s4_chapters: int = Field(default=4, ge=1, le=16)
 
 
 class AppConfig(_StrictModel):

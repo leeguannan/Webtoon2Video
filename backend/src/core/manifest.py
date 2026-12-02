@@ -74,6 +74,16 @@ ARCHIVE_INTERMEDIATE_DIRS: tuple[str, ...] = (
     "06_plan",
 )
 
+#: Patch v4.51 收尾：Stage 7 分段级增量缓存目录名（``07_out/_seg_cache``）。
+#:
+#: 与 ``stages.s7_renderer._SEG_CACHE_DIR_NAME`` 保持一致；``core`` 不反向依赖
+#: ``stages``，故此处按字面量维护一份。
+#:
+#: 该目录位于**单话目录**下（``episodes/ep_XXX/07_out/_seg_cache``），
+#: 无法跨话复用；归档清理本话中间产物后它同样失去保留意义，
+#: 因此归档时与 ``07_out/_work`` 一并删除。
+SEG_CACHE_DIR_NAME = "_seg_cache"
+
 
 def dir_size(path: Path) -> int:
     """递归统计目录内全部文件的逻辑字节数（不跟随符号链接）。"""
@@ -406,6 +416,8 @@ class ManifestManager:
         * ``01_raw`` / ``02_panels`` / ``03_vision`` / ``03b_scenes`` /
           ``04_script`` / ``05_audio`` / ``06_plan``；
         * ``07_out/_work`` 渲染工作目录；
+        * ``07_out/_seg_cache`` Stage 7 分段缓存（Patch v4.51 收尾：单话目录，
+          无法跨话复用，归档后无保留意义）；
         * ``bible_snapshots/ep_{no:03d}.json`` 本话快照。
 
         明确不碰：``07_out/*.mp4`` 成片、本话 ``manifest.json``、
@@ -482,8 +494,10 @@ class ManifestManager:
                     except OSError:  # pragma: no cover - 权限异常不阻断整体清理
                         pass
 
-        # 渲染工作目录（07_out/_work）与本话剧情快照；成片与 manifest 不动。
+        # 渲染工作目录（07_out/_work）、分段缓存（07_out/_seg_cache）
+        # 与本话剧情快照；成片与 manifest 不动。
         shutil.rmtree(out_dir / "_work", ignore_errors=True)
+        shutil.rmtree(out_dir / SEG_CACHE_DIR_NAME, ignore_errors=True)
         snapshot = (
             self.series_dir / "bible_snapshots" / f"ep_{episode_no:03d}.json"
         )

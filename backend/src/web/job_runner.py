@@ -749,6 +749,8 @@ class JobRunner:
                 panels_dir=panels_dir,
                 vision_client=llm_client,
                 vision_model=vision_model,
+                # Patch v4.51 收尾：章节并发上限走全局配置（可在配置页调整）。
+                chapter_concurrency=_resolve_chapter_concurrency(self),
             )
             # Patch v4.47：S4 之后自动跑一轮 AI 校正。
             # 校正失败**只告警**，绝不把 S4 任务带崩（保留 S4 原始剧本）。
@@ -931,6 +933,21 @@ class JobRunner:
                 "error": state.error,
             },
         )
+
+
+def _resolve_chapter_concurrency(runner: Any) -> int | None:
+    """Patch v4.51 收尾：读取全局配置里的 Stage 4B 章节并发上限。
+
+    拿不到配置（测试替身等）时返回 ``None``，由
+    :func:`stages.s4_scriptwriter.write_episode_script` 回落到默认并发数，
+    行为与旧路径完全一致。
+    """
+    concurrency = getattr(getattr(runner, "config", None), "concurrency", None)
+    value = getattr(concurrency, "s4_chapters", None)
+    try:
+        return int(value) if value else None
+    except (TypeError, ValueError):  # pragma: no cover - 配置异常回落默认
+        return None
 
 
 def _default_llm(config: AppConfig) -> Any:

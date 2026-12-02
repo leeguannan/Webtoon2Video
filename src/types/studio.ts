@@ -660,6 +660,8 @@ export interface StudioConfig {
   videoEncoder?: VideoEncoder;
   /** Patch v4.51：Stage 7 分段级内容寻址缓存（缺省 true；缓存目录 07_out/_seg_cache/）。 */
   enableSegmentCache?: boolean;
+  /** Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发拆拍上限（缺省 4，范围 1~16）。 */
+  s4Chapters?: number;
 }
 
 export interface PronunciationRule {
