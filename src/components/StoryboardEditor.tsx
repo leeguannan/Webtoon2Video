@@ -14,15 +14,21 @@ import {
   Lock,
   Merge,
   Music,
+  Pencil,
   Plus,
   RotateCcw,
   Save,
   Scissors,
+  UserCheck,
   X,
 } from 'lucide-react';
 import type {
+  DialogueBubble,
   EpisodeItem,
   EpisodeStoryboard,
+  PanelVisionUpdatePayload,
+  PanelVisionUpdateResponse,
+  ReplaceVisionSpeakerResponse,
   StoryboardGenerateResponse,
   StoryboardPanelInfo,
   StoryboardScene,
@@ -40,6 +46,34 @@ function panelThumbUrl(url: string, width: number): string {
   return `${url}${url.includes('?') ? '&' : '?'}w=${width}`;
 }
 
+/** Patch v4.58：说话人后缀（独白 / 回忆）——批量纠偏时按主名汇总候选。 */
+const SPEAKER_SUFFIX_RE = /\s*[（(](内心独白|回忆)[）)]\s*$/;
+
+/** 去掉「(内心独白)」这类后缀，取说话人主名。 */
+function baseSpeakerName(speaker: string): string {
+  return speaker.replace(SPEAKER_SUFFIX_RE, '').trim();
+}
+
+/**
+ * Patch v4.58：汇总本幕所有对白里出现过的说话人主名（去后缀、去重）。
+ *
+ * 用于「批量纠偏角色」的下拉候选——用户在截图里看到连续 3 格都把短发男
+ * 认成了同一个人名，选一次就能一次改掉整幕。
+ */
+function collectSceneSpeakerNames(
+  scene: StoryboardScene,
+  panelIndex: Record<string, StoryboardPanelInfo>
+): string[] {
+  const names: string[] = [];
+  scene.panel_ids.forEach((panelId) => {
+    (panelIndex[panelId]?.dialogues ?? []).forEach((d) => {
+      const base = baseSpeakerName(d.speaker_guess ?? '');
+      if (base && !names.includes(base)) names.push(base);
+    });
+  });
+  return names;
+}
+
 interface StoryboardEditorProps {
   episode: EpisodeItem;
   /** 后台任务已提交（S4 重生成或 S4→S7 一键制片）。 */
@@ -48,6 +82,32 @@ interface StoryboardEditorProps {
   onSwitchToScriptTab: () => void;
   /** 首屏镜头组数加载完成后回传，用于父组件 Tab 标题显示计数。 */
   onScenesLoaded?: (count: number) => void;
+  /**
+   * Patch v4.58：作品已登记角色名列表，用于「改认人 / 批量纠偏」的候选下拉。
+   */
+  knownCharacters?: string[];
+  /**
+   * Patch v4.58：单格识图修正（画面摘要 / 对白说话人）。
+   */
+  onUpdatePanelVision?: (
+    episodeId: string,
+    panelId: string,
+    payload: PanelVisionUpdatePayload
+  ) => Promise<PanelVisionUpdateResponse | null>;
+  /**
+   * Patch v4.58：本幕 / 整话一键替换错认名字。
+   */
+  onReplaceVisionSpeaker?: (
+    episodeId: string,
+    fromName: string,
+    toName: string,
+    panelIds?: string[],
+    replaceInSummary?: boolean
+  ) => Promise<ReplaceVisionSpeakerResponse | null>;
+  /**
+   * Patch v4.58：纠偏落盘后把受影响面板快照同步回父级 EpisodeItem.panels。
+   */
+  onVisionPanelsPatched?: (updatedPanels: PanelVisionUpdateResponse[]) => void;
 }
 
 type BusyKind = '' | 'loading' | 'saving' | 'reset' | 'phase1' | 'full';
@@ -335,6 +395,19 @@ interface SceneCardProps {
   addManualQuote: (sceneId: string) => void;
   setQuoteDraft: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   toggleRecap: (sceneIndex: number) => void;
+  // ---- Patch v4.58：识图纠偏 ----
+  knownCharacters: string[];
+  onUpdatePanelVision?: (
+    panelId: string,
+    payload: PanelVisionUpdatePayload
+  ) => Promise<PanelVisionUpdateResponse | null>;
+  onReplaceVisionSpeaker?: (
+    fromName: string,
+    toName: string,
+    panelIds: string[],
+    replaceInSummary: boolean
+  ) => Promise<ReplaceVisionSpeakerResponse | null>;
+  onVisionPanelsPatched?: (updatedPanels: PanelVisionUpdateResponse[]) => void;
 }
 
 const SceneCard = React.memo(function SceneCard({
@@ -360,7 +433,79 @@ const SceneCard = React.memo(function SceneCard({
   addManualQuote,
   setQuoteDraft,
   toggleRecap,
+  knownCharacters,
+  onUpdatePanelVision,
+  onReplaceVisionSpeaker,
+  onVisionPanelsPatched,
 }: SceneCardProps) {
+  // Patch v4.58：单格内联纠偏 + 本幕批量纠偏。
+  // 一次只展开一格，避免 200~300 格的话次把页面撑爆。
+  const [editingPanelId, setEditingPanelId] = useState<string | null>(null);
+  const [draftSummary, setDraftSummary] = useState('');
+  const [draftDialogues, setDraftDialogues] = useState<DialogueBubble[]>([]);
+  const [savingPanel, setSavingPanel] = useState(false);
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkFrom, setBulkFrom] = useState('');
+  const [bulkTo, setBulkTo] = useState('');
+  const [bulkReplaceSummary, setBulkReplaceSummary] = useState(true);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkNotice, setBulkNotice] = useState('');
+
+  /** 本幕所有对白中出现过的说话人主名（批量纠偏的原错认名候选）。 */
+  const sceneSpeakerNames = useMemo(
+    () => collectSceneSpeakerNames(scene, panelIndex),
+    [scene, panelIndex]
+  );
+
+  const startEdit = (panelId: string) => {
+    const info = panelIndex[panelId];
+    if (!info) return;
+    setEditingPanelId((prev) => (prev === panelId ? null : panelId));
+    setDraftSummary(info.scene_summary ?? '');
+    setDraftDialogues((info.dialogues ?? []).map((d) => ({ ...d })));
+  };
+
+  const savePanelEdit = async (panelId: string) => {
+    if (!onUpdatePanelVision) return;
+    setSavingPanel(true);
+    try {
+      const res = await onUpdatePanelVision(panelId, {
+        scene_summary: draftSummary,
+        dialogues: draftDialogues,
+        clear_warnings: true,
+      });
+      if (res) {
+        onVisionPanelsPatched?.([res]);
+        setEditingPanelId(null);
+      }
+    } finally {
+      setSavingPanel(false);
+    }
+  };
+
+  const applyBulkReplace = async () => {
+    if (!onReplaceVisionSpeaker) return;
+    const from = bulkFrom.trim();
+    const to = bulkTo.trim();
+    if (!from || !to || from === to) {
+      setBulkNotice('请填写「原错认名」与「替换为」，且两者不能相同');
+      return;
+    }
+    setBulkBusy(true);
+    setBulkNotice('');
+    try {
+      const res = await onReplaceVisionSpeaker(from, to, scene.panel_ids, bulkReplaceSummary);
+      if (res) {
+        onVisionPanelsPatched?.(res.updated_panels);
+        setBulkNotice(
+          `已替换 ${res.replaced_dialogues} 条对白、${res.replaced_summaries} 处画面描述`
+        );
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   return (
     <section
       className={`bg-white border rounded-xl overflow-hidden [content-visibility:auto] [contain-intrinsic-size:auto_600px] ${
@@ -430,6 +575,19 @@ const SceneCard = React.memo(function SceneCard({
             合并到上一幕
           </button>
         )}
+        {/* Patch v4.58：本幕一键批量纠偏角色（识图把陌生人认成熟人时用）。 */}
+        <button
+          type="button"
+          onClick={() => {
+            setBulkOpen((prev) => !prev);
+            setBulkNotice('');
+          }}
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-amber-700 border border-amber-200 bg-amber-50 rounded-lg hover:bg-amber-100 cursor-pointer"
+          title="把本幕对白里认错的名字一次性改掉"
+        >
+          <UserCheck className="w-3.5 h-3.5" />
+          批量纠偏角色
+        </button>
         {(scene.bgm_mood || scene.bgm_suggestion) && (
           <span
             className="inline-flex items-center gap-1.5 rounded-full border border-violet-200 bg-violet-50 px-2.5 py-1 text-[11px] text-violet-700"
@@ -444,6 +602,80 @@ const SceneCard = React.memo(function SceneCard({
         )}
       </div>
 
+      {/* Patch v4.58：本幕批量纠偏行内条 */}
+      {bulkOpen && (
+        <div className="px-4 py-3 border-b border-amber-100 bg-amber-50/60 space-y-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-amber-900 font-medium">批量纠偏角色</span>
+            <label className="inline-flex items-center gap-1 text-slate-600">
+              原错认名
+              <input
+                list="v458-bulk-from"
+                value={bulkFrom}
+                onChange={(e) => setBulkFrom(e.target.value)}
+                placeholder="如：恩彗"
+                className="w-28 px-2 py-1 text-xs border border-amber-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+              />
+            </label>
+            <datalist id="v458-bulk-from">
+              {sceneSpeakerNames.map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+            <label className="inline-flex items-center gap-1 text-slate-600">
+              替换为
+              <input
+                list="v458-bulk-to"
+                value={bulkTo}
+                onChange={(e) => setBulkTo(e.target.value)}
+                placeholder="如：道振 / 未知短发男子"
+                className="w-40 px-2 py-1 text-xs border border-amber-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+              />
+            </label>
+            <datalist id="v458-bulk-to">
+              {knownCharacters.map((name) => (
+                <option key={name} value={name} />
+              ))}
+              <option value="未知角色" />
+            </datalist>
+            <label className="inline-flex items-center gap-1 text-slate-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={bulkReplaceSummary}
+                onChange={(e) => setBulkReplaceSummary(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              同时替换本幕画面描述中的该名字
+            </label>
+            <button
+              type="button"
+              onClick={() => void applyBulkReplace()}
+              disabled={bulkBusy}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-amber-600 rounded-lg hover:bg-amber-700 cursor-pointer disabled:opacity-50"
+            >
+              {bulkBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <UserCheck className="w-3 h-3" />}
+              应用到本幕
+            </button>
+          </div>
+          {sceneSpeakerNames.length > 0 && (
+            <p className="text-[11px] text-amber-800/80">
+              本幕出现过的说话人：
+              {sceneSpeakerNames.map((name) => (
+                <button
+                  key={name}
+                  type="button"
+                  onClick={() => setBulkFrom(name)}
+                  className="mx-1 px-1.5 py-0.5 rounded bg-white border border-amber-200 hover:bg-amber-100 cursor-pointer"
+                >
+                  {name}
+                </button>
+              ))}
+            </p>
+          )}
+          {bulkNotice && <p className="text-[11px] text-amber-900">{bulkNotice}</p>}
+        </div>
+      )}
+
       {/* 幕内换序规则提示：不同分镜不可互换（后端要求幕内单调不减） */}
       {scene.panel_ids.length > 1 && (
         <p className="px-4 pt-3 text-[11px] text-slate-500">
@@ -456,10 +688,15 @@ const SceneCard = React.memo(function SceneCard({
         {scene.panel_ids.map((panelId, localIdx) => {
           const info = panelIndex[panelId];
           const isLastPanel = scene.panel_ids.length <= 1;
+          const isEditing = editingPanelId === panelId;
+          const warnings = info?.vision_warnings ?? [];
           return (
             // 同一分镜可以在本幕出现多次（多句解说复用同一画面），
             // 所以 key 必须带索引，否则 React 会报重复 key。
-            <div key={`${panelId}-${localIdx}`} className="shrink-0 w-44 space-y-1.5">
+            <div
+              key={`${panelId}-${localIdx}`}
+              className={`shrink-0 space-y-1.5 ${isEditing ? 'w-[22rem]' : 'w-44'}`}
+            >
               <div className="relative group">
                 <img
                   src={panelThumbUrl(info?.image_url ?? '', 360)}
@@ -472,6 +709,16 @@ const SceneCard = React.memo(function SceneCard({
                 <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[10px] font-mono-tabular">
                   {panelId}
                 </span>
+                {/* Patch v4.58：识图存疑告警角标（性别/外貌冲突、未出场说话人）。 */}
+                {warnings.length > 0 && (
+                  <span
+                    className="absolute top-1.5 right-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/95 text-white text-[10px] font-medium shadow-xs"
+                    title={warnings.join('\n')}
+                  >
+                    <AlertCircle className="w-3 h-3" />
+                    识图存疑
+                  </span>
+                )}
                 {/* 移除本幕的这一格：只剩 1 格时禁用，避免把幕清空 */}
                 <button
                   type="button"
@@ -553,42 +800,138 @@ const SceneCard = React.memo(function SceneCard({
                     )}
                 </div>
               </div>
-              <p className="text-[11px] text-slate-500 line-clamp-2 leading-snug">
-                {info?.scene_summary || '（无画面描述）'}
-              </p>
-              {/* 气泡：点击加入 / 移出必保台词 */}
-              {info?.dialogues?.length ? (
-                <div className="space-y-1">
-                  {info.dialogues.map((d, dIdx) => {
-                    const locked = scene.locked_quotes.includes(d.text);
-                    return (
-                      <button
-                        key={dIdx}
-                        type="button"
-                        onClick={() => toggleQuote(scene.scene_id, d.text)}
-                        className={`w-full text-left px-2 py-1 rounded-md border text-[11px] leading-snug transition-colors cursor-pointer ${
-                          locked
-                            ? 'border-amber-300 bg-amber-50 text-amber-900'
-                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300'
-                        }`}
-                        title={locked ? '点击移出必保台词' : '点击锁定为必保台词'}
-                      >
-                        <span className="flex items-start gap-1">
-                          {locked ? <Lock className="w-3 h-3 mt-0.5 shrink-0" /> : <Plus className="w-3 h-3 mt-0.5 shrink-0" />}
-                          <span>
-                            <span className="font-medium">{d.speaker_guess}：</span>
-                            {d.text}
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })}
+              {isEditing ? (
+                /* Patch v4.58：单格内联纠偏面板（画面摘要 + 逐条对白说话人/台词）。 */
+                <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/50 p-2">
+                  <textarea
+                    value={draftSummary}
+                    onChange={(e) => setDraftSummary(e.target.value)}
+                    rows={3}
+                    placeholder="画面描述"
+                    className="w-full px-2 py-1.5 text-[11px] leading-snug border border-amber-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                  />
+                  {draftDialogues.map((d, dIdx) => (
+                    <div key={dIdx} className="space-y-1">
+                      <input
+                        list="v458-speaker-candidates"
+                        value={d.speaker_guess}
+                        onChange={(e) =>
+                          setDraftDialogues((prev) =>
+                            prev.map((item, idx) =>
+                              idx === dIdx ? { ...item, speaker_guess: e.target.value } : item
+                            )
+                          )
+                        }
+                        placeholder="说话人"
+                        className="w-full px-2 py-1 text-[11px] border border-amber-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                      />
+                      <textarea
+                        value={d.text}
+                        onChange={(e) =>
+                          setDraftDialogues((prev) =>
+                            prev.map((item, idx) =>
+                              idx === dIdx ? { ...item, text: e.target.value } : item
+                            )
+                          )
+                        }
+                        rows={2}
+                        placeholder="台词"
+                        className="w-full px-2 py-1 text-[11px] leading-snug border border-amber-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                      />
+                    </div>
+                  ))}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void savePanelEdit(panelId)}
+                      disabled={savingPanel}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-white bg-amber-600 rounded-md hover:bg-amber-700 cursor-pointer disabled:opacity-50"
+                    >
+                      {savingPanel ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Save className="w-3 h-3" />
+                      )}
+                      保存修正
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingPanelId(null)}
+                      className="px-2 py-1 text-[11px] text-slate-600 border border-slate-200 rounded-md hover:bg-white cursor-pointer"
+                    >
+                      取消
+                    </button>
+                  </div>
                 </div>
-              ) : null}
+              ) : (
+                <>
+                  <p className="text-[11px] text-slate-500 line-clamp-2 leading-snug">
+                    {info?.scene_summary || '（无画面描述）'}
+                  </p>
+                  {/* Patch v4.58：单格快捷纠偏入口。 */}
+                  {onUpdatePanelVision && (
+                    <button
+                      type="button"
+                      onClick={() => startEdit(panelId)}
+                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium cursor-pointer ${
+                        warnings.length > 0
+                          ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                          : 'bg-slate-100 text-slate-600 border border-slate-200 hover:bg-slate-200'
+                      }`}
+                      title="修正该格的画面描述与对白说话人"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      改认人/摘要
+                    </button>
+                  )}
+                  {warnings.length > 0 && (
+                    <p className="text-[10px] leading-snug text-amber-800 line-clamp-3">
+                      {warnings.join('；')}
+                    </p>
+                  )}
+                  {/* 气泡：点击加入 / 移出必保台词 */}
+                  {info?.dialogues?.length ? (
+                    <div className="space-y-1">
+                      {info.dialogues.map((d, dIdx) => {
+                        const locked = scene.locked_quotes.includes(d.text);
+                        return (
+                          <button
+                            key={dIdx}
+                            type="button"
+                            onClick={() => toggleQuote(scene.scene_id, d.text)}
+                            className={`w-full text-left px-2 py-1 rounded-md border text-[11px] leading-snug transition-colors cursor-pointer ${
+                              locked
+                                ? 'border-amber-300 bg-amber-50 text-amber-900'
+                                : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300'
+                            }`}
+                            title={locked ? '点击移出必保台词' : '点击锁定为必保台词'}
+                          >
+                            <span className="flex items-start gap-1">
+                              {locked ? <Lock className="w-3 h-3 mt-0.5 shrink-0" /> : <Plus className="w-3 h-3 mt-0.5 shrink-0" />}
+                              <span>
+                                <span className="font-medium">{d.speaker_guess}：</span>
+                                {d.text}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </>
+              )}
             </div>
           );
         })}
       </div>
+      {/* Patch v4.58：说话人候选（作品已知角色 + 未知角色 + 旁白）。 */}
+      <datalist id="v458-speaker-candidates">
+        {knownCharacters.map((name) => (
+          <option key={name} value={name} />
+        ))}
+        <option value="未知角色" />
+        <option value="旁白" />
+      </datalist>
 
       {/* 行内提示：本幕只剩 1 格（硬约束） + 与后端校验冲突的顺序/重复提示 */}
       {(scene.panel_ids.length <= 1 || issues.length > 0) && (
@@ -786,6 +1129,10 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
   onJobSubmitted,
   onSwitchToScriptTab,
   onScenesLoaded,
+  knownCharacters = [],
+  onUpdatePanelVision,
+  onReplaceVisionSpeaker,
+  onVisionPanelsPatched,
 }) => {
   const [data, setData] = useState<EpisodeStoryboard | null>(null);
   const [scenes, setScenes] = useState<StoryboardScene[]>([]);
@@ -884,8 +1231,43 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
     return map;
   }, [scenes]);
 
+  /**
+   * Patch v4.58：识图纠偏后的本地覆盖。
+   *
+   * 后端 storyboard 接口不会自动回带最新 vision.json，这里把纠偏结果
+   * 合并进本地索引，做到「点完即见」，不用整页刷新。
+   */
+  const [visionPatches, setVisionPatches] = useState<Record<string, StoryboardPanelInfo>>({});
+
+  /** 把纠偏结果合并进本地覆盖表。 */
+  const applyVisionPatches = useCallback(
+    (updatedPanels: PanelVisionUpdateResponse[]) => {
+      if (updatedPanels.length === 0) return;
+      setVisionPatches((prev) => {
+        const next = { ...prev };
+        updatedPanels.forEach((upd) => {
+          const base = next[upd.panel_id];
+          next[upd.panel_id] = {
+            panel_id: upd.panel_id,
+            image_url: base?.image_url ?? '',
+            scene_summary: upd.scene_summary,
+            dialogues: upd.dialogues,
+            vision_warnings: upd.vision_warnings,
+          };
+        });
+        return next;
+      });
+      onVisionPanelsPatched?.(updatedPanels);
+    },
+    [onVisionPanelsPatched]
+  );
+
   /** 面板索引（幕卡片要共享同一份引用，否则 memo 会失效）。 */
-  const panelIndex = useMemo(() => data?.panels_index ?? {}, [data]);
+  const panelIndex = useMemo(() => {
+    const base = data?.panels_index ?? {};
+    if (Object.keys(visionPatches).length === 0) return base;
+    return { ...base, ...visionPatches };
+  }, [data, visionPatches]);
 
   /** 逐幕的顺序/重复引用提示（镜像后端校验，只提示不阻断保存）。 */
   const sceneIssues = useMemo(() => findSceneOrderIssues(scenes), [scenes]);
@@ -1224,6 +1606,25 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
             addManualQuote={addManualQuote}
             setQuoteDraft={setQuoteDraft}
             toggleRecap={toggleRecap}
+            knownCharacters={knownCharacters}
+            onUpdatePanelVision={
+              onUpdatePanelVision
+                ? (panelId, payload) => onUpdatePanelVision(episode.episode_id, panelId, payload)
+                : undefined
+            }
+            onReplaceVisionSpeaker={
+              onReplaceVisionSpeaker
+                ? (fromName, toName, panelIds, replaceInSummary) =>
+                    onReplaceVisionSpeaker(
+                      episode.episode_id,
+                      fromName,
+                      toName,
+                      panelIds,
+                      replaceInSummary
+                    )
+                : undefined
+            }
+            onVisionPanelsPatched={applyVisionPatches}
           />
         ))}
       </div>

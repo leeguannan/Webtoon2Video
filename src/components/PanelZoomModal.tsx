@@ -515,6 +515,17 @@ export const PanelZoomModal: React.FC<PanelZoomModalProps> = ({
 
           {/* 右：字幕原文编辑 */}
           <div className="min-h-0 overflow-y-auto p-5 space-y-4 bg-white">
+            {/* Patch v4.58：识图存疑告警（只提示，不在这个弹窗里堆表单）。 */}
+            {(panel?.vision_warnings?.length ?? 0) > 0 && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 space-y-1">
+                <div className="text-[11px] font-semibold text-amber-900">识图存疑</div>
+                {(panel?.vision_warnings ?? []).map((warn, warnIdx) => (
+                  <p key={warnIdx} className="text-[11px] leading-snug text-amber-900/90">
+                    · {warn}
+                  </p>
+                ))}
+              </div>
+            )}
             {panel?.scene_summary && (
               <div>
                 <div className="text-[11px] font-medium text-slate-400 mb-1">画面摘要</div>

@@ -52,8 +52,11 @@ import type {
   OrderViolation,
   OutroMode,
   PanelItem,
+  PanelVisionUpdatePayload,
+  PanelVisionUpdateResponse,
   PronunciationRule,
   RenderQuality,
+  ReplaceVisionSpeakerResponse,
   RerunFromStageHandler,
   ScriptBeat,
   ScriptSaveOutcome,
@@ -150,6 +153,24 @@ interface EpisodeStudioViewProps {
     includeHumanStoryboard?: boolean
   ) => Promise<void> | void;
   onTogglePanelBlank: (episodeId: string, panelId: string) => void;
+  /**
+   * Patch v4.58：单格识图修正（画面摘要 / 对白说话人 / 清除存疑告警）。
+   */
+  onUpdatePanelVision?: (
+    episodeId: string,
+    panelId: string,
+    payload: PanelVisionUpdatePayload
+  ) => Promise<PanelVisionUpdateResponse | null>;
+  /**
+   * Patch v4.58：本幕 / 整话一键替换错认名字。
+   */
+  onReplaceVisionSpeaker?: (
+    episodeId: string,
+    fromName: string,
+    toName: string,
+    panelIds?: string[],
+    replaceInSummary?: boolean
+  ) => Promise<ReplaceVisionSpeakerResponse | null>;
   /**
    * 保存解说稿。返回落盘结果（审核台据此决定是否清掉「未保存改动」标记）。
    * triggerFromStage5=true 表示保存后顺带从 Stage 5 重跑配音与出片。
@@ -2275,6 +2296,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   onRerunFromStage,
   onResetFromStage,
   onTogglePanelBlank,
+  onUpdatePanelVision,
+  onReplaceVisionSpeaker,
   onUpdateBeats,
   onAutoSaveBeats,
   onCheckCharacters,
@@ -2536,6 +2559,13 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     episode.panels[0]?.panel_id ?? ''
   );
   const [showFocusOverlay, setShowFocusOverlay] = useState(true);
+  // Patch v4.58：视觉抽检 Tab 的该格识图就地编辑。
+  const [visionEditOpen, setVisionEditOpen] = useState(false);
+  const [visionDraftSummary, setVisionDraftSummary] = useState('');
+  const [visionDraftDialogues, setVisionDraftDialogues] = useState<
+    { speaker_guess: string; text: string; emotion: PanelItem['dialogues'][number]['emotion'] }[]
+  >([]);
+  const [visionSaving, setVisionSaving] = useState(false);
   const [draftBeats, setDraftBeats] = useState<ScriptBeat[]>(episode.beats);
   /** Patch v4.44：某一幕正在做连招蒙太奇压缩。 */
   const [compressingSceneId, setCompressingSceneId] = useState<string | null>(null);
@@ -3547,6 +3577,50 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
     () => panelMap.get(selectedPanelId) ?? episode.panels[0],
     [panelMap, episode.panels, selectedPanelId]
   );
+
+  // Patch v4.58：切换分镜时同步该格的识图草稿。
+  useEffect(() => {
+    if (!activePanel) return;
+    setVisionDraftSummary(activePanel.scene_summary ?? '');
+    setVisionDraftDialogues(
+      (activePanel.dialogues ?? []).map((d) => ({
+        speaker_guess: d.speaker_guess,
+        text: d.text,
+        emotion: d.emotion,
+      }))
+    );
+    setVisionEditOpen(false);
+  }, [activePanel]);
+
+  /**
+   * Patch v4.58：保存该格识图修正。
+   *
+   * 落盘后把返回的最新面板快照合并进本地 panels，避免整页刷新才能看到效果。
+   */
+  const saveVisionEdit = useCallback(async () => {
+    if (!onUpdatePanelVision || !activePanel) return;
+    setVisionSaving(true);
+    try {
+      const res = await onUpdatePanelVision(episode.episode_id, activePanel.panel_id, {
+        scene_summary: visionDraftSummary,
+        dialogues: visionDraftDialogues,
+        clear_warnings: true,
+      });
+      if (res) {
+        // App 层 handleUpdatePanelVision 已把最新面板同步进 episode.panels，
+        // 这里只需收起编辑框即可看到新内容。
+        setVisionEditOpen(false);
+      }
+    } finally {
+      setVisionSaving(false);
+    }
+  }, [
+    activePanel,
+    episode.episode_id,
+    onUpdatePanelVision,
+    visionDraftDialogues,
+    visionDraftSummary,
+  ]);
 
   // Compute simulated Audio-First timeline from draftBeats
   const timelineSegments = useMemo(() => {
@@ -7323,6 +7397,13 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                                 )}
                                 {p.is_transition_blank ? <span>已跳过</span> : null}
                               </div>
+                              {/* Patch v4.58：识图存疑角标。 */}
+                              {(p.vision_warnings?.length ?? 0) > 0 && (
+                                <p className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[10px]">
+                                  <AlertCircle className="w-3 h-3" />
+                                  识图存疑 {p.vision_warnings?.length} 条
+                                </p>
+                              )}
                             </div>
                           </button>
                         );
@@ -7430,13 +7511,94 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                     </div>
 
                     <div className="space-y-4">
-                      <div>
-                        <div className="text-xs font-medium text-slate-500">
-                          {config.visionModel} 画面描述 (scene_summary)
+                      {/* Patch v4.58：识图存疑告警卡——逐条列出 Stage 3 后置核查结论。 */}
+                      {(activePanel.vision_warnings?.length ?? 0) > 0 && (
+                        <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                            <AlertCircle className="w-3.5 h-3.5" />
+                            识图存疑（{activePanel.vision_warnings?.length} 条）
+                          </div>
+                          {(activePanel.vision_warnings ?? []).map((warn, warnIdx) => (
+                            <p key={warnIdx} className="text-[11px] leading-snug text-amber-900/90">
+                              · {warn}
+                            </p>
+                          ))}
                         </div>
-                        <p className="text-sm text-slate-900 mt-1 leading-relaxed">
-                          {activePanel.scene_summary}
-                        </p>
+                      )}
+
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-xs font-medium text-slate-500">
+                            {config.visionModel} 画面描述 (scene_summary)
+                          </div>
+                          {/* Patch v4.58：该格识图就地编辑。 */}
+                          {onUpdatePanelVision && (
+                            <button
+                              type="button"
+                              onClick={() => setVisionEditOpen((prev) => !prev)}
+                              className="text-[11px] text-blue-700 underline cursor-pointer"
+                            >
+                              {visionEditOpen ? '收起编辑' : '编辑并保存该格识图'}
+                            </button>
+                          )}
+                        </div>
+                        {visionEditOpen ? (
+                          <div className="mt-2 space-y-2">
+                            <textarea
+                              value={visionDraftSummary}
+                              onChange={(e) => setVisionDraftSummary(e.target.value)}
+                              rows={3}
+                              className="w-full px-2.5 py-2 text-xs leading-relaxed border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                            />
+                            {visionDraftDialogues.map((d, dIdx) => (
+                              <div key={dIdx} className="space-y-1">
+                                <input
+                                  list="v458-audit-speakers"
+                                  value={d.speaker_guess}
+                                  onChange={(e) =>
+                                    setVisionDraftDialogues((prev) =>
+                                      prev.map((item, idx) =>
+                                        idx === dIdx ? { ...item, speaker_guess: e.target.value } : item
+                                      )
+                                    )
+                                  }
+                                  className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                                />
+                                <textarea
+                                  value={d.text}
+                                  onChange={(e) =>
+                                    setVisionDraftDialogues((prev) =>
+                                      prev.map((item, idx) =>
+                                        idx === dIdx ? { ...item, text: e.target.value } : item
+                                      )
+                                    )
+                                  }
+                                  rows={2}
+                                  className="w-full px-2.5 py-1.5 text-xs leading-relaxed border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                                />
+                              </div>
+                            ))}
+                            <datalist id="v458-audit-speakers">
+                              {roleNames.map((name) => (
+                                <option key={name} value={name} />
+                              ))}
+                              <option value="未知角色" />
+                              <option value="旁白" />
+                            </datalist>
+                            <button
+                              type="button"
+                              onClick={() => void saveVisionEdit()}
+                              disabled={visionSaving}
+                              className="px-2.5 py-1 text-[11px] font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer disabled:opacity-50"
+                            >
+                              {visionSaving ? '保存中…' : '保存该格识图'}
+                            </button>
+                          </div>
+                        ) : (
+                          <p className="text-sm text-slate-900 mt-1 leading-relaxed">
+                            {activePanel.scene_summary}
+                          </p>
+                        )}
                       </div>
 
                       <div className="pt-3 border-t border-slate-100">
@@ -7516,6 +7678,9 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
                   }}
                   onSwitchToScriptTab={() => setActiveTab('script')}
                   onScenesLoaded={setStoryboardSceneCount}
+                  knownCharacters={roleNames}
+                  onUpdatePanelVision={onUpdatePanelVision}
+                  onReplaceVisionSpeaker={onReplaceVisionSpeaker}
                 />
               </div>
             )}

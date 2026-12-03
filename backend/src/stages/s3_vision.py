@@ -333,11 +333,17 @@ def render_prompt(template: str, mapping: dict[str, str]) -> str:
     return rendered
 
 
-def format_character_block(characters: Any) -> str:
+def format_character_block(characters: Any, *, include_status: bool = True) -> str:
     """把角色名单渲染成 Prompt 片段（兼容 ``CharacterProfile`` 与 ``CharacterReference``）。
 
     Patch v4.56：角色名后强制带 ``[男]/[女]/[性别未知]`` 硬标签，识图模型据此
     做跨性别互斥——男性角色的台词/动作不得张冠李戴到女性角色（或反之）。
+
+    Patch v4.58：新增 ``include_status`` 开关。Stage 3 识图时必须传
+    ``include_status=False``——「当前状态」是剧情关系描述（如「正在某地与某人
+    调查某事」），它会让模型先按剧情猜熟人，再把画面里的陌生人强行认成名单
+    角色。外貌不符即视为未登录新人物。``s3b_scenes`` 等其他调用方保持默认
+    ``include_status=True`` 行为不变。
     """
     lines: list[str] = []
     for character in characters or []:
@@ -347,11 +353,17 @@ def format_character_block(characters: Any) -> str:
         aliases = tuple(getattr(character, "aliases", ()) or ())
         alias_text = f"（别名：{'、'.join(aliases)}）" if aliases else ""
         traits = getattr(character, "visual_traits", "") or ""
-        status = getattr(character, "current_status", "") or ""
-        status_text = f"；当前状态：{status}" if status else ""
         # 旧对象没有 gender 字段时 getattr 回退 "unknown"，输出 [性别未知]。
         gender = str(getattr(character, "gender", "unknown") or "unknown").lower()
         tag = _GENDER_TAG.get(gender, "性别未知")
+        if not include_status:
+            # Patch v4.58：剥离剧情状态，只留性别硬标签 + 别名 + 固有外貌。
+            # 外貌为空时明确要求模型自行用外貌占位，严禁凭剧情硬猜本名。
+            traits_text = traits or "（外貌待补充，严禁仅凭剧情或场景硬猜该角色）"
+            lines.append(f"- {name}[{tag}]{alias_text}：{traits_text}")
+            continue
+        status = getattr(character, "current_status", "") or ""
+        status_text = f"；当前状态：{status}" if status else ""
         lines.append(f"- {name}[{tag}]{alias_text}：{traits}{status_text}")
     return "\n".join(lines)
 
@@ -976,7 +988,10 @@ async def _analyze_tall_panel(
         prompt = render_prompt(
             prompt_template,
             {
-                "CHARACTERS": format_character_block(characters) or "（暂无已知角色）",
+                "CHARACTERS": (
+                    format_character_block(characters, include_status=False)
+                    or "（暂无已知角色）"
+                ),
                 "PANEL_ID": panel_id,
                 "SERIES_TITLE": series_title or "未知作品",
                 "EPISODE_NO": str(episode_no),
@@ -1072,7 +1087,10 @@ async def analyze_panel(
     prompt = render_prompt(
         template if template is not None else load_prompt_template(),
         {
-            "CHARACTERS": format_character_block(characters) or "（暂无已知角色）",
+            "CHARACTERS": (
+                format_character_block(characters, include_status=False)
+                or "（暂无已知角色）"
+            ),
             "PANEL_ID": panel_id,
             "SERIES_TITLE": series_title or "未知作品",
             "EPISODE_NO": str(episode_no),
@@ -1167,7 +1185,10 @@ async def _analyze_panel_batch(
     prompt = render_prompt(
         prompt_template,
         {
-            "CHARACTERS": format_character_block(characters) or "（暂无已知角色）",
+            "CHARACTERS": (
+                format_character_block(characters, include_status=False)
+                or "（暂无已知角色）"
+            ),
             "SERIES_TITLE": series_title or "未知作品",
             "EPISODE_NO": str(episode_no),
             "TARGET_PANEL_IDS": ", ".join(panel_ids),
@@ -1526,6 +1547,407 @@ def is_text_only_card(panel: Any) -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# Patch v4.58：Stage 3 后置确定性核查与安全降级
+# ---------------------------------------------------------------------------
+
+#: 纯物理性别视觉词表——只收录「画面上能直接看见」的性别特征词。
+#:
+#: 严禁收录 ``哥`` / ``姐`` / ``弟弟`` / ``妹妹`` 等**称谓词**：各题材里女性
+#: 称男性为「哥」是常态，拿称谓判性别会大面积误杀。
+_MALE_VISUAL_CUES: tuple[str, ...] = (
+    "男子",
+    "男人",
+    "男性",
+    "少年",
+    "男孩",
+    "男生",
+    "大叔",
+    "老伯",
+    "壮汉",
+    "黑衣男",
+    "短发男",
+    "西装男",
+)
+_FEMALE_VISUAL_CUES: tuple[str, ...] = (
+    "女子",
+    "女人",
+    "女性",
+    "少女",
+    "女孩",
+    "女生",
+    "阿姨",
+    "老妇",
+    "长发女",
+    "黑衣女",
+    "短发女",
+)
+
+#: 画外音 / 远程声源短语——命中即跳过单句与单格的性别互斥判定
+#: （画外音的人根本不在画面里，判性别必然误杀）。
+_REMOTE_SPEECH_MARKERS: tuple[str, ...] = ("画外", "门外", "电话", "手机里")
+
+#: 明确变装 / 发型变更词——命中即跳过发长冲突判定。
+_HAIR_CHANGE_MARKERS: tuple[str, ...] = ("剪发", "假发", "乔装")
+
+#: 短句切分符（中英文标点 + 换行）。
+_CLAUSE_SPLIT_RE = re.compile(r"[。．.!?！？；;，,、\n]")
+
+#: 说话人后缀（内心独白 / 回忆）——取主名时剥掉。
+_SPEAKER_SUFFIXES: tuple[str, ...] = (
+    "(内心独白)",
+    "（内心独白）",
+    "(回忆)",
+    "（回忆）",
+)
+
+
+def _base_speaker_name(speaker_guess: str) -> str:
+    """取说话人主名：剥掉 ``(内心独白)`` / ``（回忆）`` 等后缀。"""
+    name = str(speaker_guess or "").strip()
+    for suffix in _SPEAKER_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)].strip()
+    return name
+
+
+def _summary_mentions_character(panel: PanelVisionInfo, names: tuple[str, ...]) -> bool:
+    """该格**画面摘要**是否提到过指定角色名/别名之一。"""
+    if not names:
+        return False
+    summary = panel.scene_summary or ""
+    return any(name and name in summary for name in names)
+
+
+def _panel_mentions_character(panel: PanelVisionInfo, names: tuple[str, ...]) -> bool:
+    """该格（摘要 + 全部对白）是否提到过指定角色名/别名之一。"""
+    if not names:
+        return False
+    haystack = panel.scene_summary or ""
+    for bubble in panel.dialogues:
+        haystack += " " + (bubble.speaker_guess or "")
+        haystack += " " + (bubble.text or "")
+    return any(name and name in haystack for name in names)
+
+
+def _detect_hair_length(visual_traits: str) -> str:
+    """从档案外貌推断发长：只含「长发」→ long；只含「短发」→ short；其余 unknown。"""
+    text = str(visual_traits or "")
+    has_long = "长发" in text
+    has_short = "短发" in text
+    if has_long and not has_short:
+        return "long"
+    if has_short and not has_long:
+        return "short"
+    return "unknown"
+
+
+def _cue_attaches_to_name(clause: str, name: str, cues: tuple[str, ...]) -> bool:
+    """视觉词是否**直接修饰**该角色名（Patch v4.58 高置信度判定）。
+
+    只认两种紧邻写法：
+
+    - 视觉词在名前且紧邻——``电脑前的短发男子角色甲惊呼``；
+    - 视觉词在名后且中间只有极短连接词——``角色甲是一名短发男子``。
+
+    中间隔着「与一名黑衣」这类短语时，视觉词描述的是**另一个人**
+    （男女同框），不构成把熟人认错，必须放过——否则整话同框戏都会被误降级。
+    """
+    if not clause or not name:
+        return False
+    start = clause.find(name)
+    if start < 0:
+        return False
+    end = start + len(name)
+
+    # 视觉词在名字前面：取最靠近名字的那次出现，允许最多 1 个字符的连接。
+    before = clause[:start]
+    best_end = -1
+    for cue in cues:
+        pos = before.rfind(cue)
+        if pos >= 0:
+            candidate_end = pos + len(cue)
+            if candidate_end > best_end:
+                best_end = candidate_end
+    if best_end >= 0 and (start - best_end) <= 1:
+        return True
+
+    # 视觉词在名字后面：中间最多 3 个字符，且不能是「另一名 / 一名 / 某个」等
+    # 明确指向他人的限定语。
+    after = clause[end:]
+    best_start = -1
+    for cue in cues:
+        pos = after.find(cue)
+        if pos >= 0 and (best_start < 0 or pos < best_start):
+            best_start = pos
+    if best_start >= 0 and best_start <= 3:
+        connector = after[:best_start]
+        if not any(token in connector for token in ("一名", "一个", "某个", "另", "位")):
+            return True
+    return False
+
+
+def _visible_genders(summary: str, entries: list[dict[str, Any]]) -> tuple[bool, bool]:
+    """判定该格画面上**可见**的人物性别。
+
+    视觉词（``男子`` / ``少女`` …）直接给出性别；已登记角色名出现在摘要里
+    同样说明该角色在场——两者都要计入，否则「角色甲与一名黑衣男子并肩」
+    会被误判成「画面上只有男性」。
+    """
+    male = any(cue in summary for cue in _MALE_VISUAL_CUES)
+    female = any(cue in summary for cue in _FEMALE_VISUAL_CUES)
+    for entry in entries:
+        if not any(name and name in summary for name in entry["names"]):
+            continue
+        if entry["gender"] == "male":
+            male = True
+        elif entry["gender"] == "female":
+            female = True
+    return male, female
+
+
+def _build_character_index(characters: Any) -> dict[str, dict[str, Any]]:
+    """构建「角色名/别名 → 档案」索引（别名也建键，便于按说话人名反查档案）。"""
+    index: dict[str, dict[str, Any]] = {}
+    for character in characters or []:
+        name = str(getattr(character, "name", "") or "").strip()
+        if not name:
+            continue
+        aliases = tuple(
+            str(item).strip()
+            for item in (getattr(character, "aliases", ()) or ())
+            if str(item).strip()
+        )
+        gender = str(getattr(character, "gender", "unknown") or "unknown").lower()
+        if gender not in ("male", "female"):
+            gender = "unknown"
+        traits = str(getattr(character, "visual_traits", "") or "")
+        entry = {
+            "canonical_name": name,
+            "aliases": aliases,
+            "gender": gender,
+            "hair_length": _detect_hair_length(traits),
+            "names": (name, *aliases),
+        }
+        index.setdefault(name, entry)
+        for alias in aliases:
+            index.setdefault(alias, entry)
+    return index
+
+
+def _unique_entries(index: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """索引中去重后的角色档案列表（按首次出现顺序）。"""
+    unique: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in index.values():
+        canonical = entry["canonical_name"]
+        if canonical in seen:
+            continue
+        seen.add(canonical)
+        unique.append(entry)
+    return unique
+
+
+def audit_and_guard_vision_panels(
+    panels: list[PanelVisionInfo],
+    characters: Any = (),
+    *,
+    auto_downgrade: bool = True,
+) -> list[PanelVisionInfo]:
+    """Stage 3 后置确定性核查 + 安全降级（零 LLM、零网络、题材通用）。
+
+    Patch v4.58：识图模型在「熟人场景里出现未登录新人物」时，仍会被剧情关系
+    引力带偏，把异性/不同外貌的路人强行张冠李戴成名单主角。本函数在落盘前
+    做一次**纯确定性**核查：
+
+    1. 短句内已知角色名与其性别视觉词互斥 → 高置信度错认；
+    2. 单格唯一可见人物性别与台词归属互斥 → 高置信度错认；
+    3. 非闪回格同短句发长与档案互斥 → 高置信度错认；
+    4. 说话人未在本格及前后邻格出现 → 软告警（不降级，避免误杀合法画外音）。
+
+    对触发 1/2/3 的角色，其对白说话人会被安全降级为「未知角色」/「未知角色(内心独白)」，
+    彻底阻断错误名字进入 Stage 4 剧本与 Stage 5 音色路由；``vision_warnings``
+    同时记录原因，供前端标黄提示人工复核。``scene_summary`` 原文**不做正则篡改**，
+    以免破坏句子可读性。
+    """
+    if not panels:
+        return panels
+    index = _build_character_index(characters)
+    if not index:
+        return panels
+
+    # 冲突角色 → 该角色的全部名字（主名 + 别名）
+    conflict_names: dict[str, str] = {}
+    # 冲突记录：canonical_name → 性别标签
+    conflict_gender: dict[str, str] = {}
+
+    def _mark_conflict(canonical: str, gender: str) -> None:
+        conflict_names[canonical] = canonical
+        conflict_gender[canonical] = gender
+
+    for panel in panels:
+        if getattr(panel, "is_transition_blank", False):
+            continue
+        summary = panel.scene_summary or ""
+        clauses = [part.strip() for part in _CLAUSE_SPLIT_RE.split(summary) if part.strip()]
+
+        # ---- 检测 1：短句内性别互斥 -------------------------------------
+        for clause in clauses:
+            if any(marker in clause for marker in _REMOTE_SPEECH_MARKERS):
+                continue
+            male_hit = any(cue in clause for cue in _MALE_VISUAL_CUES)
+            female_hit = any(cue in clause for cue in _FEMALE_VISUAL_CUES)
+            if not male_hit and not female_hit:
+                continue
+            # 只在「本短句只提到一位已知角色」时才判定——同框出现多位角色时
+            # 性别词归属不明，硬判会误伤（男女同框不误杀）。
+            mentioned = [
+                entry
+                for entry in _unique_entries(index)
+                if any(name and name in clause for name in entry["names"])
+            ]
+            if len(mentioned) != 1:
+                continue
+            entry = mentioned[0]
+            gender = entry["gender"]
+            # 视觉词必须**直接修饰**该角色名才算错认；同框的他人描述不算。
+            if not _cue_attaches_to_name(clause, entry["canonical_name"], _MALE_VISUAL_CUES + _FEMALE_VISUAL_CUES):
+                continue
+            if gender == "female" and male_hit:
+                _mark_conflict(entry["canonical_name"], gender)
+                panel.vision_warnings.append(
+                    f"画面描述「{clause}」含异性视觉特征，与「{entry['canonical_name']}」[女] 冲突"
+                )
+            elif gender == "male" and female_hit:
+                _mark_conflict(entry["canonical_name"], gender)
+                panel.vision_warnings.append(
+                    f"画面描述「{clause}」含异性视觉特征，与「{entry['canonical_name']}」[男] 冲突"
+                )
+
+        # ---- 检测 2：单格唯一可见人物性别与说话人互斥 ---------------------
+        male_visible, female_visible = _visible_genders(summary, _unique_entries(index))
+        remote = any(marker in summary for marker in _REMOTE_SPEECH_MARKERS)
+        if not remote and male_visible != female_visible:
+            visible_gender = "male" if male_visible else "female"
+            visible_label = "男性" if male_visible else "女性"
+            for bubble in panel.dialogues:
+                base = _base_speaker_name(bubble.speaker_guess)
+                entry = index.get(base)
+                if entry is None:
+                    continue
+                speaker_gender = entry["gender"]
+                if speaker_gender == visible_gender or speaker_gender == "unknown":
+                    continue
+                # 摘要里若还出现了**另一位**同性别已知角色，说明画面里确实有
+                # 该性别的人在场，台词归属未必错，不做降级。
+                if any(
+                    other["gender"] == speaker_gender
+                    and other["canonical_name"] != entry["canonical_name"]
+                    and any(name and name in summary for name in other["names"])
+                    for other in _unique_entries(index)
+                ):
+                    continue
+                _mark_conflict(entry["canonical_name"], speaker_gender)
+                panel.vision_warnings.append(
+                    f"本格可见人物均为{visible_label}，但台词却归属「{entry['canonical_name']}」"
+                    f"[{'女' if speaker_gender == 'female' else '男'}]，疑似错认"
+                )
+
+        # ---- 检测 3：非闪回格发长冲突 -------------------------------------
+        if str(getattr(panel, "timeline_type", "present") or "present") != "flashback":
+            for clause in clauses:
+                if any(marker in clause for marker in _HAIR_CHANGE_MARKERS):
+                    continue
+                long_hit = "长发" in clause
+                short_hit = "短发" in clause
+                if not long_hit and not short_hit:
+                    continue
+                mentioned = [
+                    entry
+                    for entry in _unique_entries(index)
+                    if any(name and name in clause for name in entry["names"])
+                ]
+                if len(mentioned) != 1:
+                    continue
+                entry = mentioned[0]
+                hair = entry["hair_length"]
+                if hair == "unknown":
+                    continue
+                if (hair == "long" and short_hit) or (hair == "short" and long_hit):
+                    _mark_conflict(entry["canonical_name"], entry["gender"])
+                    panel.vision_warnings.append(
+                        f"画面描述「{clause}」发型与「{entry['canonical_name']}」档案外貌冲突"
+                    )
+
+    # ---- 检测 4：未出场且邻格未延续的具名说话人（软告警，不降级） -------
+    non_empty: list[PanelVisionInfo] = []
+    for panel in panels:
+        if getattr(panel, "is_transition_blank", False):
+            continue
+        if (panel.scene_summary or "").strip() or panel.dialogues:
+            non_empty.append(panel)
+    for position, panel in enumerate(non_empty):
+        prev_panel = non_empty[position - 1] if position > 0 else None
+        next_panel = (
+            non_empty[position + 1] if position + 1 < len(non_empty) else None
+        )
+        for bubble in panel.dialogues:
+            base = _base_speaker_name(bubble.speaker_guess)
+            entry = index.get(base)
+            if entry is None:
+                continue
+            if _summary_mentions_character(panel, entry["names"]):
+                continue
+            if prev_panel is not None and _panel_mentions_character(
+                prev_panel, entry["names"]
+            ):
+                continue
+            if next_panel is not None and _panel_mentions_character(
+                next_panel, entry["names"]
+            ):
+                continue
+            panel.vision_warnings.append(
+                f"说话人「{entry['canonical_name']}」未在本格及前后相邻格画面描述中出现，"
+                "请核对是否误认或画外音"
+            )
+
+    # ---- 安全降级：只降级触发 1/2/3 的角色 ------------------------------
+    if auto_downgrade and conflict_names:
+        for panel in panels:
+            for bubble in panel.dialogues:
+                base = _base_speaker_name(bubble.speaker_guess)
+                entry = index.get(base)
+                if entry is None:
+                    continue
+                canonical = entry["canonical_name"]
+                if canonical not in conflict_names:
+                    continue
+                original = bubble.speaker_guess
+                if original.endswith("(内心独白)") or original.endswith("（内心独白）"):
+                    downgraded = "未知角色(内心独白)"
+                else:
+                    downgraded = "未知角色"
+                bubble.speaker_guess = downgraded
+                warning = (
+                    f"已将冲突说话人「{original}」安全降级为「{downgraded}」待人工复核"
+                )
+                if warning not in panel.vision_warnings:
+                    panel.vision_warnings.append(warning)
+
+    # 去重保序
+    for panel in panels:
+        seen: set[str] = set()
+        unique: list[str] = []
+        for warning in panel.vision_warnings:
+            if warning in seen:
+                continue
+            seen.add(warning)
+            unique.append(warning)
+        panel.vision_warnings = unique
+
+    return panels
+
+
 def protect_dramatic_panels(panels: list[PanelVisionInfo]) -> list[PanelVisionInfo]:
     """暗黑高潮格护栏：把被误判成空页 / 纯字卡 / 纯拟声的高潮格救回来。
 
@@ -1610,6 +2032,10 @@ async def run_stage3(
     # Patch v4.0 Patch 18：暗黑高潮格护栏——落盘前把被误判成空页 / 纯字卡 /
     # 纯拟声格的高潮剧情格救回来（深黑底 + 红光剪影格最容易被整格剔除）。
     protect_dramatic_panels(output.panels)
+    # Patch v4.58：落盘前做一次确定性核查——性别/发长与档案冲突、说话人未出场
+    # 的格子会被降级为「未知角色」并写入 vision_warnings，阻断错认名字进入
+    # Stage 4 剧本与 Stage 5 音色路由。
+    audit_and_guard_vision_panels(output.panels, characters)
     # Patch v4.22：视觉抽取**全军覆没**时立刻中止，不再落盘一份空 vision。
     #
     # 以前的行为是「失败也照常落盘」：模型 ID 下线（比如百炼 404 Model not

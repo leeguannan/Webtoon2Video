@@ -2703,6 +2703,12 @@ def format_panel_list(
             parts.append(f"对白：{dialogues}")
         if panel.sfx_list:
             parts.append(f"音效：{'、'.join(panel.sfx_list)}")
+        # Patch v4.58：Stage 3 后置核查告警——该格人物归属存疑，提醒撰稿模型
+        # 对该格保持保守（优先采信画面描述与用户备注，不要自行补全存疑人名）。
+        # 旧 vision.json 没有 vision_warnings 字段时 getattr 回落空列表，不打标签。
+        warnings = list(getattr(panel, "vision_warnings", ()) or ())
+        if warnings:
+            parts.append(f"[⚠️识图存疑：{'；'.join(warnings[:2])}]")
         lines.append(" ".join(parts))
     return "\n".join(lines)
 

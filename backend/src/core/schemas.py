@@ -117,6 +117,9 @@ class PanelVisionInfo(BaseModel):
     #: 防止回忆格中的年轻时代角色与当前时间线角色串名。
     #: 旧 vision.json 没有该字段时按 ``"present"`` 处理（向后兼容）。
     timeline_type: Literal["present", "flashback", "dream", "unknown"] = "present"
+    #: Patch v4.58：Stage 3 后置核查告警（性别/外貌冲突、未出场说话人等），
+    #: 旧 vision.json 缺省时为空列表。
+    vision_warnings: list[str] = Field(default_factory=list)
 
 
 class VisionWindowOutput(BaseModel):

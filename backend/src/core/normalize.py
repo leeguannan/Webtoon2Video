@@ -1804,4 +1804,6 @@ def normalize_panel_payload(payload: dict[str, Any], *, panel_id: str) -> dict[s
         "is_pure_text_card": coerce_bool(payload.get("is_pure_text_card")),
         # Patch v4.56：回忆/闪回/梦境时空标记（默认 present，兼容旧 vision.json）。
         "timeline_type": timeline_type,
+        # Patch v4.58：Stage 3 后置核查告警（模型自报或确定性核查产出）。
+        "vision_warnings": coerce_str_list(payload.get("vision_warnings")),
     }

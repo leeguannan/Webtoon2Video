@@ -502,6 +502,19 @@ def _apply_memory_draft_edits(
     return updated, edited
 
 
+def _write_json_atomic(path: Path, data: Any) -> None:
+    """原子写 JSON：先写临时文件再 ``os.replace``（Patch v4.58）。
+
+    ``vision.json`` 会被前端「改认人 / 改摘要」直接回写，中途失败留下半截文件
+    会让整话视觉结果不可用——故一律走临时文件 + 原子替换。
+    """
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    tmp_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    os.replace(tmp_path, path)
+
+
 def _probe_video_geometry(path: Path) -> dict[str, Any]:
     """探测成片的分辨率与帧率（Patch v4.52）。
 
@@ -1616,10 +1629,32 @@ def _sync_bible_snapshots(
     return updated
 
 
-class PanelFlagRequest(BaseModel):
-    """``PATCH /api/episodes/{ep_id}/panels/{panel_id}`` 请求体。"""
+class PanelDialoguePatch(BaseModel):
+    """``PATCH /api/episodes/{ep_id}/panels/{panel_id}`` 单条对白补丁（Patch v4.58）。"""
 
-    is_transition_blank: bool = False
+    speaker_guess: str
+    text: str
+    emotion: Literal[
+        "calm", "happy", "angry", "sad", "shocked", "whisper", "tense"
+    ] = "calm"
+
+
+class PanelFlagRequest(BaseModel):
+    """``PATCH /api/episodes/{ep_id}/panels/{panel_id}`` 请求体（Patch v4.58 扩展）。"""
+
+    is_transition_blank: bool | None = None
+    scene_summary: str | None = None
+    dialogues: list[PanelDialoguePatch] | None = None
+    clear_warnings: bool = False
+
+
+class VisionReplaceSpeakerRequest(BaseModel):
+    """``POST /api/episodes/{ep_id}/vision/replace-speaker`` 请求体（Patch v4.58）。"""
+
+    from_name: str = Field(..., min_length=1)
+    to_name: str = Field(..., min_length=1)
+    panel_ids: list[str] = Field(default_factory=list)
+    replace_in_summary: bool = True
 
 class VoiceSpecRequest(BaseModel):
     """作品级配音设置里的一项（音色 + 语速）。"""
@@ -2635,6 +2670,15 @@ class WorkspaceView:
                     ),
                     "sfx_list": list(vision.sfx_list) if vision else [],
                     "focus_region": focus,
+                    # Patch v4.58：时空类型 + Stage 3 后置核查告警下发给前端。
+                    "timeline_type": (
+                        str(getattr(vision, "timeline_type", "present") or "present")
+                        if vision
+                        else "present"
+                    ),
+                    "vision_warnings": (
+                        list(getattr(vision, "vision_warnings", ()) or ()) if vision else []
+                    ),
                 }
             )
         return result
@@ -2974,6 +3018,10 @@ class _VisionPayload(BaseModel):
     sfx_list: list[str] = Field(default_factory=list)
     focus_region: list[float] | None = None
     is_transition_blank: bool = False
+    #: Patch v4.58：时空类型（回忆/闪回/梦境），旧 vision.json 缺省为 present。
+    timeline_type: str = "present"
+    #: Patch v4.58：Stage 3 后置核查告警（性别/外貌冲突、未出场说话人等）。
+    vision_warnings: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -5053,6 +5101,8 @@ def create_app(
                 "image_url": f"/api/episodes/{episode_id}/panels/{filename}",
                 "scene_summary": panel.scene_summary,
                 "dialogues": [item.model_dump() for item in panel.dialogues],
+                # Patch v4.58：识图存疑告警随分幕编排一起下发，前端逐格标黄。
+                "vision_warnings": list(getattr(panel, "vision_warnings", ()) or ()),
             }
         payload = storyboard.model_dump()
         payload["panels_index"] = panels_index
@@ -5673,6 +5723,7 @@ def create_app(
         data = json.loads(vision_path.read_text(encoding="utf-8"))
         panels = data.get("panels") or []
         matched = False
+        updated: dict[str, Any] = {}
         for panel in panels:
             panel_id_value = str(panel.get("panel_id") or "")
             digits_panel = "".join(ch for ch in panel_id_value if ch.isdigit())
@@ -5680,15 +5731,130 @@ def create_app(
             if panel_id_value == panel_id or (
                 digits_panel and digits_panel == digits_target
             ):
-                panel["is_transition_blank"] = bool(payload.is_transition_blank)
+                if payload.is_transition_blank is not None:
+                    panel["is_transition_blank"] = bool(payload.is_transition_blank)
+                edited = False
+                if payload.scene_summary is not None:
+                    panel["scene_summary"] = to_simplified_chinese(
+                        payload.scene_summary.strip()
+                    )
+                    edited = True
+                if payload.dialogues is not None:
+                    new_dialogues: list[dict[str, Any]] = []
+                    for item in payload.dialogues:
+                        text = to_simplified_chinese(item.text.strip())
+                        if not text:
+                            continue
+                        new_dialogues.append(
+                            {
+                                "speaker_guess": to_simplified_chinese(
+                                    item.speaker_guess.strip()
+                                ),
+                                "text": text,
+                                "emotion": item.emotion,
+                            }
+                        )
+                    panel["dialogues"] = new_dialogues
+                    edited = True
+                # 人工刚亲手校对过该格 → 清除识图存疑告警。
+                if payload.clear_warnings or edited:
+                    panel["vision_warnings"] = []
+                updated = {
+                    "panel_id": str(panel.get("panel_id") or panel_id),
+                    "is_transition_blank": bool(panel.get("is_transition_blank")),
+                    "scene_summary": str(panel.get("scene_summary") or ""),
+                    "dialogues": list(panel.get("dialogues") or []),
+                    "vision_warnings": list(panel.get("vision_warnings") or []),
+                }
                 matched = True
                 break
         if not matched:
             raise HTTPException(status_code=404, detail=f"找不到分镜：{panel_id}")
-        vision_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        return {"panel_id": panel_id, "is_transition_blank": bool(payload.is_transition_blank)}
+        _write_json_atomic(vision_path, data)
+        if not updated:
+            updated = {
+                "panel_id": panel_id,
+                "is_transition_blank": False,
+                "scene_summary": "",
+                "dialogues": [],
+                "vision_warnings": [],
+            }
+        return updated
+
+    @app.post("/api/episodes/{episode_id}/vision/replace-speaker")
+    async def replace_vision_speaker(
+        episode_id: str, payload: VisionReplaceSpeakerRequest
+    ) -> dict[str, Any]:
+        """本幕 / 整话一键替换错认名字（Patch v4.58）。
+
+        ``panel_ids`` 为空表示整话所有格；非空则只处理指定格（例如当前幕）。
+        对白说话人支持 ``X(内心独白)`` / ``X（回忆）`` 等后缀的自动兼容替换。
+        """
+        located = view.find_episode(episode_id)
+        if located is None:
+            raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
+        from_name = to_simplified_chinese(payload.from_name.strip())
+        to_name = to_simplified_chinese(payload.to_name.strip())
+        if not from_name or not to_name:
+            raise HTTPException(status_code=400, detail="原错认名与替换名都不能为空")
+        if from_name == to_name:
+            raise HTTPException(status_code=400, detail="原错认名与替换名不能相同")
+        series_id, episode_no = located
+        vision_path = view.episode_dir(series_id, episode_no) / "03_vision" / "vision.json"
+        if not vision_path.is_file():
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
+        data = json.loads(vision_path.read_text(encoding="utf-8"))
+        panels = data.get("panels") or []
+        target_ids = {str(item) for item in (payload.panel_ids or [])}
+        updated_panels: list[dict[str, Any]] = []
+        replaced_dialogues = 0
+        replaced_summaries = 0
+        for panel in panels:
+            panel_id_value = str(panel.get("panel_id") or "")
+            if target_ids and panel_id_value not in target_ids:
+                continue
+            changed = False
+            for bubble in panel.get("dialogues") or []:
+                speaker = str(bubble.get("speaker_guess") or "")
+                if not speaker:
+                    continue
+                if speaker == from_name:
+                    bubble["speaker_guess"] = to_name
+                    replaced_dialogues += 1
+                    changed = True
+                    continue
+                for suffix in ("(内心独白)", "（内心独白）", "(回忆)", "（回忆）"):
+                    if speaker.endswith(suffix) and speaker[: -len(suffix)] == from_name:
+                        bubble["speaker_guess"] = f"{to_name}{suffix}"
+                        replaced_dialogues += 1
+                        changed = True
+                        break
+            summary = str(panel.get("scene_summary") or "")
+            if payload.replace_in_summary and len(from_name) >= 2 and from_name in summary:
+                panel["scene_summary"] = summary.replace(from_name, to_name)
+                replaced_summaries += 1
+                changed = True
+            if not changed:
+                continue
+            # 人工纠偏过的格子不再需要识图存疑告警。
+            panel["vision_warnings"] = []
+            updated_panels.append(
+                {
+                    "panel_id": panel_id_value,
+                    "is_transition_blank": bool(panel.get("is_transition_blank")),
+                    "scene_summary": str(panel.get("scene_summary") or ""),
+                    "dialogues": list(panel.get("dialogues") or []),
+                    "vision_warnings": list(panel.get("vision_warnings") or []),
+                }
+            )
+        if updated_panels:
+            _write_json_atomic(vision_path, data)
+        return {
+            "episode_id": episode_id,
+            "updated_panels": updated_panels,
+            "replaced_dialogues": replaced_dialogues,
+            "replaced_summaries": replaced_summaries,
+        }
 
     # ------------------------------------------------------------------
     # SSE

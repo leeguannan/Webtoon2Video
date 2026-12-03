@@ -34,6 +34,9 @@ import type {
   EpisodeResetResponse,
   PlotThread,
   PronunciationRule,
+  PanelVisionUpdatePayload,
+  PanelVisionUpdateResponse,
+  ReplaceVisionSpeakerResponse,
   RenderQuality,
   RunMode,
   ScriptBeat,
@@ -1405,6 +1408,103 @@ export default function App() {
   };
 
   /**
+   * Patch v4.58：单格识图修正（画面摘要 / 对白说话人 / 清除存疑告警）。
+   *
+   * 保存成功后只做局部状态同步（更新该格的 scene_summary / dialogues /
+   * vision_warnings），不整页刷新；父级 EpisodeStudioView 通过
+   * onVisionPanelsPatched 回调把最新面板快照同步回本地索引。
+   */
+  const handleUpdatePanelVision = async (
+    episodeId: string,
+    panelId: string,
+    payload: PanelVisionUpdatePayload
+  ): Promise<PanelVisionUpdateResponse | null> => {
+    try {
+      const res = await apiFetch<PanelVisionUpdateResponse>(
+        `/episodes/${encodeURIComponent(episodeId)}/panels/${encodeURIComponent(
+          panelId
+        )}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        }
+      );
+      patchEpisode(episodeId, (ep) => ({
+        ...ep,
+        panels: ep.panels.map((p) =>
+          p.panel_id === res.panel_id
+            ? {
+                ...p,
+                scene_summary: res.scene_summary,
+                dialogues: res.dialogues,
+                vision_warnings: res.vision_warnings,
+                is_transition_blank: res.is_transition_blank,
+              }
+            : p
+        ),
+      }));
+      showToast(`已保存分镜 ${panelId} 识图修正`);
+      return res;
+    } catch (err) {
+      reportError('保存分镜识图修正失败', err);
+      return null;
+    }
+  };
+
+  /**
+   * Patch v4.58：本幕 / 整话一键批量替换错认名字。
+   *
+   * panelIds 为空表示整话；非空表示只处理指定格（例如当前幕）。
+   * 返回后把后端给出的受影响面板快照一次性同步回本地状态。
+   */
+  const handleReplaceVisionSpeaker = async (
+    episodeId: string,
+    fromName: string,
+    toName: string,
+    panelIds: string[] = [],
+    replaceInSummary = true
+  ): Promise<ReplaceVisionSpeakerResponse | null> => {
+    try {
+      const res = await apiFetch<ReplaceVisionSpeakerResponse>(
+        `/episodes/${encodeURIComponent(episodeId)}/vision/replace-speaker`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            from_name: fromName,
+            to_name: toName,
+            panel_ids: panelIds,
+            replace_in_summary: replaceInSummary,
+          }),
+        }
+      );
+      if (res.updated_panels.length > 0) {
+        const byId = new Map(res.updated_panels.map((p) => [p.panel_id, p]));
+        patchEpisode(episodeId, (ep) => ({
+          ...ep,
+          panels: ep.panels.map((p) => {
+            const upd = byId.get(p.panel_id);
+            if (!upd) return p;
+            return {
+              ...p,
+              scene_summary: upd.scene_summary,
+              dialogues: upd.dialogues,
+              vision_warnings: upd.vision_warnings,
+              is_transition_blank: upd.is_transition_blank,
+            };
+          }),
+        }));
+      }
+      showToast(
+        `已替换 ${res.replaced_dialogues} 条对白、${res.replaced_summaries} 处画面描述`
+      );
+      return res;
+    } catch (err) {
+      reportError('批量替换角色名失败', err);
+      return null;
+    }
+  };
+
+  /**
    * 保存解说稿。
    *
    * 返回落盘结果：审核台据此决定要不要清掉「有未保存改动」标记，
@@ -2280,6 +2380,8 @@ export default function App() {
               onRerunFromStage={handleRerunFromStage}
               onResetFromStage={handleResetFromStage}
               onTogglePanelBlank={handleTogglePanelBlank}
+              onUpdatePanelVision={handleUpdatePanelVision}
+              onReplaceVisionSpeaker={handleReplaceVisionSpeaker}
               onUpdateBeats={handleUpdateBeats}
               onAutoSaveBeats={handleAutoSaveBeats}
               onCheckCharacters={handleCheckCharacters}

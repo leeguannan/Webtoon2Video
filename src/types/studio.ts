@@ -82,6 +82,10 @@ export interface PanelItem {
   dialogues: DialogueBubble[];
   sfx_list: string[];
   focus_region: [number, number, number, number];
+  /** Patch v4.58：时空类型（回忆/闪回/梦境），旧数据缺省为 present。 */
+  timeline_type?: 'present' | 'flashback' | 'dream' | 'unknown';
+  /** Patch v4.58：Stage 3 后置核查告警（性别/外貌冲突、未出场说话人等）。 */
+  vision_warnings?: string[];
 }
 
 /** 一条 beat 的配音落点（后端 Stage 5 解析结果，Patch v3.4）。 */
@@ -937,6 +941,33 @@ export interface StoryboardPanelInfo {
   image_url: string;
   scene_summary: string;
   dialogues: DialogueBubble[];
+  /** Patch v4.58：识图存疑告警（逐格标黄，人工可一键纠偏）。 */
+  vision_warnings?: string[];
+}
+
+/** PATCH /episodes/{id}/panels/{panel_id} 的请求体（Patch v4.58）。 */
+export interface PanelVisionUpdatePayload {
+  is_transition_blank?: boolean;
+  scene_summary?: string;
+  dialogues?: DialogueBubble[];
+  clear_warnings?: boolean;
+}
+
+/** PATCH /episodes/{id}/panels/{panel_id} 的响应体（Patch v4.58）。 */
+export interface PanelVisionUpdateResponse {
+  panel_id: string;
+  is_transition_blank: boolean;
+  scene_summary: string;
+  dialogues: DialogueBubble[];
+  vision_warnings: string[];
+}
+
+/** POST /episodes/{id}/vision/replace-speaker 的响应体（Patch v4.58）。 */
+export interface ReplaceVisionSpeakerResponse {
+  episode_id: string;
+  updated_panels: PanelVisionUpdateResponse[];
+  replaced_dialogues: number;
+  replaced_summaries: number;
 }
 
 /** GET /api/episodes/{id}/storyboard 的完整响应。 */

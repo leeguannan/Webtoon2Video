@@ -94,6 +94,8 @@ FIELD_LOCKS: list[tuple[type, tuple[str, ...]]] = [
             "is_action_beat",
             # Patch v4.56：时空类型（默认 "present"，向后兼容旧 vision.json）
             "timeline_type",
+            # Patch v4.58：Stage 3 后置核查告警（默认空列表，向后兼容旧 vision.json）
+            "vision_warnings",
         ),
     ),
     (VisionWindowOutput, ("panels",)),
