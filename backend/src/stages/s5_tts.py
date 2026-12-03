@@ -351,6 +351,26 @@ ACOUSTIC_SYNTH_KWARGS = (
 )
 
 
+def _explicit_synthesize_params(client: Any) -> set[str]:
+    """``client.synthesize`` 签名里**显式声明**的关键字参数名集合。
+
+    Patch v4.55：刻意**不看** ``**kwargs``（VAR_KEYWORD）——百炼 Qwen、Edge
+    与测试用的 FakeClient 的 ``synthesize`` 都带 ``**kwargs``，把新关键字塞进去
+    不会报错，但 provider 根本不认，等于静默失效。认不认某个参数，只能看
+    签名里有没有显式写出来。
+    """
+    try:
+        signature = inspect.signature(client.synthesize)
+    except (TypeError, ValueError):  # pragma: no cover - 兜底：签名读不到就不传
+        return set()
+    return {
+        name
+        for name, param in signature.parameters.items()
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
 def acoustic_synth_kwargs(client: Any, plan: "_BeatSynthPlan") -> dict[str, Any]:
     """按 provider 的 ``synthesize`` 签名挑出可以安全透传的表现力参数。
 
@@ -359,6 +379,10 @@ def acoustic_synth_kwargs(client: Any, plan: "_BeatSynthPlan") -> dict[str, Any]
     与测试用的 FakeClient 的签名里没有这些关键字，无条件传会直接
     ``TypeError`` 让整句失败。这里按签名过滤——**不支持就一个都不传**，
     行为与 v4.46 完全一致。
+
+    Patch v4.55：新增 ``infer_emotion_from_instruction``（旁白为 False）。
+    这个关键字**只按显式签名判定**，不走 ``**kwargs``——FakeTTS / Qwen /
+    Edge 的 ``**kwargs`` 收下它也不会生效，塞进去只是自欺欺人。
     """
     values: dict[str, Any] = {
         "emotion": plan.emotion,
@@ -372,8 +396,6 @@ def acoustic_synth_kwargs(client: Any, plan: "_BeatSynthPlan") -> dict[str, Any]
         for key, value in values.items()
         if value not in (None, [], (), "")
     }
-    if not values:
-        return {}
     try:
         signature = inspect.signature(client.synthesize)
     except (TypeError, ValueError):  # pragma: no cover - 兜底：签名读不到就不传
@@ -388,11 +410,16 @@ def acoustic_synth_kwargs(client: Any, plan: "_BeatSynthPlan") -> dict[str, Any]
         if param.kind
         in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     }
-    return {
+    out: dict[str, Any] = {
         key: value
         for key, value in values.items()
         if accepts_var_kwargs or key in allowed
     }
+    # Patch v4.55：旁白关闭「从 instruction 反推情绪」。只有 provider 显式
+    # 支持这个关键字时才传，认不出的 provider 一个字节都不变。
+    if not plan.infer_emotion_from_instruction and "infer_emotion_from_instruction" in allowed:
+        out["infer_emotion_from_instruction"] = False
+    return out
 
 
 def apply_pronunciation(text: str, overrides: Mapping[str, str] | None) -> str:
@@ -505,19 +532,26 @@ def build_spoken_text(beat: ScriptBeat, overrides: Mapping[str, str] | None = No
 _LOOSE_PAUSE_TAG_RE: re.Pattern[str] = re.compile(r"<#[^<>]{0,32}#>")
 
 
-def _strip_narrator_tts_tags(text: str) -> str:
+def _strip_narrator_tts_tags(text: str, *, keep_pause_tags: bool = False) -> str:
     """剥掉旁白送音文本里的语气词与句中停顿标签，**保留** ``[sfx:key]``。
 
     Patch v4.48：旁白是客观叙述，不该念出 ``(sighs)`` 这类表演性语气词，也不该
     有 ``<#0.5#>`` 这种刻意戏剧停顿。但句中动作 / 环境音效 ``[sfx:key]`` 是
     **画面事实**，必须保留——S5 靠它切分句内音效时段。
+
+    Patch v4.55：``keep_pause_tags=True`` 时**保留** ``<#...#>`` 停顿标签
+    （仍剥除表演性语气词）。用户在审核台手工编辑送音框时，Studio 会把
+    ``tts_text`` 自动写进 ``manual_locks``；锁定的旁白送音允许人工用
+    ``<#0.2#>`` 拉开逗号气口，S5 必须尊重这份人工意图。未锁定时仍然全部
+    剥除（AI 自动校正与老剧本旁白继续禁用停顿标签）。
     """
     if not text:
         return text
     cleaned = text
     for tag in MINIMAX_INTERJECTION_TAGS:
         cleaned = cleaned.replace(tag, "")
-    cleaned = _LOOSE_PAUSE_TAG_RE.sub("", cleaned)
+    if not keep_pause_tags:
+        cleaned = _LOOSE_PAUSE_TAG_RE.sub("", cleaned)
     return cleaned
 
 
@@ -583,6 +617,47 @@ INLINE_SFX_SAMPLE_RATE = 24000
 #: 停顿标签（用于把「紧贴音效标签的停顿」转成拼接间隙）。
 _LEADING_PAUSE_RE: re.Pattern[str] = re.compile(r"^\s*<#(\d+(?:\.\d{1,2})?)#>")
 _TRAILING_PAUSE_RE: re.Pattern[str] = re.compile(r"<#(\d+(?:\.\d{1,2})?)#>\s*$")
+
+#: Patch v4.55：句中 ``[sfx:key]`` 标签**连同紧邻横向空白**一起匹配。
+#:
+#: 只剥标签不收空白会留下「将 牛皮信封」这种空隙，MiniMax 会把空格念成
+#: 约 100ms 的停顿，中文听起来像断句。
+_INLINE_SFX_WITH_GAPS_RE: re.Pattern[str] = re.compile(
+    r"([ \t\u3000]*)(?:\[\s*sfx\s*:\s*[a-zA-Z0-9_\-]+\s*\][ \t\u3000]*)+"
+)
+
+
+def _strip_inline_sfx_for_tts(text: str) -> str:
+    """把送进 TTS 引擎的文本里的 ``[sfx:key]`` 标签**连同残余空白**剥干净。
+
+    Patch v4.55：只做 ``INLINE_SFX_TAG_PATTERN.sub("", text)`` 会留下标签两侧的
+    空格（``将 [sfx:paper_rustle] 牛皮信封`` → ``将 牛皮信封``），引擎会把空格
+    念成约 100ms 停顿，中文像断句。这里按两侧邻接字符决定收敛方式：
+
+    * 标签已到首尾 → 直接删空；
+    * 两侧**都是 ASCII 字母 / 数字**且匹配区原本含空白 → 保留**一个**空格
+      （``Hello [sfx:ding] world`` → ``Hello world``，英文词间距不能吞）；
+    * 其余（至少一侧是汉字、中文标点或标签）→ 一律删空。
+
+    ``[sfx:key]`` 的语义信息不受影响——音效落点由 ``plan.spoken`` 计算，
+    这里只负责给引擎一份干净的朗读文本。
+    """
+    if not text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        left = text[match.start() - 1] if match.start() > 0 else ""
+        right = text[match.end()] if match.end() < len(text) else ""
+        if not left or not right:
+            return ""
+        both_ascii_word = (
+            left.isascii() and left.isalnum() and right.isascii() and right.isalnum()
+        )
+        if both_ascii_word and any(c in match.group(0) for c in " \t\u3000"):
+            return " "
+        return ""
+
+    return _INLINE_SFX_WITH_GAPS_RE.sub(_repl, text).strip()
 
 
 @dataclass(frozen=True)
@@ -1799,6 +1874,11 @@ class _BeatSynthPlan:
     pitch: int | None = None
     #: MiniMax 原生拼音声调词条（形如 ``银行/(yin2)(hang2)``）。
     pronunciation_tones: tuple[str, ...] = ()
+    # -- Patch v4.55：旁白屏蔽隐式情绪 -------------------------------
+    #: 是否允许 provider 从 ``instruction`` 关键词反推情绪。
+    #: 旁白为 False——默认指令含「流畅」二字会被映射成 ``fluent``，
+    #: 让旁白连读加速、吞掉逗号气口；角色句保持 True。
+    infer_emotion_from_instruction: bool = True
 
 
 def _cache_dir(audio_dir: Path) -> Path:
@@ -2038,11 +2118,18 @@ def _resolve_beat_synth_plan(
         or _plan_role.lower() in _NARRATOR_ROLES
         or _plan_role in _NARRATOR_ROLES
     )
+    # Patch v4.55：人工锁定的旁白送音保留 ``<#...#>`` 停顿标签（Studio 编辑
+    # 送音框时会自动把 ``tts_text`` 写进 ``manual_locks``）；未锁定的旁白
+    # （AI 自动校正 / 老剧本）继续禁用停顿标签。
+    _tts_locked = "tts_text" in (getattr(beat, "manual_locks", None) or ())
     if _is_narrator:
         beat = beat.model_copy(
             update={
                 "narration_text": _strip_narrator_tts_tags(beat.narration_text),
-                "tts_text": _strip_narrator_tts_tags(beat.tts_text or "") or None,
+                "tts_text": _strip_narrator_tts_tags(
+                    beat.tts_text or "", keep_pause_tags=_tts_locked
+                )
+                or None,
             }
         )
     spoken = build_spoken_text(beat, overrides)
@@ -2070,6 +2157,12 @@ def _resolve_beat_synth_plan(
         emotion = None
         sound_effect = None
         intensity = None
+
+    # Patch v4.55：旁白**禁止** provider 从 ``instruction`` 关键词反推情绪。
+    # 默认指令「用自然、流畅且有代入感的漫评解说语气说出」含「流畅」二字，
+    # 会被映射成 MiniMax 的 ``fluent``，让旁白连读加速、吞掉逗号气口。
+    # ``plan.instruction`` 本身原值保留（不清空），只是不再让它反推情绪。
+    infer_emotion_from_instruction = not _is_narrator
 
     # 显式指定的音色优先（命令行 ``--voice`` / Web 单音覆盖）。
     # 没有作品级模板（series_tts=None）时保留 Patch v3.1 旧契约：只查
@@ -2155,6 +2248,14 @@ def _resolve_beat_synth_plan(
     # 普通句子的指纹一个字节都不变（缓存命中率不受影响）。
     if INLINE_SFX_TAG_PATTERN.search(spoken):
         fingerprint["inline_sfx_mode"] = "sync_v2"
+    # Patch v4.55：旁白关闭指令推断情绪后，此前被暗中按 ``fluent`` 合成的
+    # 旁白旧缓存必须失效重配。**只有 provider 显式支持该关键字时才写进
+    # 指纹**——角色句与不支持的 provider（如测试替身）指纹一个字节都不变。
+    if (
+        not infer_emotion_from_instruction
+        and "infer_emotion_from_instruction" in _explicit_synthesize_params(client)
+    ):
+        fingerprint["infer_emotion_from_instruction"] = False
     digest = hashlib.sha256(
         json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:24]
@@ -2174,6 +2275,7 @@ def _resolve_beat_synth_plan(
         intensity=intensity,
         pitch=pitch,
         pronunciation_tones=pronunciation_tones,
+        infer_emotion_from_instruction=infer_emotion_from_instruction,
     )
 
 
@@ -2210,7 +2312,7 @@ async def _synthesize_beat_with_inline_sfx(
     parts = split_inline_sfx(plan.spoken)
     if not parts:
         return None, issues
-    plain = INLINE_SFX_TAG_PATTERN.sub("", plan.spoken).strip()
+    plain = _strip_inline_sfx_for_tts(plan.spoken)
     if not plain:
         plain = "".join(part.text for part in parts if part.kind == "text").strip()
 

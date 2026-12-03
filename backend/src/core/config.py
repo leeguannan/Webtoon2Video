@@ -172,7 +172,7 @@ class VoiceSpec(_StrictModel):
     #: 百炼系统音色 ID（见 ``providers.tts_qwen.QWEN3_TTS_VOICES``，也可手填目录外官方 ID）。
     voice: str = "Elias"
     #: 语速倍率（1.0 = 原速）；ffmpeg ``atempo`` 的安全区间是 0.6 ~ 1.8。
-    speed: float = Field(default=1.18, ge=0.6, le=1.8)
+    speed: float = Field(default=1.08, ge=0.6, le=1.8)
 
 
 class SeriesTTSConfig(_StrictModel):
@@ -186,7 +186,7 @@ class SeriesTTSConfig(_StrictModel):
     4. 回退 ``narrator``。
     """
 
-    narrator: VoiceSpec = Field(default_factory=lambda: VoiceSpec(voice="Elias", speed=1.18))
+    narrator: VoiceSpec = Field(default_factory=lambda: VoiceSpec(voice="Elias", speed=1.08))
     default_male: VoiceSpec = Field(
         default_factory=lambda: VoiceSpec(voice="Ethan", speed=1.15)
     )
@@ -215,7 +215,7 @@ class TTSConfig(_StrictModel):
         }
     )
     #: Patch v3.2 Patch 13 B1：全局配音模板（作品级 ``SeriesConfig.tts`` 可逐项覆盖）。
-    narrator: VoiceSpec = Field(default_factory=lambda: VoiceSpec(voice="Elias", speed=1.18))
+    narrator: VoiceSpec = Field(default_factory=lambda: VoiceSpec(voice="Elias", speed=1.08))
     default_male: VoiceSpec = Field(
         default_factory=lambda: VoiceSpec(voice="Ethan", speed=1.15)
     )

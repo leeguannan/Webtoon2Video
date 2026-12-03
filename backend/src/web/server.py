@@ -1478,7 +1478,7 @@ class VoiceSpecRequest(BaseModel):
     """作品级配音设置里的一项（音色 + 语速）。"""
 
     voice: str = "Elias"
-    speed: float = 1.18
+    speed: float = 1.08
 
 
 class SeriesTTSConfigRequest(BaseModel):

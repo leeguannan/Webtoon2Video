@@ -487,4 +487,4 @@ def test_series_tts_config_still_roundtrips(client: TestClient, workspace: Path)
 
     payload = client.get(f"/api/series/{catalog.series_id}/tts-config").json()
     assert len(payload["voices"]) == 34
-    assert payload["narrator"] == {"voice": "Elias", "speed": 1.18}
+    assert payload["narrator"] == {"voice": "Elias", "speed": 1.08}

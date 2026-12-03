@@ -844,6 +844,7 @@ class MiniMaxTTS:
         pronunciation_tones: Sequence[str] | None = None,
         text_normalization: bool = True,
         subtitle_enable: bool = False,
+        infer_emotion_from_instruction: bool = True,
     ) -> TTSResult:
         """合成一句语音，返回音频字节。
 
@@ -863,6 +864,10 @@ class MiniMaxTTS:
           读法归一），默认开。
         - ``subtitle_enable``：Patch v4.54，是否请求字级字幕时间戳。**只有句中
           音效需要精准落点时才开**（普通句子请求体零变化，避免多传无用字段）。
+        - ``infer_emotion_from_instruction``：Patch v4.55，是否允许从
+          ``instruction`` 关键词反推情绪。**旁白必须传 False**——默认指令
+          「用自然、流畅且有代入感的漫评解说语气说出」含「流畅」二字，会被
+          映射成 ``fluent``，让旁白连读加速、吞掉逗号气口。
 
         重要：**情绪必须写在 ``voice_setting.emotion``**（t2a_v2 规范），
         顶层 ``payload["emotion"]`` 会被服务端忽略。
@@ -878,7 +883,9 @@ class MiniMaxTTS:
             "pitch": _clamp_pitch(pitch),
             "text_normalization": bool(text_normalization),
         }
-        effective_emotion = normalize_minimax_emotion(emotion) or _map_emotion(instruction)
+        effective_emotion = normalize_minimax_emotion(emotion)
+        if effective_emotion is None and infer_emotion_from_instruction:
+            effective_emotion = _map_emotion(instruction)
         if effective_emotion:
             voice_setting["emotion"] = effective_emotion
         payload: dict[str, Any] = {

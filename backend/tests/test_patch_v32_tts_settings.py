@@ -102,7 +102,8 @@ class _FakeTTS:
 
 def test_series_tts_config_defaults() -> None:
     config = SeriesTTSConfig()
-    assert config.narrator == VoiceSpec(voice="Elias", speed=1.18)
+    # Patch v4.55：旁白默认语速回调 1.18 → 1.08（1.18 会压缩逗号百毫秒级微气口）。
+    assert config.narrator == VoiceSpec(voice="Elias", speed=1.08)
     assert config.default_male == VoiceSpec(voice="Ethan", speed=1.15)
     assert config.default_female == VoiceSpec(voice="Cherry", speed=1.15)
     assert config.character_voices == {}
@@ -429,7 +430,7 @@ def test_series_tts_config_roundtrip(client: TestClient, workspace: Path) -> Non
     response = client.get(f"/api/series/{series_id}/tts-config")
     assert response.status_code == 200
     payload = response.json()
-    assert payload["narrator"] == {"voice": "Elias", "speed": 1.18}
+    assert payload["narrator"] == {"voice": "Elias", "speed": 1.08}
     assert payload["default_male"]["voice"] == "Ethan"
     assert isinstance(payload["characters"], list)
     assert len(payload["voices"]) == len(QWEN3_VOICE_IDS)
