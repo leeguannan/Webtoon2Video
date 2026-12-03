@@ -6,6 +6,7 @@ import {
   History,
   Pencil,
   Plus,
+  ShieldAlert,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -40,6 +41,8 @@ interface MemoryViewProps {
    * 记忆库；这个动作零 LLM 成本地重扫已落盘的剧本并补录。
    */
   onBackfillCharacters: (seriesId: string) => void;
+  /** Patch v4.57：待确认队列里点「去确认」跳到该话审核台的记忆确认卡。 */
+  onOpenEpisode?: (episodeId: string) => void;
 }
 
 type Gender = 'male' | 'female' | 'unknown';
@@ -102,8 +105,18 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   onToggleThreadStatus,
   onUpdateStyle,
   onBackfillCharacters,
+  onOpenEpisode,
 }) => {
   const { story_bible } = series;
+
+  /** Patch v4.57：待人工确认（或被闸门拦截）的话次队列，按话次升序。 */
+  const pendingEpisodes = useMemo(
+    () =>
+      series.episodes
+        .filter((ep) => ep.memory_status === 'pending' || ep.blocked_by_episode_no != null)
+        .sort((a, b) => a.episode_no - b.episode_no),
+    [series.episodes]
+  );
 
   const [styleDraft, setStyleDraft] = useState(story_bible.narration_style);
   const [charName, setCharName] = useState('');
@@ -315,6 +328,62 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Patch v4.57：待确认记忆队列——S4 出稿先 pending，确认后才写 story_bible / 快照。 */}
+      {pendingEpisodes.length > 0 ? (
+        <section className="bg-white border border-amber-200 rounded-xl p-5 space-y-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-amber-800">
+            <ShieldAlert className="w-4 h-4" />
+            待确认记忆队列（{pendingEpisodes.length} 话）
+          </div>
+          <p className="text-xs text-slate-500 leading-relaxed">
+            这些话次的 S4 记忆仍是待确认草稿，未写入 story_bible；未确认会被跨话闸门拦截后续话次的 S3/S4。逐条进审核台确认卡复检并入库。
+          </p>
+          <ul className="space-y-2">
+            {pendingEpisodes.map((ep) => {
+              const audit = ep.memory_audit_summary;
+              const blocked = ep.blocked_by_episode_no != null;
+              return (
+                <li
+                  key={ep.episode_id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2"
+                >
+                  <div className="flex items-center gap-2 text-xs text-slate-700">
+                    <span className="font-mono-tabular font-semibold">
+                      ep_{String(ep.episode_no).padStart(3, '0')}
+                    </span>
+                    <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
+                      {blocked ? `闸门拦截 · 待第 ${ep.blocked_by_episode_no} 话确认` : '记忆待确认'}
+                    </span>
+                    {audit ? (
+                      <span
+                        className={`text-[11px] ${
+                          audit.error_count > 0
+                            ? 'text-red-600'
+                            : audit.warning_count > 0
+                              ? 'text-amber-600'
+                              : 'text-emerald-600'
+                        }`}
+                      >
+                        体检 {audit.error_count} 错 / {audit.warning_count} 警
+                      </span>
+                    ) : null}
+                  </div>
+                  {onOpenEpisode ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenEpisode(ep.episode_id)}
+                      className="inline-flex items-center gap-1 self-start sm:self-auto rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-blue-700 transition-colors cursor-pointer"
+                    >
+                      去确认
+                    </button>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ) : null}
 
       {/* Series Narration Persona */}
       <section className="bg-white border border-slate-200 rounded-xl p-5">

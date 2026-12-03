@@ -85,6 +85,7 @@ import {
 import { StoryboardEditor } from './StoryboardEditor';
 import { TtsTagPicker } from './TtsTagPicker';
 import BgmLibraryDrawer from './BgmLibraryDrawer';
+import { MemoryConfirmCard } from './MemoryConfirmCard';
 
 /**
  * Patch v4.53：阶段 id → 「Stage N」标签。
@@ -210,6 +211,10 @@ interface EpisodeStudioViewProps {
     beat: ScriptBeat,
     rerunFromS6: boolean
   ) => Promise<BeatRegenerateTTSResponse | null>;
+  /** Patch v4.57：记忆确认入库 / 重新归纳后刷新系列与话次数据。 */
+  onMemoryCommitted?: () => void;
+  /** Patch v4.57：确认卡「下一话」快捷跳转。 */
+  onNavigateEpisode?: (episodeId: string) => void;
 }
 
 const DEFAULT_RENDER_OPTIONS: EpisodeRenderOptions = {
@@ -2280,6 +2285,8 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   onExportEpisode,
   onCleanupIntermediates,
   onRegenerateBeatTts,
+  onMemoryCommitted,
+  onNavigateEpisode,
 }) => {
   const [activeTab, setActiveTab] = useState<StudioTab>('script');
   // Patch v4.36：切幕预备模式下，用户先看到的是「镜头编排」而不是解说审核台
@@ -6009,6 +6016,12 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   }
   return (
     <div className="space-y-6">
+      {/* Patch v4.57：单话记忆确认卡（S4 出稿先 pending，人工确认才入库）。 */}
+      <MemoryConfirmCard
+        episodeId={episode.episode_id}
+        onCommitted={onMemoryCommitted}
+        onNavigateNext={onNavigateEpisode}
+      />
       {/* 8-Step Interactive Pipeline Stepper */}
       <section className="bg-white border border-slate-200 rounded-xl p-5">
         <div

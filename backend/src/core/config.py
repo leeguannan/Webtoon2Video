@@ -268,6 +268,12 @@ class AppConfig(_StrictModel):
     #: 先让人工调整分镜与台词，再在审校台手动点「AI 一键校正」，
     #: 复核确认后才进 Stage 5 配音；需要旧行为时在系统配置页打开开关。
     auto_calibrate_after_s4: bool = False
+    #: Patch v4.57：跨话推进前是否要求人工确认上一话记忆。
+    #:
+    #: True（默认）= Web 端 S4 出稿先写 ``memory_draft.json``（待确认），
+    #: 确认前拦截下一话 S3/S4，防止错误记忆跨话传播；
+    #: False = 保持 v4.56 的全自动行为，S4 出稿即直接入库。
+    require_memory_confirmation: bool = True
 
     def workspace_root(self) -> Path:
         """工作区根目录（绝对化，``~`` 展开）。"""

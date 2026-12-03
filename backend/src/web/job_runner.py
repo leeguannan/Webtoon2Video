@@ -31,6 +31,7 @@ from core.config import (
 )
 from core.manifest import STAGE_DIR_NAMES, ManifestManager
 from core.memory import StoryBibleManager
+from core.memory_draft import resolve_episode_memory_status
 from core.schemas import NarrationScript, VisionWindowOutput, load_model, save_model
 from core.style_profiles import resolve_series_style_profile
 from stages import (
@@ -80,6 +81,27 @@ class JobError(RuntimeError):
     """后台任务执行失败。"""
 
 
+class MemoryGateError(JobError):
+    """Patch v4.57：跨话推进闸门拦截——上一话记忆尚待人工确认。
+
+    由 :meth:`JobRunner.check_memory_gate` 抛出，HTTP 层转 409 Conflict，
+    携带阻断话次信息供前端一键跳转确认卡。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        blocking_episode_no: int,
+        blocking_episode_id: str,
+        blocking_status: str,
+    ) -> None:
+        super().__init__(message)
+        self.blocking_episode_no = blocking_episode_no
+        self.blocking_episode_id = blocking_episode_id
+        self.blocking_status = blocking_status
+
+
 @dataclass
 class EpisodeState:
     """一话的执行状态（供前端轮询与 SSE 推送）。"""
@@ -95,6 +117,8 @@ class EpisodeState:
     error: str = ""
     started_at: float = 0.0
     finished_at: float = 0.0
+    #: Patch v4.57：被记忆闸门拦截时，记录阻断话次（否则为 None）。
+    blocked_by_episode_no: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +131,7 @@ class EpisodeState:
             "stages": self.stages,
             "logs": list(self.logs),
             "error": self.error,
+            "blocked_by_episode_no": self.blocked_by_episode_no,
         }
 
 
@@ -297,6 +322,71 @@ class JobRunner:
         return summary
 
     # ------------------------------------------------------------------
+    # Patch v4.57：跨话记忆推进闸门
+    # ------------------------------------------------------------------
+    def check_memory_gate(
+        self,
+        *,
+        series_id: str,
+        episode_no: int,
+        start_index: int,
+        end_index: int,
+    ) -> None:
+        """S3/S4 启动前检查上一话记忆是否已确认，未确认则抛 :class:`MemoryGateError`。
+
+        判定规则：
+
+        * 开关 ``require_memory_confirmation`` 关闭、第 1 话、请求范围与
+          S3/S4 无交集（纯 S1/S2 或 S5+）一律放行；
+        * 上一话不在作品目录（孤立单话调试）放行；
+        * 上一话 ``pending``（含旧版只出稿未入库）→ 拦截（情况 A）；
+        * 上一话仍在 queued/running 且未确认 → 拦截（情况 B，防同批次抢跑）；
+        * 上一话 ``none`` 且未在队列运行 → 放行，避免误伤存量单测与单话调试。
+        """
+        if not bool(getattr(self.config, "require_memory_confirmation", True)):
+            return
+        if episode_no <= 1:
+            return
+        s3_index = STAGE_IDS.index("s3_vision")
+        s4_index = STAGE_IDS.index("s4_scriptwriter")
+        # 区间 [start_index, end_index] 与 {s3, s4} 无交集 → 不依赖记忆，放行。
+        if start_index > s4_index or end_index < s3_index:
+            return
+
+        catalog = self.registry.load_catalog(series_id)
+        if catalog is None:
+            return  # 作品未登记交由后续既有校验报错，闸门不越权
+        prev_no = episode_no - 1
+        if not any(item.episode_no == prev_no for item in catalog.episodes):
+            return
+
+        series_dir = self.series_dir(series_id)
+        prev_status, _ = resolve_episode_memory_status(series_dir, prev_no)
+        prev_episode_id = self.episode_id(series_id, prev_no)
+
+        if prev_status == "pending":
+            raise MemoryGateError(
+                f"第 {prev_no} 话记忆尚待人工确认，请先在审核台确认第 {prev_no} 话记忆后再推进第 {episode_no} 话",
+                blocking_episode_no=prev_no,
+                blocking_episode_id=prev_episode_id,
+                blocking_status=prev_status,
+            )
+
+        prev_state = self.states.get(prev_episode_id)
+        if (
+            prev_state is not None
+            and prev_state.status in {"queued", "running"}
+            and prev_status != "confirmed"
+        ):
+            raise MemoryGateError(
+                f"第 {prev_no} 话正在生成并等待记忆确认，已暂停推进第 {episode_no} 话"
+                f"（请先确认第 {prev_no} 话后再继续）",
+                blocking_episode_no=prev_no,
+                blocking_episode_id=prev_episode_id,
+                blocking_status=prev_status,
+            )
+
+    # ------------------------------------------------------------------
     # 提交任务
     # ------------------------------------------------------------------
     async def submit_episode(
@@ -323,6 +413,23 @@ class JobRunner:
                 raise JobError(
                     f"终点阶段不能早于起点阶段：{from_stage} → {to_stage}"
                 )
+        # Patch v4.57 拦截点 1（入口前置）：覆盖 S3/S4 的请求先过记忆闸门，
+        # 未确认直接抛 MemoryGateError（HTTP 层转 409），不创建后台任务。
+        gate_start = STAGE_IDS.index(from_stage)
+        if to_stage is not None:
+            gate_end = STAGE_IDS.index(to_stage)
+        elif mode == "storyboard_prep":
+            gate_end = STAGE_IDS.index(STORYBOARD_PREP_LAST_STAGE)
+        elif mode == "phase1_only":
+            gate_end = STAGE_IDS.index(PHASE1_LAST_STAGE)
+        else:
+            gate_end = STAGE_IDS.index(FULL_LAST_STAGE)
+        self.check_memory_gate(
+            series_id=series_id,
+            episode_no=episode_no,
+            start_index=gate_start,
+            end_index=gate_end,
+        )
         state = self.state_of(series_id, episode_no)
         state.job_id = uuid.uuid4().hex[:12]
         state.status = "queued"
@@ -330,6 +437,7 @@ class JobRunner:
         state.error = ""
         state.finished_at = 0.0
         state.stages = {}
+        state.blocked_by_episode_no = None
         quality_label = "审片草稿" if quality == "draft" else "正式高清"
         range_label = (
             f"{from_stage} → {to_stage}" if to_stage else f"{from_stage} 起，模式 {mode}"
@@ -510,6 +618,15 @@ class JobRunner:
                 stage = STAGE_IDS[index]
                 if stage == "s0_catalog":
                     continue
+                if stage in ("s3_vision", "s4_scriptwriter"):
+                    # Patch v4.57 拦截点 2（阶段执行前动态拦截）：
+                    # 批量提交 [1, 2] 时 ep_2 可先跑完 S1/S2，到 S3 前精准停下。
+                    self.check_memory_gate(
+                        series_id=series_id,
+                        episode_no=episode_no,
+                        start_index=index,
+                        end_index=end_index,
+                    )
                 await self._run_stage(
                     state,
                     stage=stage,
@@ -537,6 +654,12 @@ class JobRunner:
                     )
             state.status = "done"
             self._log(state, "[完成] 本轮流水线执行完毕")
+        except MemoryGateError as exc:
+            # Patch v4.57：闸门拦截单独记账，前端凭 blocked_by_episode_no 跳转确认卡。
+            state.status = "failed"
+            state.error = str(exc)
+            state.blocked_by_episode_no = exc.blocking_episode_no
+            self._log(state, f"[闸门拦截] {exc}")
         except Exception as exc:  # noqa: BLE001 - 后台任务需要把异常转成状态
             state.status = "failed"
             state.error = str(exc)
@@ -836,6 +959,12 @@ class JobRunner:
         storyboard_path = s3b_scenes.storyboard_path_for(episode_dir)
         panels_dir = s2_segmenter.panels_dir_for(series_dir, episode.episode_no)
 
+        # Patch v4.57：开启记忆确认门禁时，S4 只暂存 memory_draft.json（pending），
+        # 不直接写 story_bible / 快照；关闭时 commit_memory=True 保持全自动旧行为。
+        require_confirm = bool(
+            getattr(self.config, "require_memory_confirmation", True)
+        )
+
         async def _run() -> None:
             await s4_scriptwriter.run_stage4(
                 series_dir,
@@ -853,7 +982,13 @@ class JobRunner:
                 vision_model=vision_model,
                 # Patch v4.51 收尾：章节并发上限走全局配置（可在配置页调整）。
                 chapter_concurrency=_resolve_chapter_concurrency(self),
+                commit_memory=not require_confirm,
             )
+            if require_confirm:
+                self._log(
+                    state,
+                    "[Stage 4] 本话记忆已暂存为待确认草稿，请在审核台确认入库后再推进下一话",
+                )
             # Patch v4.47：S4 之后自动跑一轮 AI 校正。
             # 校正失败**只告警**，绝不把 S4 任务带崩（保留 S4 原始剧本）。
             # 这里额外兜一层：连"调用校正"这一步出错也不能影响 S4 产出。

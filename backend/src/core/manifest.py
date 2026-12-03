@@ -257,6 +257,10 @@ class ManifestManager:
         "script_readable.md",
         "story_draft.json",
         "story_draft.md",
+        # Patch v4.57：单话记忆草稿与 v4.56 体检报告同属 S4 产物，
+        # 重跑 S1~S4 时与 script.json / ep_XXX 快照同步清理，不残留过期草稿。
+        "memory_draft.json",
+        "memory_audit.json",
     )
 
     #: Patch v4.16：Stage 5 音频合成缓存目录名。

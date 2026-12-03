@@ -10,10 +10,17 @@ import type {
   CalibrateProgress,
   CalibrateResponse,
   CompressMontageResponse,
+  EpisodeItem,
+  EpisodeMemoryDraft,
+  EpisodeMemoryDraftResponse,
+  EpisodeMemoryDraftUpdate,
+  MemoryAuditReport,
+  MemoryConfirmPayload,
   ScriptBeat,
   SeriesStyleProfileResponse,
   SfxEnvelopeProfile,
   SfxLibraryResponse,
+  StoryBibleV2,
   StyleProfileSummary,
 } from '../types/studio';
 
@@ -289,4 +296,100 @@ export async function auditionBeatTts(
     durationMs: Number(res.headers.get('X-W2V-Duration-Ms') || 0),
     cacheHit: res.headers.get('X-W2V-Cache-Hit') === '1',
   };
+}
+
+// ---------------------------------------------------------------------------
+// Patch v4.57：单话记忆确认卡 / 跨话推进闸门
+// ---------------------------------------------------------------------------
+/** 记忆接口的结构化错误：带 HTTP 状态码与后端 detail（409 闸门 / 422 体检阻断）。 */
+export class MemoryRequestError extends Error {
+  readonly status: number;
+  readonly detail: unknown;
+
+  constructor(status: number, message: string, detail: unknown) {
+    super(message);
+    this.name = 'MemoryRequestError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function requestMemory<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+  });
+  if (!res.ok) {
+    let detail: unknown = null;
+    try {
+      detail = (await res.json())?.detail ?? null;
+    } catch {
+      /* 响应体不是 JSON 时保留状态码 */
+    }
+    const message =
+      detail && typeof detail === 'object' && 'message' in detail
+        ? String((detail as { message: unknown }).message)
+        : typeof detail === 'string'
+          ? detail
+          : `${res.status} ${res.statusText}`;
+    throw new MemoryRequestError(res.status, message, detail);
+  }
+  return (await res.json()) as T;
+}
+
+/** 读取单话记忆确认卡数据（草稿缺失时后端按 script.json 即时构建）。 */
+export async function fetchEpisodeMemoryDraft(
+  episodeId: string,
+): Promise<EpisodeMemoryDraftResponse> {
+  return requestMemory<EpisodeMemoryDraftResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/memory-draft`,
+  );
+}
+
+/** 暂存草稿的人工编辑并重算体检（不动 script.json / story_bible / 快照）。 */
+export async function saveEpisodeMemoryDraft(
+  episodeId: string,
+  payload: EpisodeMemoryDraftUpdate,
+): Promise<{ draft: EpisodeMemoryDraft; memory_audit: MemoryAuditReport }> {
+  return requestMemory(`/episodes/${encodeURIComponent(episodeId)}/memory-draft`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface EpisodeMemoryRefreshResponse {
+  episode_id: string;
+  script: unknown;
+  story_bible: StoryBibleV2;
+  memory_audit: MemoryAuditReport;
+  memory_draft?: EpisodeMemoryDraft;
+}
+
+/** 从已改剧本重新归纳记忆（默认只更新待确认草稿，不绕过门禁直接写库）。 */
+export async function refreshEpisodeMemory(
+  episodeId: string,
+  payload: { use_llm?: boolean; apply_to_bible?: boolean } = {},
+): Promise<EpisodeMemoryRefreshResponse> {
+  return requestMemory(`/episodes/${encodeURIComponent(episodeId)}/memory/refresh`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface EpisodeMemoryConfirmResponse {
+  draft: EpisodeMemoryDraft;
+  memory_audit: MemoryAuditReport;
+  story_bible: StoryBibleV2;
+  episode: EpisodeItem;
+}
+
+/** 确认记忆并正式入库；体检 error 未放行时后端返回 422（MemoryRequestError）。 */
+export async function confirmEpisodeMemory(
+  episodeId: string,
+  payload: MemoryConfirmPayload = {},
+): Promise<EpisodeMemoryConfirmResponse> {
+  return requestMemory(`/episodes/${encodeURIComponent(episodeId)}/memory/confirm`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }

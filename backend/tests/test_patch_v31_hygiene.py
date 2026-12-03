@@ -294,8 +294,15 @@ def test_job_runner_stage_script_forwards_story_model(monkeypatch) -> None:
             await fn()
 
     class _FakeRunner:
+        # Patch v4.57：_stage_script 新增记忆门禁开关读取与暂存日志，
+        # 替身补齐这两个依赖；关闭门禁以保持本用例的全自动旧语境。
+        config = SimpleNamespace(require_memory_confirmation=False)
+
         def gate(self, series_id: str) -> _Gate:
             return _Gate()
+
+        def _log(self, state, message: str) -> None:
+            return None
 
     episode = SimpleNamespace(episode_no=1, episode_id="wt_x_ep_001")
     runner = _FakeRunner()

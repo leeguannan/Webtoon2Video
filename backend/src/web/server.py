@@ -88,9 +88,19 @@ from core.manifest import (
     dir_size,
     infer_stage_artifacts,
     infer_stage_status,
+    utc_now,
 )
 from core.panel_ids import panel_sort_key
 from core.memory import StoryBibleManager
+from core.memory_draft import (
+    EpisodeMemoryDraft,
+    apply_draft_to_script,
+    build_draft_from_script,
+    compute_script_memory_hash,
+    load_memory_draft,
+    resolve_episode_memory_status,
+    save_memory_draft,
+)
 from core.panel_scope import (
     PanelScope,
     clamp_beats_to_scope,
@@ -149,7 +159,14 @@ from providers.tts_qwen import (
     voice_sample_filename,
 )
 from stages import s0_catalog, s3b_scenes, s5_tts, s6_timeline, s7_renderer
-from web.job_runner import STAGE_DEFS, STAGE_IDS, EpisodeState, JobError, JobRunner
+from web.job_runner import (
+    STAGE_DEFS,
+    STAGE_IDS,
+    EpisodeState,
+    JobError,
+    JobRunner,
+    MemoryGateError,
+)
 
 #: 面板图片后缀。
 PANEL_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
@@ -425,8 +442,64 @@ class MemoryRefreshRequest(BaseModel):
 
     #: True 时调用 LLM 基于定稿重归纳记忆五字段；False 只跑零 LLM 确定性收口。
     use_llm: bool = True
-    #: True 时把重算结果经 StoryBibleManager 回写 story_bible.json 与按话快照。
-    apply_to_bible: bool = True
+    #: Patch v4.57：默认 False——刷新只更新待确认草稿，不绕过门禁直接写库；
+    #: 显式传 True 时才经 StoryBibleManager 回写 story_bible.json 与按话快照。
+    apply_to_bible: bool = False
+
+
+class MemoryDraftUpdateRequest(BaseModel):
+    """``PUT /memory-draft`` 请求体：单话记忆草稿的内联微调字段（均可选）。"""
+
+    hook_title: str | None = None
+    episode_digest: dict[str, Any] | None = None
+    character_updates: list[dict[str, Any]] | None = None
+    new_plot_threads: list[dict[str, Any]] | None = None
+    resolved_thread_ids: list[str] | None = None
+
+
+class MemoryConfirmRequest(MemoryDraftUpdateRequest):
+    """``POST /memory/confirm`` 请求体：草稿编辑字段 + 是否忽略错误强制入库。"""
+
+    force_ignore_errors: bool = False
+
+
+def _apply_memory_draft_edits(
+    draft: EpisodeMemoryDraft,
+    payload: MemoryDraftUpdateRequest,
+    *,
+    episode_no: int,
+) -> tuple[EpisodeMemoryDraft, bool]:
+    """把内联编辑合入草稿，返回（新草稿, 是否发生过编辑）。
+
+    纯函数：不改写入参，非法字段交给 pydantic 校验直接抛 ValidationError，
+    由 HTTP 层转 400。``episode_digest.episode_no`` 强制钉回本话防错位。
+    """
+    updated = draft.model_copy(deep=True)
+    edited = False
+    if payload.hook_title is not None:
+        updated.hook_title = str(payload.hook_title)
+        edited = True
+    if payload.episode_digest is not None:
+        digest = EpisodeDigest.model_validate(payload.episode_digest)
+        digest.episode_no = episode_no
+        updated.episode_digest = digest
+        edited = True
+    if payload.character_updates is not None:
+        updated.character_updates = [
+            CharacterProfile.model_validate(item) for item in payload.character_updates
+        ]
+        edited = True
+    if payload.new_plot_threads is not None:
+        updated.new_plot_threads = [
+            PlotThread.model_validate(item) for item in payload.new_plot_threads
+        ]
+        edited = True
+    if payload.resolved_thread_ids is not None:
+        updated.resolved_thread_ids = [
+            str(item).strip() for item in payload.resolved_thread_ids if str(item).strip()
+        ]
+        edited = True
+    return updated, edited
 
 
 def _probe_video_geometry(path: Path) -> dict[str, Any]:
@@ -1332,6 +1405,7 @@ def _sync_bible_snapshots(
     sync_episodes_index: bool = False,
     sync_plot_threads: bool = False,
     sync_arc_summaries: bool = False,
+    min_ep_no: int = 1,
 ) -> list[str]:
     """把 live 记忆体改动同步到按话只读快照（Patch v4.26 / v4.56）。
 
@@ -1368,6 +1442,10 @@ def _sync_bible_snapshots(
         try:
             ep_no = int(path.stem.split("_", 1)[1])
         except (IndexError, ValueError):
+            continue
+        # Patch v4.57：确认第 K 话时只正向级联后续快照（ep_no >= min_ep_no），
+        # 绝不改写第 1..K-1 话的历史快照。默认 1 保持既有全量同步行为。
+        if ep_no < min_ep_no:
             continue
         try:
             snapshot = StoryBibleV2.model_validate_json(path.read_text(encoding="utf-8"))
@@ -1576,6 +1654,8 @@ class ConfigUpdateRequest(BaseModel):
     calibratorModel: str | None = None
     #: Patch v4.47c：S4 出稿后是否自动跑 AI 校正（默认关，人工改完再手动触发）。
     autoCalibrateAfterS4: bool | None = None
+    #: Patch v4.57：跨话推进前是否要求人工确认上一话记忆（默认开）。
+    requireMemoryConfirmation: bool | None = None
     #: Patch v4.51：Stage 7 视频编码器（auto / libx264 / h264_videotoolbox / h264_nvenc）。
     videoEncoder: str | None = None
     #: Patch v4.51：Stage 7 分段级内容寻址增量缓存开关（07_out/_seg_cache/）。
@@ -2202,7 +2282,48 @@ class WorkspaceView:
             "render_status": self.episode_render_status(
                 series_id, episode_no, episode_dir
             ),
+            # Patch v4.57：单话记忆确认状态 + 体检摘要 + 闸门阻断话次。
+            "memory_status": self.episode_memory_status(series_id, episode_no),
+            "memory_audit_summary": self.episode_memory_audit_summary(
+                series_id, episode_no
+            ),
+            "blocked_by_episode_no": (
+                getattr(state, "blocked_by_episode_no", None) if state else None
+            ),
             "logs": logs,
+        }
+
+    def episode_memory_status(self, series_id: str, episode_no: int) -> str:
+        """读取单话记忆确认状态（none/pending/confirmed），坏档兜底 none。"""
+        try:
+            status, _ = resolve_episode_memory_status(
+                self.registry.series_dir(series_id), episode_no
+            )
+            return status
+        except Exception:  # noqa: BLE001 - 列表接口不因草稿异常而整体失败
+            return "none"
+
+    def episode_memory_audit_summary(
+        self, series_id: str, episode_no: int
+    ) -> dict[str, Any] | None:
+        """轻量读取 memory_audit.json 的通过/告警计数，不存在返回 None。"""
+        from core.memory_audit import MemoryAuditReport
+
+        audit_path = (
+            self.episode_dir(series_id, episode_no)
+            / "04_script"
+            / "memory_audit.json"
+        )
+        if not audit_path.is_file():
+            return None
+        try:
+            report = load_model(MemoryAuditReport, audit_path)
+        except Exception:  # noqa: BLE001 - 坏体检文件不拖垮话次列表
+            return None
+        return {
+            "passed": bool(report.passed),
+            "error_count": int(report.error_count),
+            "warning_count": int(report.warning_count),
         }
 
     def stage_progress(
@@ -3819,11 +3940,42 @@ def create_app(
         if payload.apply_to_bible:
             # 与 run_stage4 同一落库入口：内部负责 live 记忆体与 ep_K 快照。
             manager.apply_episode_result(script, base=base)
+            # Patch v4.57：显式写库即视为人工确认，落 confirmed 草稿，
+            # 并正向级联同步后续既有快照（绝不改写 1..K 历史快照）。
+            draft = build_draft_from_script(
+                script,
+                status="confirmed",
+                base_source=source,
+                confirmed_by="human",
+                confirmed_at=utc_now(),
+            )
+            save_memory_draft(series_dir, draft)
+            _sync_bible_snapshots(
+                series_dir,
+                manager.bible,
+                old_characters=list(base.characters),
+                renames=[],
+                deleted_names=[],
+                sync_characters=True,
+                sync_episodes_index=True,
+                sync_plot_threads=True,
+                sync_arc_summaries=True,
+                min_ep_no=episode_no + 1,
+            )
+        else:
+            # Patch v4.57 默认路径：只刷新待确认草稿，不碰 story_bible / 快照。
+            draft = build_draft_from_script(
+                script,
+                status="pending",
+                base_source=source,
+            )
+            save_memory_draft(series_dir, draft)
         return {
             "episode_id": episode_id,
             "script": script.model_dump(),
             "story_bible": view.story_bible(series_id),
             "memory_audit": audit_report.model_dump(),
+            "memory_draft": draft.model_dump(),
         }
 
     @app.get("/api/episodes/{episode_id}/memory-audit")
@@ -3851,6 +4003,254 @@ def create_app(
         report = audit_episode_memory(script, base_bible=base, vision=vision)
         return report.model_dump()
 
+    @app.get("/api/episodes/{episode_id}/memory-draft")
+    async def get_episode_memory_draft(episode_id: str) -> dict[str, Any]:
+        """读取单话记忆确认卡数据（Patch v4.57）。
+
+        草稿缺失时按 ``script.json`` 即时构建；历史已入库话次自动标记
+        ``confirmed/legacy``。同时回传剧本改后提醒、体检报告、开放伏笔与下一话 id。
+        """
+        from core.memory_audit import MemoryAuditReport, audit_episode_memory
+        from stages.s4_scriptwriter import MEMORY_AUDIT_FILENAME
+
+        located = view.find_episode(episode_id)
+        if located is None:
+            raise HTTPException(status_code=404, detail=f"找不到话次 {episode_id}")
+        series_id, episode_no = located
+        series_dir = view.registry.series_dir(series_id)
+        episode_dir = view.episode_dir(series_id, episode_no)
+        script_dir = episode_dir / "04_script"
+        script_path = script_dir / "script.json"
+        if not script_path.is_file():
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 4 剧本，无记忆草稿")
+        script = load_model(NarrationScript, script_path)
+
+        memory_status, _ = resolve_episode_memory_status(series_dir, episode_no)
+        draft = load_memory_draft(series_dir, episode_no)
+        if draft is None:
+            draft = build_draft_from_script(script)
+            if memory_status == "confirmed":
+                # 存量已入库但没有草稿文件：按历史已确认兜底，前端默认折叠。
+                draft.status = "confirmed"
+                draft.confirmed_by = "legacy"
+
+        script_modified_since_draft = bool(
+            draft.script_hash
+            and compute_script_memory_hash(script) != draft.script_hash
+        )
+
+        audit_path = script_dir / MEMORY_AUDIT_FILENAME
+        if audit_path.is_file():
+            audit_report = load_model(MemoryAuditReport, audit_path)
+        else:
+            vision = _load_episode_vision(episode_dir)
+            manager = StoryBibleManager(series_dir, series_id=series_id)
+            base, _ = manager.resolve_base_bible(episode_no)
+            audit_report = audit_episode_memory(
+                script, base_bible=base, vision=vision
+            )
+
+        manager = StoryBibleManager(series_dir, series_id=series_id)
+        open_threads = [
+            thread.model_dump()
+            for thread in manager.bible.plot_threads
+            if thread.status == "open"
+        ]
+        catalog = view.catalog(series_id)
+        next_no = episode_no + 1
+        has_next = bool(
+            catalog
+            and any(item.episode_no == next_no for item in catalog.episodes)
+        )
+        next_episode_id = (
+            f"{series_id}_ep_{next_no:03d}" if has_next else None
+        )
+        return {
+            "memory_status": memory_status,
+            "draft": draft.model_dump(),
+            "script_modified_since_draft": script_modified_since_draft,
+            "memory_audit": audit_report.model_dump(),
+            "open_threads": open_threads,
+            "next_episode_id": next_episode_id,
+        }
+
+    @app.put("/api/episodes/{episode_id}/memory-draft")
+    async def put_episode_memory_draft(
+        episode_id: str, payload: MemoryDraftUpdateRequest
+    ) -> dict[str, Any]:
+        """暂存单话记忆草稿的人工编辑并重算体检（Patch v4.57）。
+
+        只写 ``memory_draft.json`` 与 ``memory_audit.json``，不动 ``script.json``、
+        ``story_bible.json`` 与快照；已确认草稿被改动时自动退回 ``pending``。
+        """
+        from core.memory_audit import audit_episode_memory
+        from stages.s4_scriptwriter import MEMORY_AUDIT_FILENAME
+
+        located = view.find_episode(episode_id)
+        if located is None:
+            raise HTTPException(status_code=404, detail=f"找不到话次 {episode_id}")
+        series_id, episode_no = located
+        series_dir = view.registry.series_dir(series_id)
+        episode_dir = view.episode_dir(series_id, episode_no)
+        script_path = episode_dir / "04_script" / "script.json"
+        if not script_path.is_file():
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 4 剧本，无记忆草稿")
+        script = load_model(NarrationScript, script_path)
+
+        existing = load_memory_draft(series_dir, episode_no)
+        if existing is None:
+            existing = build_draft_from_script(script)
+        draft, edited = _apply_memory_draft_edits(
+            existing, payload, episode_no=episode_no
+        )
+        if edited and draft.status == "confirmed":
+            # 已入库记忆又被人工改动：退回待确认，提醒重新走一次入库闸门。
+            draft.status = "pending"
+            draft.confirmed_by = ""
+            draft.confirmed_at = ""
+
+        # 用合回后的临时剧本重算体检（不落 script.json，beats 保持原样）。
+        preview_script = apply_draft_to_script(script, draft)
+        vision = _load_episode_vision(episode_dir)
+        manager = StoryBibleManager(series_dir, series_id=series_id)
+        base, _ = manager.resolve_base_bible(episode_no)
+        audit_report = audit_episode_memory(
+            preview_script, base_bible=base, vision=vision
+        )
+        save_model(audit_report, episode_dir / "04_script" / MEMORY_AUDIT_FILENAME)
+        save_memory_draft(series_dir, draft)
+        return {
+            "draft": draft.model_dump(),
+            "memory_audit": audit_report.model_dump(),
+        }
+
+    @app.post("/api/episodes/{episode_id}/memory/confirm")
+    async def confirm_episode_memory(
+        episode_id: str, payload: MemoryConfirmRequest
+    ) -> dict[str, Any]:
+        """确认单话记忆并正式入库（Patch v4.57）。
+
+        合并草稿编辑 → 合回剧本 → 体检阻断（error 未放行返回 422）→ 写回
+        ``script.json`` / 可读稿 / 体检 → ``apply_episode_result`` 入库 →
+        正向级联同步后续快照 → 落 ``confirmed/human`` 草稿。
+        """
+        from core.memory_audit import audit_episode_memory
+        from stages.s4_scriptwriter import (
+            MEMORY_AUDIT_FILENAME,
+            build_arc_compressor,
+            build_arc_for_confirmed_script,
+            render_readable_script,
+        )
+
+        located = view.find_episode(episode_id)
+        if located is None:
+            raise HTTPException(status_code=404, detail=f"找不到话次 {episode_id}")
+        series_id, episode_no = located
+        series_dir = view.registry.series_dir(series_id)
+        episode_dir = view.episode_dir(series_id, episode_no)
+        script_dir = episode_dir / "04_script"
+        script_path = script_dir / "script.json"
+        if not script_path.is_file():
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 4 剧本，无法确认记忆")
+        script = load_model(NarrationScript, script_path)
+        vision = _load_episode_vision(episode_dir)
+        catalog = view.catalog(series_id)
+        manager = StoryBibleManager(
+            series_dir,
+            series_id=series_id,
+            series_title=catalog.series_title if catalog is not None else "",
+        )
+        base, source = manager.resolve_base_bible(episode_no)
+
+        existing = load_memory_draft(series_dir, episode_no)
+        if existing is None:
+            existing = build_draft_from_script(script)
+        draft, _ = _apply_memory_draft_edits(
+            existing, payload, episode_no=episode_no
+        )
+        merged_script = apply_draft_to_script(script, draft)
+        for beat in merged_script.beats:
+            beat.tts_text = None
+        audit_report = audit_episode_memory(
+            merged_script, base_bible=base, vision=vision
+        )
+        if audit_report.error_count > 0 and not payload.force_ignore_errors:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "MEMORY_AUDIT_ERRORS",
+                    "message": (
+                        f"本话记忆体检存在 {audit_report.error_count} 个阻断性错误，"
+                        "请先修正或勾选「忽略错误强制入库」"
+                    ),
+                    "memory_audit": audit_report.model_dump(),
+                },
+            )
+
+        # 1) 剧本三件套落盘（beats 不动，仅记忆五字段被草稿覆盖）。
+        save_model(merged_script, script_path)
+        (script_dir / "script_readable.md").write_text(
+            render_readable_script(merged_script, base_source=source),
+            encoding="utf-8",
+        )
+        save_model(audit_report, script_dir / MEMORY_AUDIT_FILENAME)
+
+        # 2) 满 N 话篇章压缩（LLM 不可用时 compressor=None，函数安全返回 None）。
+        arc_compressor = None
+        try:
+            from providers.llm_bailian import BailianClient
+
+            arc_client = BailianClient(config=app.state.config)
+            arc_model = str(getattr(app.state.config.models, "script", "") or "")
+            if arc_model:
+                arc_compressor = build_arc_compressor(
+                    arc_client, model=arc_model
+                )
+        except Exception as exc:  # noqa: BLE001 - 无 LLM 时跳过篇章压缩
+            print(
+                f"[server] 确认入库篇章压缩降级（仅本话入库）：{exc}",
+                file=sys.stderr,
+            )
+            arc_compressor = None
+        arc = await build_arc_for_confirmed_script(
+            manager, merged_script, arc_compressor=arc_compressor
+        )
+
+        # 3) 同一落库入口写 live 记忆体与 ep_K 快照。
+        manager.apply_episode_result(
+            merged_script, base=base, arc_summary=arc
+        )
+
+        # 4) 正向级联同步后续既有快照（绝不改写 1..K 历史快照）。
+        _sync_bible_snapshots(
+            series_dir,
+            manager.bible,
+            old_characters=list(base.characters),
+            renames=[],
+            deleted_names=[],
+            sync_characters=True,
+            sync_episodes_index=True,
+            sync_plot_threads=True,
+            sync_arc_summaries=True,
+            min_ep_no=episode_no + 1,
+        )
+
+        # 5) 落 confirmed/human 草稿（哈希按合回后的剧本重算）。
+        confirmed_draft = build_draft_from_script(
+            merged_script,
+            status="confirmed",
+            base_source=source,
+            confirmed_by="human",
+            confirmed_at=utc_now(),
+        )
+        save_memory_draft(series_dir, confirmed_draft)
+        return {
+            "draft": confirmed_draft.model_dump(),
+            "memory_audit": audit_report.model_dump(),
+            "story_bible": view.story_bible(series_id),
+            "episode": view.episode_item(series_id, episode_no),
+        }
+
     # ------------------------------------------------------------------
     # 调度
     # ------------------------------------------------------------------
@@ -3868,9 +4268,22 @@ def create_app(
                 raise HTTPException(
                     status_code=400, detail="任务项需要 series_id 与 episode_no"
                 )
-        jobs = await job_runner.submit_batch(
-            payload.items, mode=payload.mode, quality=payload.quality
-        )
+        try:
+            jobs = await job_runner.submit_batch(
+                payload.items, mode=payload.mode, quality=payload.quality
+            )
+        except MemoryGateError as exc:
+            # Patch v4.57：批量里某话的上一话记忆待确认 → 409 引导先确认。
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "MEMORY_CONFIRMATION_REQUIRED",
+                    "message": str(exc),
+                    "blocking_episode_id": exc.blocking_episode_id,
+                    "blocking_episode_no": exc.blocking_episode_no,
+                    "blocking_status": exc.blocking_status,
+                },
+            ) from exc
         return {"jobs": jobs}
 
     @app.post("/api/episodes/{episode_id}/rerun")
@@ -3907,6 +4320,18 @@ def create_app(
                 mode=payload.mode,
                 quality=payload.quality,
             )
+        except MemoryGateError as exc:
+            # Patch v4.57：上一话记忆待确认，禁止抢跑 S3/S4 → 409 Conflict。
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "MEMORY_CONFIRMATION_REQUIRED",
+                    "message": str(exc),
+                    "blocking_episode_id": exc.blocking_episode_id,
+                    "blocking_episode_no": exc.blocking_episode_no,
+                    "blocking_status": exc.blocking_status,
+                },
+            ) from exc
         except JobError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return job
@@ -5455,6 +5880,11 @@ def create_app(
         if payload.autoCalibrateAfterS4 is not None:
             # Patch v4.47c：S4 出稿后自动校正开关，落在 config.yaml 根键。
             data["auto_calibrate_after_s4"] = bool(payload.autoCalibrateAfterS4)
+        if payload.requireMemoryConfirmation is not None:
+            # Patch v4.57：跨话记忆确认门禁开关，落在 config.yaml 根键。
+            data["require_memory_confirmation"] = bool(
+                payload.requireMemoryConfirmation
+            )
         if payload.videoEncoder is not None:
             # Patch v4.51：Stage 7 编码器策略（auto = 自动探测硬件编码并回退 libx264）。
             render["video_encoder"] = str(payload.videoEncoder).strip() or "auto"
@@ -5599,6 +6029,10 @@ def _config_payload(config: AppConfig) -> dict[str, Any]:
         "calibratorModelOptions": list(CALIBRATOR_MODEL_OPTIONS),
         # Patch v4.47c：S4 出稿后是否自动跑 AI 校正（默认关）。
         "autoCalibrateAfterS4": config.auto_calibrate_after_s4,
+        # Patch v4.57：跨话记忆确认门禁（默认开）。
+        "requireMemoryConfirmation": bool(
+            getattr(config, "require_memory_confirmation", True)
+        ),
         # Patch v4.51：Stage 7 编码器策略 + 分段级增量缓存开关。
         "videoEncoder": config.render.video_encoder,
         "enableSegmentCache": config.render.enable_segment_cache,

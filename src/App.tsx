@@ -147,6 +147,8 @@ const FALLBACK_CONFIG: StudioConfig = {
   enableSegmentCache: true,
   /** Patch v4.51 收尾：后端未就绪时的章节并发兜底（与后端默认值一致）。 */
   s4Chapters: 4,
+  /** Patch v4.57：后端未就绪时按默认开启记忆确认门禁。 */
+  requireMemoryConfirmation: true,
 };
 
 /* ------------------------------------------------------------------ *
@@ -183,6 +185,10 @@ type RawEpisode = {
   reclaimable_bytes?: number;
   /** Patch v4.52：出片画质状态（正式高清 / 审片草稿）。 */
   render_status?: EpisodeRenderStatus;
+  /** Patch v4.57：单话记忆确认状态 / 体检摘要 / 闸门阻断话次。 */
+  memory_status?: EpisodeItem['memory_status'];
+  memory_audit_summary?: EpisodeItem['memory_audit_summary'];
+  blocked_by_episode_no?: number | null;
 };
 
 type RawSeries = {
@@ -226,6 +232,8 @@ type RawConfig = {
   enableSegmentCache?: boolean;
   /** Patch v4.51 收尾：Stage 4B 章节并发（后端 concurrency.s4_chapters）。 */
   s4Chapters?: number;
+  /** Patch v4.57：跨话推进前需人工确认上一话记忆（后端默认 true）。 */
+  requireMemoryConfirmation?: boolean;
 };
 
 type RawRule = {
@@ -236,6 +244,24 @@ type RawRule = {
   note?: string;
 };
 
+/**
+ * Patch v4.57：带 HTTP 状态码与结构化 detail 的接口错误。
+ *
+ * 普通调用仍读 ``err.message``（保持旧契约）；记忆闸门 409 / 体检 422 这类
+ * 需要程序化分支的场景，可判 ``err.status`` 与 ``err.detail``。
+ */
+class ApiError extends Error {
+  readonly status: number;
+  readonly detail: unknown;
+
+  constructor(status: number, message: string, detail: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -243,6 +269,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
+    let structured: unknown = null;
     try {
       const data = await res.json();
       if (typeof data?.detail === 'string') {
@@ -255,11 +282,16 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
             return field ? `${field}: ${item?.msg ?? ''}` : String(item?.msg ?? '');
           })
           .join('；');
+      } else if (data?.detail && typeof data.detail === 'object') {
+        // Patch v4.57：结构化 detail（如 409 MEMORY_CONFIRMATION_REQUIRED）。
+        structured = data.detail;
+        const maybeMessage = (data.detail as { message?: unknown }).message;
+        if (typeof maybeMessage === 'string' && maybeMessage) detail = maybeMessage;
       }
     } catch {
       /* 响应体不是 JSON 时保留状态码 */
     }
-    throw new Error(detail);
+    throw new ApiError(res.status, detail, structured);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
@@ -348,6 +380,10 @@ function toSeriesItem(raw: RawSeries, prev?: SeriesItem): SeriesItem {
       reclaimable_bytes: item.reclaimable_bytes ?? 0,
       // Patch v4.52：出片画质状态（没有就是老数据，前端按 Stage 7 口径回退）。
       render_status: item.render_status,
+      // Patch v4.57：记忆确认状态 / 体检摘要 / 闸门阻断话次原样透传。
+      memory_status: item.memory_status,
+      memory_audit_summary: item.memory_audit_summary,
+      blocked_by_episode_no: item.blocked_by_episode_no,
     };
     const old = prevEpisodes.find((ep) => ep.episode_id === next.episode_id);
     if (!old) return next;
@@ -410,6 +446,8 @@ function toStudioConfig(raw: RawConfig): StudioConfig {
     calibratorModelOptions: raw.calibratorModelOptions,
     // Patch v4.47c：后端未回显时按默认关闭处理。
     autoCalibrateAfterS4: raw.autoCalibrateAfterS4 ?? false,
+    // Patch v4.57：后端未回显时按默认开启门禁处理。
+    requireMemoryConfirmation: raw.requireMemoryConfirmation ?? true,
     ttsModel: raw.ttsModel,
     ttsVoice: raw.ttsVoice,
     ttsModelOptions: raw.ttsModelOptions,
@@ -554,6 +592,31 @@ export default function App() {
     (prefix: string, err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
       showToast(`${prefix}：${message}`);
+    },
+    [showToast]
+  );
+
+  /**
+   * Patch v4.57：记忆闸门 409 拦截时，自动跳到阻断话次的审核台确认卡。
+   * 命中并已处理返回 true；否则返回 false 交回通用报错。
+   */
+  const handleMemoryGateError = useCallback(
+    (err: unknown): boolean => {
+      if (!(err instanceof ApiError) || err.status !== 409) return false;
+      const detail = err.detail as
+        | {
+            code?: string;
+            message?: string;
+            blocking_episode_id?: string;
+          }
+        | null;
+      if (detail?.code !== 'MEMORY_CONFIRMATION_REQUIRED') return false;
+      if (detail.blocking_episode_id) {
+        setActiveEpisodeId(detail.blocking_episode_id);
+        setNavView('studio');
+      }
+      showToast(detail.message ?? err.message);
+      return true;
     },
     [showToast]
   );
@@ -1114,7 +1177,7 @@ export default function App() {
       );
       void refreshSeries(activeSeries.series_id);
     } catch (err) {
-      reportError('下发批量任务失败', err);
+      if (!handleMemoryGateError(err)) reportError('下发批量任务失败', err);
     }
   };
 
@@ -1148,7 +1211,7 @@ export default function App() {
       );
       void refreshSeries(seriesIdOf(episodeId));
     } catch (err) {
-      reportError('重跑失败', err);
+      if (!handleMemoryGateError(err)) reportError('重跑失败', err);
     }
   };
 
@@ -1687,6 +1750,8 @@ export default function App() {
           calibratorModel: next.calibratorModel ?? '',
           /** Patch v4.47c：S4 出稿后自动校正开关。 */
           autoCalibrateAfterS4: next.autoCalibrateAfterS4 ?? false,
+          /** Patch v4.57：跨话记忆确认门禁开关。 */
+          requireMemoryConfirmation: next.requireMemoryConfirmation ?? true,
           ttsModel: next.ttsModel,
           ttsVoice: next.ttsVoice,
           maxImageLongEdge: next.maxImageLongEdge,
@@ -2225,6 +2290,8 @@ export default function App() {
               onCleanupIntermediates={handleCleanupIntermediates}
               onRegenerateBeatTts={handleRegenerateBeatTts}
               sfxLibraryItems={sfxLibrary?.items ?? []}
+              onMemoryCommitted={() => void refreshSeries(activeSeries.series_id)}
+              onNavigateEpisode={setActiveEpisodeId}
             />
           )}
 
@@ -2241,6 +2308,10 @@ export default function App() {
               onToggleThreadStatus={handleToggleThreadStatus}
               onUpdateStyle={handleUpdateStyle}
               onBackfillCharacters={handleBackfillCharacters}
+              onOpenEpisode={(epId) => {
+                setActiveEpisodeId(epId);
+                setNavView('studio');
+              }}
             />
           )}
 

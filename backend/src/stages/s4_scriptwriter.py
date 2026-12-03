@@ -51,8 +51,13 @@ from core.normalize import (
     normalize_script_payload,
     quote_char_count,
 )
+from core.manifest import utc_now
 from core.memory import Stage4Context, StoryBibleManager, gender_tag
 from core.memory_audit import audit_episode_memory
+from core.memory_draft import (
+    build_draft_from_script,
+    save_memory_draft,
+)
 from core.panel_ids import PanelIdResolver, panel_sort_key
 from core.panel_scope import order_beats_by_scene
 from core.schemas import (
@@ -6102,6 +6107,21 @@ async def _archive_arc(
     )
 
 
+async def build_arc_for_confirmed_script(
+    manager: StoryBibleManager,
+    script: NarrationScript,
+    *,
+    arc_compressor: ArcCompressor | None,
+) -> ArcSummary | None:
+    """Patch v4.57：人工确认入库时刻补跑满 N 话篇章压缩。
+
+    Web 门禁模式下 S4 出稿时跳过了 ``_archive_arc``，确认入库接口调用本函数
+    在写入 ``story_bible.json`` 前把本批次篇章摘要一并产出；压缩器缺失或
+    未到归档间隔时返回 ``None``，与自动路径行为完全一致。
+    """
+    return await _archive_arc(manager, script, compressor=arc_compressor)
+
+
 async def write_story_draft_document(
     series_dir: str | Path,
     episode_no: int,
@@ -6237,6 +6257,9 @@ async def run_stage4(
     chapter_concurrency: int | None = None,
     #: Patch v4.56：4B 定稿后是否启用 LLM 后置记忆归纳（失败无感回退）。
     induce_memory: bool = True,
+    #: Patch v4.57：True（默认）= 出稿即把记忆写入 story_bible 与快照（CLI/旧行为不变）；
+    #: False = 只落 ``memory_draft.json`` 待人工确认，绝不碰全局记忆体。
+    commit_memory: bool = True,
 ) -> tuple[NarrationScript, Path]:
     """执行 Stage 4：出稿 → 落盘 → 更新记忆与快照，返回 ``(剧本, script.json 路径)``。
 
@@ -6352,8 +6375,32 @@ async def run_stage4(
     audit_report = audit_episode_memory(script, base_bible=base, vision=vision)
     save_model(audit_report, target_dir / MEMORY_AUDIT_FILENAME)
 
-    arc = await _archive_arc(memory, script, compressor=arc_compressor)
-    memory.apply_episode_result(script, base=base, arc_summary=arc)
+    if commit_memory:
+        # 默认路径（CLI 与既有离线测试）：出稿即入库，行为与 v4.56 完全一致。
+        arc = await _archive_arc(memory, script, compressor=arc_compressor)
+        memory.apply_episode_result(script, base=base, arc_summary=arc)
+        draft = build_draft_from_script(
+            script,
+            status="confirmed",
+            base_source=source,
+            confirmed_by="auto",
+            confirmed_at=utc_now(),
+        )
+        save_memory_draft(series_root, draft)
+    else:
+        # Patch v4.57：Web 端开启记忆确认门禁时，只暂存待确认草稿，
+        # 绝不碰 story_bible.json 与 bible_snapshots/ep_K.json；
+        # S5 配音 / S6 / S7 不依赖记忆体，仍可继续执行。
+        draft = build_draft_from_script(
+            script,
+            status="pending",
+            base_source=source,
+        )
+        save_memory_draft(series_root, draft)
+        print(
+            "[Stage 4] 本话记忆已暂存为待确认草稿，请在审核台确认入库后再推进下一话",
+            file=sys.stderr,
+        )
     return script, script_path
 
 

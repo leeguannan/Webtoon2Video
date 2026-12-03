@@ -407,6 +407,24 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
             </span>
           </label>
 
+          {/* Patch v4.57：跨话记忆确认门禁，默认开启；关闭后 S4 出稿直接写 story_bible（全自动旧行为）。 */}
+          <label className="flex items-start gap-2.5 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+            <input
+              type="checkbox"
+              checked={draft.requireMemoryConfirmation ?? true}
+              onChange={(e) =>
+                setDraft({ ...draft, requireMemoryConfirmation: e.target.checked })
+              }
+              className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+            />
+            <span className="text-xs text-slate-700 leading-relaxed">
+              跨话推进前人工确认单话记忆
+              <span className="block text-[11px] text-slate-400 mt-0.5">
+                默认开启：S4 出稿先存为待确认草稿，不直接写 story_bible；上一话未确认时闸门拦截后续话次的 S3/S4。关闭则恢复全自动入库。
+              </span>
+            </span>
+          </label>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">

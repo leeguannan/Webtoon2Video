@@ -12,6 +12,8 @@ import {
   ArrowRight,
   AlertCircle,
   Sparkles,
+  ShieldAlert,
+  ShieldCheck,
 } from 'lucide-react';
 import type {
   EpisodeItem,
@@ -185,6 +187,46 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         待制作
       </span>
     );
+  };
+
+  /**
+   * Patch v4.57：单话记忆确认状态 + 跨话闸门拦截提示。
+   * pending 徽标可点击直达审核台确认卡；confirmed 仅展示；被拦截话次给红标。
+   */
+  const renderMemoryBadge = (ep: EpisodeItem) => {
+    if (ep.blocked_by_episode_no != null) {
+      return (
+        <span
+          className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700 whitespace-nowrap"
+          title={`第 ${ep.blocked_by_episode_no} 话记忆尚未确认，已被跨话闸门拦截`}
+        >
+          <ShieldAlert className="w-3 h-3" />
+          闸门拦截 · 待第 {ep.blocked_by_episode_no} 话确认
+        </span>
+      );
+    }
+    if (ep.memory_status === 'pending') {
+      return (
+        <button
+          type="button"
+          onClick={() => onOpenEpisode(ep.episode_id)}
+          className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 whitespace-nowrap hover:bg-amber-100 transition-colors cursor-pointer"
+          title="打开审核台确认本话记忆"
+        >
+          <ShieldAlert className="w-3 h-3" />
+          记忆待确认
+        </button>
+      );
+    }
+    if (ep.memory_status === 'confirmed') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 whitespace-nowrap">
+          <ShieldCheck className="w-3 h-3" />
+          记忆已入库
+        </span>
+      );
+    }
+    return null;
   };
 
   return (
@@ -542,6 +584,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     <td className="py-3 px-3">
                       <div className="flex flex-col items-start gap-1">
                         {renderStatusText(ep)}
+                        {renderMemoryBadge(ep)}
                         {/* Patch v4.52：出片画质标签 + 「转高清」快捷入口 */}
                         {ep.render_status &&
                           !ep.render_status.final_ready &&

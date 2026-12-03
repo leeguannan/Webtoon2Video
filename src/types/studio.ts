@@ -601,6 +601,12 @@ export interface EpisodeItem {
   reclaimable_bytes?: number;
   /** Patch v4.52：出片画质状态（正式高清 / 审片草稿）。 */
   render_status?: EpisodeRenderStatus;
+  /** Patch v4.57：单话记忆确认状态（none / pending / confirmed）。 */
+  memory_status?: MemoryStatus;
+  /** Patch v4.57：记忆体检轻量摘要（无报告时为 null）。 */
+  memory_audit_summary?: MemoryAuditSummary | null;
+  /** Patch v4.57：被记忆闸门拦截时的阻断话次（否则为 null）。 */
+  blocked_by_episode_no?: number | null;
 }
 
 /**
@@ -692,6 +698,76 @@ export interface EpisodeDigest {
   characters_present: string[];
 }
 
+// ---------------------------------------------------------------------------
+// Patch v4.57：单话记忆确认卡 + 跨话推进闸门
+// ---------------------------------------------------------------------------
+/** 单话记忆确认状态：none=无产物 / pending=待人工确认 / confirmed=已入库。 */
+export type MemoryStatus = 'none' | 'pending' | 'confirmed';
+
+export interface MemoryAuditIssue {
+  code: string;
+  severity: 'error' | 'warning' | string;
+  message: string;
+  target?: string;
+  suggestion?: string;
+  auto_fixed?: boolean;
+}
+
+export interface MemoryAuditReport {
+  episode_no: number;
+  passed: boolean;
+  error_count: number;
+  warning_count: number;
+  issues: MemoryAuditIssue[];
+}
+
+/** 话次列表里的轻量体检摘要（无报告时后端给 null）。 */
+export interface MemoryAuditSummary {
+  passed: boolean;
+  error_count: number;
+  warning_count: number;
+}
+
+export interface EpisodeMemoryDraft {
+  episode_id: string;
+  episode_no: number;
+  status: 'pending' | 'confirmed';
+  hook_title: string;
+  episode_digest: EpisodeDigest;
+  character_updates: CharacterProfile[];
+  new_plot_threads: PlotThread[];
+  resolved_thread_ids: string[];
+  base_source: string;
+  script_hash: string;
+  updated_at: string;
+  confirmed_at: string;
+  confirmed_by: '' | 'human' | 'auto' | 'legacy';
+}
+
+/** GET /memory-draft 的完整响应。 */
+export interface EpisodeMemoryDraftResponse {
+  memory_status: MemoryStatus;
+  draft: EpisodeMemoryDraft;
+  script_modified_since_draft: boolean;
+  memory_audit: MemoryAuditReport;
+  open_threads: PlotThread[];
+  next_episode_id: string | null;
+}
+
+/** PUT /memory-draft 的内联微调字段（均可选）。 */
+export interface EpisodeMemoryDraftUpdate {
+  hook_title?: string;
+  episode_digest?: EpisodeDigest;
+  character_updates?: CharacterProfile[];
+  new_plot_threads?: PlotThread[];
+  resolved_thread_ids?: string[];
+}
+
+/** POST /memory/confirm 请求体：草稿编辑字段 + 是否忽略错误强制入库。 */
+export interface MemoryConfirmPayload extends EpisodeMemoryDraftUpdate {
+  force_ignore_errors?: boolean;
+}
+
 export interface StoryBibleV2 {
   series_id: string;
   narration_style: string;
@@ -756,6 +832,8 @@ export interface StudioConfig {
   enableSegmentCache?: boolean;
   /** Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发拆拍上限（缺省 4，范围 1~16）。 */
   s4Chapters?: number;
+  /** Patch v4.57：跨话推进前需先人工确认上一话记忆（缺省 true，false=全自动入库）。 */
+  requireMemoryConfirmation?: boolean;
 }
 
 export interface PronunciationRule {
