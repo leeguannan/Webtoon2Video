@@ -709,10 +709,12 @@ const SceneCard = React.memo(function SceneCard({
                 <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[10px] font-mono-tabular">
                   {panelId}
                 </span>
-                {/* Patch v4.58：识图存疑告警角标（性别/外貌冲突、未出场说话人）。 */}
+                {/* Patch v4.58：识图存疑告警角标（性别/外貌冲突、未出场说话人）。
+                    Patch v4.58 修复：原位置 top-1.5 right-1.5 与「移除」按钮重叠，
+                    移到左上角序号下方，两块都清晰可见可点。 */}
                 {warnings.length > 0 && (
                   <span
-                    className="absolute top-1.5 right-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/95 text-white text-[10px] font-medium shadow-xs"
+                    className="absolute top-7 left-1.5 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/95 text-white text-[10px] font-medium shadow-xs"
                     title={warnings.join('\n')}
                   >
                     <AlertCircle className="w-3 h-3" />
@@ -1148,6 +1150,17 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
 
   const basePath = `/api/episodes/${encodeURIComponent(episode.episode_id)}/storyboard`;
 
+  /**
+   * Patch v4.58：识图纠偏后的本地覆盖。
+   *
+   * 后端 storyboard 接口不会自动回带最新 vision.json，这里把纠偏结果
+   * 合并进本地索引，做到「点完即见」，不用整页刷新。
+   *
+   * Patch v4.58 修复：状态必须声明在 `load()` 之前，否则切换话次时
+   * 旧话次的纠偏结果会残留到新话次（跨话次串数据）。
+   */
+  const [visionPatches, setVisionPatches] = useState<Record<string, StoryboardPanelInfo>>({});
+
   const request = useCallback(
     async (suffix: string, init?: RequestInit): Promise<EpisodeStoryboard | StoryboardGenerateResponse> => {
       const res = await fetch(`${basePath}${suffix}`, {
@@ -1176,6 +1189,9 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
       const payload = (await request('')) as EpisodeStoryboard;
       setData(payload);
       setScenes(payload.scenes);
+      // Patch v4.58 修复：拿到新的 storyboard 时清掉上一份本地纠偏覆盖，
+      // 否则旧话次/旧数据的纠偏结果会残留（跨话次串数据）。
+      setVisionPatches({});
       onScenesLoaded?.(payload.scenes.length);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1185,6 +1201,9 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
   }, [request, onScenesLoaded]);
 
   useEffect(() => {
+    // Patch v4.58 修复：切换话次时先清空本地纠偏覆盖，避免上一话次的
+    // 纠偏结果串到新话次（load() 成功时也会清一次，覆盖加载失败的场景）。
+    setVisionPatches({});
     void load();
     // 切换话次时重新拉取；onScenesLoaded 引用稳定即可。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1232,12 +1251,9 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
   }, [scenes]);
 
   /**
-   * Patch v4.58：识图纠偏后的本地覆盖。
-   *
-   * 后端 storyboard 接口不会自动回带最新 vision.json，这里把纠偏结果
-   * 合并进本地索引，做到「点完即见」，不用整页刷新。
+   * Patch v4.58：识图纠偏后的本地覆盖状态声明在组件上方（`load()` 之前），
+   * 合并逻辑见下方 `applyVisionPatches` / `panelIndex`。
    */
-  const [visionPatches, setVisionPatches] = useState<Record<string, StoryboardPanelInfo>>({});
 
   /** 把纠偏结果合并进本地覆盖表。 */
   const applyVisionPatches = useCallback(
@@ -1247,9 +1263,14 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
         const next = { ...prev };
         updatedPanels.forEach((upd) => {
           const base = next[upd.panel_id];
+          // Patch v4.58 修复：纠偏接口只回摘要/对白/告警，不带缩略图地址。
+          // 这里必须沿用 storyboard 原始 image_url（回退到上一次覆盖里的值），
+          // 否则缩略图会被空串覆盖成空白框。
+          const originalImageUrl =
+            data?.panels_index?.[upd.panel_id]?.image_url ?? base?.image_url ?? '';
           next[upd.panel_id] = {
             panel_id: upd.panel_id,
-            image_url: base?.image_url ?? '',
+            image_url: originalImageUrl,
             scene_summary: upd.scene_summary,
             dialogues: upd.dialogues,
             vision_warnings: upd.vision_warnings,
@@ -1259,14 +1280,23 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
       });
       onVisionPanelsPatched?.(updatedPanels);
     },
-    [onVisionPanelsPatched]
+    [onVisionPanelsPatched, data]
   );
 
   /** 面板索引（幕卡片要共享同一份引用，否则 memo 会失效）。 */
   const panelIndex = useMemo(() => {
     const base = data?.panels_index ?? {};
     if (Object.keys(visionPatches).length === 0) return base;
-    return { ...base, ...visionPatches };
+    const merged: Record<string, StoryboardPanelInfo> = { ...base, ...visionPatches };
+    // Patch v4.58 修复：覆盖项若没有缩略图地址，绝不能用空串盖掉原图的。
+    Object.keys(visionPatches).forEach((panelId) => {
+      const original = base[panelId]?.image_url;
+      const patched = merged[panelId];
+      if (original && !patched?.image_url) {
+        merged[panelId] = { ...patched, image_url: original };
+      }
+    });
+    return merged;
   }, [data, visionPatches]);
 
   /** 逐幕的顺序/重复引用提示（镜像后端校验，只提示不阻断保存）。 */

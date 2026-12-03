@@ -162,6 +162,45 @@ class TestModuleAClauseGenderConflict:
         result = audit_and_guard_vision_panels(panels, chars)
         assert "短发男子角色甲" in result[0].scene_summary
 
+    def test_alias_with_opposite_visual_cue_also_downgrades(self) -> None:
+        """Patch v4.58 修复：摘要里写的是**别名**时同样要能检出。
+
+        只比对主名的话，「电脑前的短发男子小彗惊呼」里的别名「小彗」
+        会被漏掉，错名继续流进 Stage 4 剧本。
+        """
+        chars = [
+            _profile(
+                "角色甲",
+                gender="female",
+                traits="浅灰长发",
+                aliases=["小彗"],
+            )
+        ]
+        panels = [
+            _panel(
+                "p_003",
+                summary="电脑前的短发男子小彗惊呼。",
+                dialogues=[
+                    {"speaker_guess": "角色甲", "text": "你怎么会在这。", "emotion": "shocked"},
+                    {
+                        "speaker_guess": "角色甲(内心独白)",
+                        "text": "这里不对劲。",
+                        "emotion": "tense",
+                    },
+                ],
+            )
+        ]
+        result = audit_and_guard_vision_panels(panels, chars)
+        panel = result[0]
+        assert [d.speaker_guess for d in panel.dialogues] == [
+            "未知角色",
+            "未知角色(内心独白)",
+        ]
+        assert any("异性视觉特征" in w for w in panel.vision_warnings)
+        assert any("安全降级" in w for w in panel.vision_warnings)
+        # 画面描述原文仍不改写。
+        assert "短发男子小彗" in panel.scene_summary
+
 
 class TestModuleASingleVisibleGender:
     def test_only_male_visible_but_female_speaker_downgrades(self) -> None:

@@ -1811,7 +1811,13 @@ def audit_and_guard_vision_panels(
             entry = mentioned[0]
             gender = entry["gender"]
             # 视觉词必须**直接修饰**该角色名才算错认；同框的他人描述不算。
-            if not _cue_attaches_to_name(clause, entry["canonical_name"], _MALE_VISUAL_CUES + _FEMALE_VISUAL_CUES):
+            # Patch v4.58 修复：摘要里写的可能只是**别名**（如「小彗」），
+            # 只比对主名会漏检，所以主名与全部别名都要试。
+            cues = _MALE_VISUAL_CUES + _FEMALE_VISUAL_CUES
+            if not any(
+                name and name in clause and _cue_attaches_to_name(clause, name, cues)
+                for name in entry["names"]
+            ):
                 continue
             if gender == "female" and male_hit:
                 _mark_conflict(entry["canonical_name"], gender)
