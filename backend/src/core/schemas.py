@@ -112,6 +112,11 @@ class PanelVisionInfo(BaseModel):
     #: 兵器碰撞等动作画面。动作风格据此把连续动作格合并成一条蒙太奇短句，
     #: 避免逐格招式播报。旧 vision.json 没有该字段时按 ``False`` 处理。
     is_action_beat: bool = False
+    #: Patch v4.56：时空类型标记 —— 区分现在时间线 / 回忆闪回 / 梦境，
+    #: 供 Stage 4 在分镜清单上打 ``[回忆/闪回]`` / ``[梦境]`` 标签，
+    #: 防止回忆格中的年轻时代角色与当前时间线角色串名。
+    #: 旧 vision.json 没有该字段时按 ``"present"`` 处理（向后兼容）。
+    timeline_type: Literal["present", "flashback", "dream", "unknown"] = "present"
 
 
 class VisionWindowOutput(BaseModel):

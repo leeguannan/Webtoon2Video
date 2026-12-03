@@ -14,13 +14,19 @@ Stage 4 上下文组装（Token 预算恒定）：``arc_summaries``（全部历�
 
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from core.character_unify import are_homophone_name_variants
+from core.character_unify import (
+    DISGUISE_MARKERS,
+    are_homophone_name_variants,
+    is_generic_alias_candidate,
+)
 from core.schemas import (
     ArcSummary,
     CharacterProfile,
@@ -31,6 +37,8 @@ from core.schemas import (
     save_model,
 )
 
+logger = logging.getLogger(__name__)
+
 #: 篇章摘要压缩器：接收待压缩原文，返回归档摘要文本。
 #: Stage 4 落地时注入百炼 ``qwen-plus`` 调用；未注入时退化为本地确定性压缩（可离线测试）。
 ArcSummaryCompressor = Callable[[str], str]
@@ -39,6 +47,95 @@ MAX_TRAIT_CHARS = 200
 MAX_ARC_CHARS = 300
 MAX_DIGEST_CHARS = 240
 MAX_THREAD_CHARS = 200
+
+#: Patch v4.56：角色性别 → Prompt 硬标签（与 s3_vision._GENDER_TAG 同口径）。
+#: 注入 Stage 3/4 的角色名后强制带性别标签，供模型做跨性别互斥。
+GENDER_TAG: dict[str, str] = {
+    "male": "男",
+    "female": "女",
+    "unknown": "性别未知",
+}
+
+
+def gender_tag(gender: str | None) -> str:
+    """把任意性别值收敛成 ``男/女/性别未知`` 标签（脏值按未知处理）。"""
+    return GENDER_TAG.get(str(gender or "unknown").lower(), "性别未知")
+
+
+# ----------------------------------------------------------------------
+# Patch v4.56：角色合并防污染（性别互斥 / 泛称别名 / 乔装外貌分离）
+# ----------------------------------------------------------------------
+#: 跨话不变的固有外貌锚点：发色、瞳色、面部特征。新外貌若丢失这些锚点，
+#: 视为「乔装/误写覆盖」，保留旧基底而不是接受覆盖。
+_ANCHOR_MARKERS: tuple[str, ...] = (
+    "黑发", "棕发", "银发", "白发", "金发", "红发", "紫发", "蓝发",
+    "卷发", "长发", "短发",
+    "橙眼", "蓝眼", "绿眼", "紫眼", "灰眼", "金眼", "红眼", "异瞳",
+    "疤", "痣", "胎记", "酒窝",
+)
+
+_TRAIT_SPLIT_RE = re.compile(r"[，,/、；;]")
+
+
+def _gender_conflicts(existing_gender: str, incoming_gender: str) -> bool:
+    """两个性别都明确（male/female）且互斥时才叫冲突；unknown 不参与冲突。"""
+    return (
+        existing_gender in ("male", "female")
+        and incoming_gender in ("male", "female")
+        and existing_gender != incoming_gender
+    )
+
+
+def _strip_disguise_clauses(text: str) -> str:
+    """剔除外貌文本里的临时伪装/乔装分句，返回只含固有特征的部分。"""
+    parts = [part.strip() for part in _TRAIT_SPLIT_RE.split(text or "") if part.strip()]
+    kept = [
+        part
+        for part in parts
+        if not any(marker in part for marker in DISGUISE_MARKERS)
+    ]
+    return "，".join(kept)
+
+
+def _merge_visual_traits(existing_traits: str, incoming: str) -> str:
+    """决定角色 ``visual_traits`` 的合并结果（Patch v4.56 乔装分离）。
+
+    * 新值为空 → 保留旧基底；
+    * 旧基底为空 → 接受剥离乔装分句后的新值；
+    * 新值含乔装词，或剥离后丢失旧基底的任一固有锚点 → 保留旧基底，
+      临时服饰/伪装应写进 ``current_status`` 而不是覆盖固有外貌；
+    * 旧基底是新值子串（纯增量，如 ``黑发红瞳`` → ``黑发红瞳，左颊有疤``）
+      或锚点齐全 → 接受新值。
+    """
+    old = (existing_traits or "").strip()
+    new_raw = (incoming or "").strip()
+    if not new_raw:
+        return old
+    clean_new = _strip_disguise_clauses(new_raw)
+    if not old:
+        return clean_new
+    if not clean_new:
+        return old
+    if any(marker in new_raw for marker in DISGUISE_MARKERS):
+        return clean_new if old in clean_new else old
+    anchors = [marker for marker in _ANCHOR_MARKERS if marker in old]
+    if anchors and not all(marker in clean_new for marker in anchors):
+        return old
+    return clean_new
+
+
+def _clean_aliases(aliases: Sequence[str], *, owner_name: str) -> list[str]:
+    """过滤泛称/职业头衔/乔装类脏别名，保序去重（Patch v4.56）。"""
+    result: list[str] = []
+    for alias in aliases:
+        text = (alias or "").strip()
+        if not text or text == owner_name:
+            continue
+        if is_generic_alias_candidate(text, owner_name=owner_name):
+            continue
+        if text not in result:
+            result.append(text)
+    return result
 
 
 def _clip(text: str, limit: int) -> str:
@@ -50,18 +147,23 @@ def _clip(text: str, limit: int) -> str:
 
 @dataclass(frozen=True)
 class CharacterReference:
-    """注入 Stage 3 视觉 Prompt 的角色参考条目。"""
+    """注入 Stage 3 视觉 Prompt 的角色参考条目。
+
+    Patch v4.56：新增 ``gender``（带默认值、置于末位，保持既有位置参数兼容），
+    :attr:`line` 输出 ``名字[男/女/性别未知]（别名：…）：外貌特征``。
+    """
 
     name: str
     aliases: tuple[str, ...]
     visual_traits: str
     current_status: str
+    gender: str = "unknown"
 
     @property
     def line(self) -> str:
-        """单行角色描述（``名字（别名：A、B）：外貌特征``）。"""
+        """单行角色描述（``名字[性别]（别名：A、B）：外貌特征``）。"""
         alias_text = f"（别名：{'、'.join(self.aliases)}）" if self.aliases else ""
-        return f"{self.name}{alias_text}：{self.visual_traits}"
+        return f"{self.name}[{gender_tag(self.gender)}]{alias_text}：{self.visual_traits}"
 
 
 class Stage4Context(BaseModel):
@@ -83,8 +185,10 @@ class Stage4Context(BaseModel):
             lines.append("【角色图谱】")
             for character in self.characters:
                 alias_text = f"（别名：{'、'.join(character.aliases)}）" if character.aliases else ""
+                # Patch v4.56：角色名后强制带 [男]/[女]/[性别未知] 硬标签。
                 lines.append(
-                    f"- {character.name}{alias_text}：{_clip(character.visual_traits, MAX_TRAIT_CHARS)}"
+                    f"- {character.name}[{gender_tag(character.gender)}]{alias_text}："
+                    f"{_clip(character.visual_traits, MAX_TRAIT_CHARS)}"
                 )
 
         if self.arc_summaries:
@@ -200,6 +304,8 @@ class StoryBibleManager:
                 aliases=tuple(character.aliases),
                 visual_traits=character.visual_traits,
                 current_status=character.current_status,
+                # Patch v4.56：性别随角色参考注入 Stage 3 视觉 Prompt。
+                gender=character.gender,
             )
             for character in bible.characters
         ]
@@ -359,20 +465,33 @@ class StoryBibleManager:
             「恩慧」时按名字匹配不上，会把同一个人拆成两条档案；这里用
             :func:`core.character_unify.are_homophone_name_variants` 识别，
             归并行为与原有 aliases 合并完全一致（不改变既有归并语义）。
+
+            Patch v4.56：别名/同音候选若与更新条目**性别互斥**则跳过（男/女
+            硬互斥，unknown 不参与），允许另建同性别的新角色，杜绝跨性别串档；
+            别名交集只认真专名，共享泛称别名不再构成合并依据。
             """
             existing = index.get(update.name)
             if existing is not None:
                 return existing
             new_aliases = {alias for alias in update.aliases if alias}
             for character in bible.characters:
+                if _gender_conflicts(character.gender, update.gender):
+                    continue
                 if update.name and update.name in character.aliases:
                     return character
                 if character.name and character.name in new_aliases:
                     return character
-                if new_aliases & {alias for alias in character.aliases if alias}:
+                shared = new_aliases & {alias for alias in character.aliases if alias}
+                if any(
+                    not is_generic_alias_candidate(alias, owner_name=character.name)
+                    and not is_generic_alias_candidate(alias, owner_name=update.name)
+                    for alias in shared
+                ):
                     return character
             # Patch v4.16：同音异写兜底（仅同音簇内的单字差异才算）。
             for character in bible.characters:
+                if _gender_conflicts(character.gender, update.gender):
+                    continue
                 if are_homophone_name_variants(update.name, character.name):
                     return character
                 for alias in character.aliases:
@@ -384,18 +503,40 @@ class StoryBibleManager:
             existing = _find(update)
             if existing is None:
                 profile = update.model_copy(deep=True)
+                # Patch v4.56：新角色建档时同样过滤泛称/职业头衔脏别名，
+                # 并剥离伪装/乔装分句，避免临时态污染首张固有外貌档案。
+                profile.aliases = _clean_aliases(profile.aliases, owner_name=profile.name)
+                profile.visual_traits = _strip_disguise_clauses(profile.visual_traits)
                 if profile.first_seen_ep <= 0:
                     profile.first_seen_ep = episode_no
                 profile.last_seen_ep = episode_no
                 bible.characters.append(profile)
                 index[profile.name] = profile
                 continue
-            aliases = [*existing.aliases, *update.aliases, update.name]
-            existing.aliases = list(
-                dict.fromkeys(alias for alias in aliases if alias and alias != existing.name)
-            )
-            if update.visual_traits:
-                existing.visual_traits = update.visual_traits
+            conflict = _gender_conflicts(existing.gender, update.gender)
+            if conflict:
+                # 主名相同却性别互斥：保留档案原性别与固有外貌，仅记录告警，
+                # current_status 等动态信息照常更新。
+                logger.warning(
+                    "角色性别冲突，拒绝覆写 gender/visual_traits：%s existing=%s incoming=%s",
+                    existing.name,
+                    existing.gender,
+                    update.gender,
+                )
+            elif existing.gender == "unknown" and update.gender in ("male", "female"):
+                # 旧档案性别未知而新条目明确 → 安全补全。
+                existing.gender = update.gender
+            aliases = [*existing.aliases, *update.aliases]
+            if update.name and update.name != existing.name:
+                aliases.append(update.name)
+            existing.aliases = _clean_aliases(aliases, owner_name=existing.name)
+            if conflict:
+                # 冲突时固有外貌一律不接受覆盖。
+                pass
+            elif update.visual_traits:
+                existing.visual_traits = _merge_visual_traits(
+                    existing.visual_traits, update.visual_traits
+                )
             if update.current_status:
                 existing.current_status = update.current_status
             if update.first_seen_ep > 0:

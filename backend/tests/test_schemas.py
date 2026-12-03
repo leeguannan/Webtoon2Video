@@ -92,6 +92,8 @@ FIELD_LOCKS: list[tuple[type, tuple[str, ...]]] = [
             "non_story_type",
             # Patch v4.44：动作向标记（默认 False，向后兼容旧 vision.json）
             "is_action_beat",
+            # Patch v4.56：时空类型（默认 "present"，向后兼容旧 vision.json）
+            "timeline_type",
         ),
     ),
     (VisionWindowOutput, ("panels",)),

@@ -599,6 +599,10 @@ MIN_NARRATION_CHARS = 2
 #: Patch v3.2 Patch 12：说话人性别合法值。与 ``core.schemas.ScriptBeat`` 一致。
 SPEAKER_GENDERS: tuple[str, ...] = ("male", "female", "unknown")
 
+#: Patch v4.56：面板时空类型（与 ``schemas.PanelVisionInfo.timeline_type`` 对齐）。
+#: present=当前时间线，flashback=回忆/闪回，dream=梦境，unknown=模型无法判定。
+TIMELINE_TYPES: tuple[str, ...] = ("present", "flashback", "dream", "unknown")
+
 #: Patch v4.40：音效在本句内的落点。与 ``core.schemas.ScriptBeat.sfx_position`` 一致。
 #:
 #: * ``start``：句首（默认，等价于 Patch v3.1 的 beat 级 ``sfx_cue`` 行为）；
@@ -1782,6 +1786,13 @@ def normalize_panel_payload(payload: dict[str, Any], *, panel_id: str) -> dict[s
             }
         )
 
+    # Patch v4.56：时空类型归一。模型显式给 timeline_type 时收敛到契约枚举；
+    # 兼容旧版/他路模型只给布尔 is_flashback 的情况——为 True 且当前仍是
+    # present 时升级为 flashback（dream 优先级高于该兼容升级，不被覆盖）。
+    timeline_type = normalize_enum(payload.get("timeline_type"), TIMELINE_TYPES, "present")
+    if timeline_type == "present" and coerce_bool(payload.get("is_flashback")):
+        timeline_type = "flashback"
+
     return {
         "panel_id": panel_id,
         "scene_summary": coerce_str(payload.get("scene_summary") or payload.get("summary")),
@@ -1791,4 +1802,6 @@ def normalize_panel_payload(payload: dict[str, Any], *, panel_id: str) -> dict[s
         "is_transition_blank": coerce_bool(payload.get("is_transition_blank")),
         # Patch v3.1 Patch 10：纯字卡标记（只有文字框、没有人脸/肢体动作）。
         "is_pure_text_card": coerce_bool(payload.get("is_pure_text_card")),
+        # Patch v4.56：回忆/闪回/梦境时空标记（默认 present，兼容旧 vision.json）。
+        "timeline_type": timeline_type,
     }

@@ -34,6 +34,36 @@ from stages import s3_vision, s4_scriptwriter
 CHAT_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 
 
+@pytest.fixture(autouse=True)
+def _disable_v456_memory_induction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Patch v4.56：本文件锁定 v4.55 的三类 LLM 调用契约（overview/4A/4B）。
+
+    后置记忆归纳（第 4 类调用）的行为在 ``test_patch_v456_*.py`` 单独覆盖；
+    这里把它替换成零 HTTP 的回退桩，保持 ``call_count == 3`` 等既有断言不变。
+    确定性收口 ``reconcile_episode_memory_with_script`` 仍照常执行（零 LLM）。
+    """
+
+    async def _induction_fallback(
+        client: object,
+        *,
+        model: str,
+        context: object,
+        beats: object,
+        vision: object,
+        episode_id: str,
+        series_title: str,
+        overview: dict,
+        story_text: str = "",
+    ) -> dict:
+        return overview
+
+    monkeypatch.setattr(
+        s4_scriptwriter,
+        "synthesize_episode_memory_from_script",
+        _induction_fallback,
+    )
+
+
 async def _no_sleep(_seconds: float) -> None:
     return None
 

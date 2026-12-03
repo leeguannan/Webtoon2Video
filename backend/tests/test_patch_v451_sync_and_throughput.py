@@ -47,6 +47,36 @@ from core.schemas import (
 from providers.llm_base import ChatMessage, ChatResponse
 from stages import s3_vision, s4_scriptwriter, s7_renderer
 
+
+@pytest.fixture(autouse=True)
+def _disable_v456_memory_induction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Patch v4.56：本文件锁定既有 LLM 调用契约，后置记忆归纳走零 HTTP 回退桩。
+
+    归纳本身的覆盖在 ``test_patch_v456_memory_integrity_and_audit.py``；
+    确定性收口 reconcile 仍照常执行（零 LLM）。
+    """
+
+    async def _induction_fallback(
+        client: object,
+        *,
+        model: str,
+        context: object,
+        beats: object,
+        vision: object,
+        episode_id: str,
+        series_title: str,
+        overview: dict,
+        story_text: str = "",
+    ) -> dict:
+        return overview
+
+    monkeypatch.setattr(
+        s4_scriptwriter,
+        "synthesize_episode_memory_from_script",
+        _induction_fallback,
+    )
+
+
 #: 主图尺寸（``encode_image_data_url`` 默认 1280px，源图更小就不缩）。
 _MAIN_SIZE = (1200, 900)
 #: 参考前格缩略图尺寸（``NEIGHBOR_MAX_EDGE = 640``）。

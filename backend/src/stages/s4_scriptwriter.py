@@ -27,6 +27,7 @@ from core.character_unify import (
     CharacterNameCanonicalizer,
     are_homophone_name_variants,
     build_character_canonicalizer,
+    is_generic_alias_candidate,
 )
 from core.config import ConcurrencyConfig, SeriesConfig, load_series_config
 from core.normalize import (
@@ -50,7 +51,8 @@ from core.normalize import (
     normalize_script_payload,
     quote_char_count,
 )
-from core.memory import Stage4Context, StoryBibleManager
+from core.memory import Stage4Context, StoryBibleManager, gender_tag
+from core.memory_audit import audit_episode_memory
 from core.panel_ids import PanelIdResolver, panel_sort_key
 from core.panel_scope import order_beats_by_scene
 from core.schemas import (
@@ -105,6 +107,9 @@ STORY_DRAFT_FILENAME = "story_draft.json"
 STORY_DRAFT_MD_FILENAME = "story_draft.md"
 SCRIPT_FILENAME = "script.json"
 READABLE_FILENAME = "script_readable.md"
+#: Patch v4.56：4B 定稿后的后置记忆归纳提示词与单话体检报告落盘文件名。
+INDUCE_PROMPT_FILENAME = "memory_induce.md"
+MEMORY_AUDIT_FILENAME = "memory_audit.json"
 
 #: 单批撰稿覆盖的最大面板数。长话（实测 77 格）会被切成多批，每批输出体量
 #: 远低于 ``max_tokens``，从根上消除 ``finish_reason=length`` 截断整份 JSON 的问题。
@@ -2681,6 +2686,13 @@ def format_panel_list(
             parts.append("[仅参考剧情·不出镜]")
         if getattr(panel, "is_pure_text_card", False):
             parts.append("[纯字卡]")
+        # Patch v4.56：时空标签——回忆格中的年轻时代角色不得与当前时间线串名。
+        # 旧 vision.json 没有 timeline_type 时 getattr 回落 present，不打标签。
+        timeline_type = str(getattr(panel, "timeline_type", "present") or "present").lower()
+        if timeline_type == "flashback":
+            parts.append("[回忆/闪回]")
+        elif timeline_type == "dream":
+            parts.append("[梦境]")
         parts.append(to_simplified_chinese(panel.scene_summary))
         if dialogues:
             parts.append(f"对白：{dialogues}")
@@ -3160,7 +3172,13 @@ _GENERIC_SPEAKER_NAME_MARKERS: tuple[str, ...] = (
 
 
 def _is_generic_speaker_name(name: str) -> bool:
-    """这个名字是不是泛称 / 槽位 / 匿名占位（不是角色本名）。"""
+    """这个名字是不是泛称 / 槽位 / 匿名占位（不是角色本名）。
+
+    Patch v4.56：在 v4.48 既有标记基础上，统一收口到
+    :func:`core.character_unify.is_generic_alias_candidate`，拦截裸职业头衔
+    （私家侦探/外门弟子/骑士）与修饰泛称（年轻警察/神秘委托人），防止龙套
+    自动建档；带姓氏专属称呼（金秘书/林长老）仍按 v4.48 契约放行。
+    """
     text = coerce_str(name).strip()
     if not text:
         return True
@@ -3170,7 +3188,9 @@ def _is_generic_speaker_name(name: str) -> bool:
         return True
     if is_anonymous_speaker_role(text):
         return True
-    return any(marker in text for marker in _GENERIC_SPEAKER_NAME_MARKERS)
+    if any(marker in text for marker in _GENERIC_SPEAKER_NAME_MARKERS):
+        return True
+    return is_generic_alias_candidate(text)
 
 
 def _beat_field(beat: Any, key: str) -> str:
@@ -3481,6 +3501,245 @@ def load_existing_character_profiles(series_dir: str | Path | None) -> list[Char
     except Exception:  # pragma: no cover - 坏档案不该拖垮 S4
         return []
     return list(bible.characters)
+
+
+# ---------------------------------------------------------------------------
+# Patch v4.56：4B 后置记忆归纳（定稿优先的记忆收口）
+# ---------------------------------------------------------------------------
+def _canonicalize_role_name(
+    name: str, canonicalizer: CharacterNameCanonicalizer | None
+) -> str:
+    """归一单个角色名；归一器缺失或异常时原样返回（不拖垮 S4）。"""
+    text = coerce_str(name).strip()
+    if not text or canonicalizer is None:
+        return text
+    try:
+        normalized = coerce_str(canonicalizer.canonicalize_role(text)).strip()
+    except Exception:  # pragma: no cover - 归一器异常按原名处理
+        normalized = ""
+    return normalized or text
+
+
+def _format_final_beats_brief(beats: Sequence[Any]) -> str:
+    """把定稿分句渲染成 ``[b1 | 角色(gender) | 面板] 解说`` 的归纳输入。"""
+    lines: list[str] = []
+    for beat in beats:
+        beat_id = _beat_field(beat, "beat_id") or "?"
+        role = _beat_field(beat, "speaker_role") or "narrator"
+        gender = _beat_field(beat, "speaker_gender").lower() or "unknown"
+        if isinstance(beat, dict):
+            panels = beat.get("target_panel_ids") or []
+            narration = coerce_str(beat.get("narration_text") or beat.get("tts_text"))
+        else:
+            panels = getattr(beat, "target_panel_ids", None) or []
+            narration = coerce_str(getattr(beat, "narration_text", ""))
+        panel_text = ",".join(
+            panel for panel in (coerce_str(item).strip() for item in panels) if panel
+        )
+        lines.append(f"[{beat_id} | {role}({gender}) | {panel_text}] {narration}")
+    return "\n".join(lines)
+
+
+def _format_vision_brief(vision: VisionWindowOutput | None) -> str:
+    """把识图产物压缩成 ``panel_id [timeline_type] 摘要 + 对白`` 的归纳输入。"""
+    if vision is None:
+        return "（无视觉信息）"
+    lines: list[str] = []
+    for panel in vision.panels:
+        timeline = str(getattr(panel, "timeline_type", "present") or "present").lower()
+        lines.append(f"{panel.panel_id} [{timeline}] {panel.scene_summary or ''}")
+        for dialogue in panel.dialogues:
+            speaker = dialogue.speaker_guess or "未知"
+            lines.append(f"  - {speaker}：{dialogue.text or ''}")
+    return "\n".join(lines)
+
+
+def reconcile_episode_memory_with_script(
+    script: NarrationScript,
+    *,
+    canonicalizer: CharacterNameCanonicalizer | None = None,
+    existing_characters: Sequence[CharacterProfile] = (),
+    vision: VisionWindowOutput | None = None,
+) -> NarrationScript:
+    """零 LLM 的定稿记忆收口（Patch v4.56）。
+
+    * 把定稿分句里实际开口的具名角色补齐进 ``characters_present``（去重保序）；
+    * 清理 ``character_updates`` 里的泛称/职业头衔脏别名；
+    * ``gender=unknown`` 而分句有明确性别时安全回填；
+    * 空 ``visual_traits`` 且识图可抽特征时确定性补全（抽词本身只收固有锚点）；
+    * 复用 :func:`collect_missing_characters_from_script` 兜底补录漏记新角色（幂等）。
+
+    纯函数：不写盘、不改入参，返回新的 :class:`NarrationScript`。
+    """
+    fixed = script.model_copy(deep=True)
+
+    # 1) characters_present：先归一既有登记，再补齐定稿具名说话人。
+    present: list[str] = []
+    for raw in fixed.episode_digest.characters_present:
+        name = _canonicalize_role_name(raw, canonicalizer)
+        if name and name not in present:
+            present.append(name)
+    for beat in fixed.beats:
+        role = _beat_field(beat, "speaker_role")
+        if not role or _is_generic_speaker_name(role):
+            continue
+        name = _canonicalize_role_name(role, canonicalizer)
+        if name and not _is_generic_speaker_name(name) and name not in present:
+            present.append(name)
+    fixed.episode_digest.characters_present = present
+
+    # 2) 已有角色更新：清脏别名、回填性别、补全空外貌。
+    cleaned_updates: list[CharacterProfile] = []
+    for profile in fixed.character_updates:
+        profile.aliases = [
+            coerce_str(alias).strip()
+            for alias in profile.aliases
+            if not is_generic_alias_candidate(
+                coerce_str(alias).strip(), owner_name=profile.name
+            )
+        ]
+        if profile.gender == "unknown":
+            inferred = _speaker_gender_for_role(fixed.beats, profile.name)
+            if inferred in ("male", "female"):
+                profile.gender = inferred
+        if not (profile.visual_traits or "").strip():
+            traits = extract_character_visual_traits(
+                profile.name, fixed.beats, vision=vision
+            )
+            if traits:
+                profile.visual_traits = traits
+        cleaned_updates.append(profile)
+    fixed.character_updates = cleaned_updates
+
+    # 3) 漏记的新具名角色兜底补录（与 v4.48 同一能力，重复调用幂等）。
+    missing = collect_missing_characters_from_script(
+        fixed.beats,
+        characters_present=fixed.episode_digest.characters_present,
+        existing_characters=existing_characters,
+        character_updates=fixed.character_updates,
+        canonicalizer=canonicalizer,
+        episode_no=fixed.episode_digest.episode_no,
+        vision=vision,
+    )
+    if missing:
+        fixed.character_updates = [*fixed.character_updates, *missing]
+    return fixed
+
+
+def _coerce_induced_memory(
+    data: Any, overview: dict[str, Any]
+) -> dict[str, Any] | None:
+    """校验后置归纳返回的 JSON 结构，逐字段回退到早期概览；整体不合法返回 None。"""
+    if not isinstance(data, dict):
+        return None
+    digest = data.get("episode_digest")
+    updates = data.get("character_updates")
+    if not isinstance(digest, dict) and not isinstance(updates, list):
+        return None
+
+    merged: dict[str, Any] = dict(overview)
+    hook_title = data.get("hook_title")
+    if isinstance(hook_title, str) and hook_title.strip():
+        merged["hook_title"] = hook_title
+
+    if isinstance(digest, dict):
+        base_digest = (
+            overview.get("episode_digest")
+            if isinstance(overview.get("episode_digest"), dict)
+            else {}
+        )
+        merged_digest = dict(base_digest)
+        for key in ("one_line_hook", "summary"):
+            value = digest.get(key)
+            if isinstance(value, str) and value.strip():
+                merged_digest[key] = value
+        keywords = digest.get("keywords")
+        if isinstance(keywords, list) and keywords:
+            merged_digest["keywords"] = [
+                text for text in (coerce_str(item).strip() for item in keywords) if text
+            ]
+        characters_present = digest.get("characters_present")
+        if isinstance(characters_present, list):
+            merged_digest["characters_present"] = [
+                text
+                for text in (coerce_str(item).strip() for item in characters_present)
+                if text
+            ]
+        if "episode_no" in base_digest:
+            merged_digest["episode_no"] = base_digest["episode_no"]
+        merged["episode_digest"] = merged_digest
+
+    if isinstance(updates, list):
+        merged["character_updates"] = [item for item in updates if isinstance(item, dict)]
+    threads = data.get("new_plot_threads")
+    if isinstance(threads, list):
+        merged["new_plot_threads"] = [item for item in threads if isinstance(item, dict)]
+    resolved = data.get("resolved_thread_ids")
+    if isinstance(resolved, list):
+        merged["resolved_thread_ids"] = [
+            text for text in (coerce_str(item).strip() for item in resolved) if text
+        ]
+    return merged
+
+
+async def synthesize_episode_memory_from_script(
+    client: LLMClient | None,
+    *,
+    model: str,
+    context: Stage4Context,
+    beats: Sequence[dict[str, Any]],
+    vision: VisionWindowOutput | None,
+    episode_id: str,
+    series_title: str,
+    overview: dict[str, Any],
+    story_text: str = "",
+) -> dict[str, Any]:
+    """基于 4B 定稿重新归纳记忆五字段（Patch v4.56）。
+
+    定稿（``beats``/``vision``）是事实主依据，早期概览 ``overview`` 仅作参考与
+    回退值。client/model 缺失、调用失败或返回结构不合法时，**安全回退**早期概览，
+    绝不中断 Stage 4。
+    """
+    if client is None or not str(model or "").strip():
+        return overview
+    prompt = render_prompt(
+        load_prompt_template(INDUCE_PROMPT_FILENAME),
+        {
+            "SERIES_TITLE": series_title or "未知作品",
+            "EPISODE_NO": str(context.episode_no),
+            "EPISODE_ID": episode_id,
+            "MEMORY": context.prompt_block(),
+            "STORY_TEXT": story_text or "（无 4A 故事稿）",
+            "FINAL_BEATS": _format_final_beats_brief(beats),
+            "VISION_BRIEF": _format_vision_brief(vision),
+            "INITIAL_OVERVIEW": json.dumps(overview, ensure_ascii=False, indent=2),
+        },
+    )
+    try:
+        response = await run_with_model_fallback(
+            model,
+            lambda chosen: client.chat(
+                [ChatMessage(role="user", content=prompt)],
+                model=chosen,
+                temperature=0.3,
+                max_tokens=OVERVIEW_MAX_TOKENS,
+                **_NO_THINKING_KWARGS,
+            ),
+            label="Stage 4 后置记忆归纳",
+        )
+        data = parse_json_response(
+            response.content, finish_reason=response.finish_reason
+        )
+    except Exception as exc:  # noqa: BLE001 - 归纳失败无感回退，不中断出稿
+        logger.warning("后置记忆归纳调用失败，回退早期概览：%s", exc)
+        return overview
+    induced = _coerce_induced_memory(data, overview)
+    if induced is None:
+        logger.warning(
+            "后置记忆归纳返回结构不合法，回退早期概览：%s", str(data)[:200]
+        )
+        return overview
+    return induced
 
 
 #: 说话引导动词（用于从引号外文本推断说话人）。
@@ -3878,17 +4137,23 @@ def split_mixed_quote_beats(
 
 
 def _format_character(character: object) -> str:
-    """渲染单个角色（兼容 ``CharacterProfile`` 与带 ``.line`` 的 ``CharacterReference``）。"""
+    """渲染单个角色（兼容 ``CharacterProfile`` 与带 ``.line`` 的 ``CharacterReference``）。
+
+    Patch v4.56：角色名后强制带 ``[男]/[女]/[性别未知]`` 硬标签。
+    ``CharacterReference.line`` 已含标签；直接传 ``CharacterProfile`` 时在此显式拼。
+    """
     line = getattr(character, "line", None)
     if isinstance(line, str) and line:
         return f"- {line}"
     name = getattr(character, "name", "未知角色")
+    tag = gender_tag(getattr(character, "gender", "unknown"))
     aliases = getattr(character, "aliases", None) or []
     alias_text = f"（别名：{'、'.join(aliases)}）" if aliases else ""
     traits = getattr(character, "visual_traits", "") or ""
     status = getattr(character, "current_status", "") or ""
     suffix = "；".join(part for part in (traits, f"当前状态：{status}" if status else "") if part)
-    return f"- {name}{alias_text}：{suffix}" if suffix else f"- {name}{alias_text}"
+    head = f"- {name}[{tag}]{alias_text}"
+    return f"{head}：{suffix}" if suffix else head
 
 
 def _minimal_memory_block(context: Stage4Context) -> str:
@@ -4888,6 +5153,8 @@ async def write_episode_script(
     series_dir: str | Path | None = None,
     style_profile: StyleProfileSpec | None = None,
     chapter_concurrency: int | None = None,
+    #: Patch v4.56：4B 定稿后是否启用 LLM 后置记忆归纳（失败无感回退早期概览）。
+    induce_memory: bool = True,
 ) -> NarrationScript:
     """Story-First 两步撰稿：先讲清故事，再顺着故事挑图配解说。
 
@@ -5671,6 +5938,36 @@ async def write_episode_script(
     merged_beats = route_anonymous_speaker_beats(merged_beats)
     payload["beats"] = merged_beats
 
+    # Patch v4.56：4B 定稿后做后置记忆归纳——以定稿分句/识图为事实主依据，
+    # 覆盖 4A 早期概览的五个记忆字段；client 缺失、调用失败或结构不合法时，
+    # synthesize 内部无感回退早期概览，绝不中断 Stage 4。
+    if induce_memory:
+        story_text = (
+            render_story_markdown(story_draft, episode_no=context.episode_no)
+            if story_draft is not None
+            else ""
+        )
+        induced = await synthesize_episode_memory_from_script(
+            client,
+            model=str(story_model or model),
+            context=context,
+            beats=merged_beats,
+            vision=vision,
+            episode_id=episode_id,
+            series_title=series_title,
+            overview=overview,
+            story_text=story_text,
+        )
+        for key in (
+            "hook_title",
+            "episode_digest",
+            "character_updates",
+            "new_plot_threads",
+            "resolved_thread_ids",
+        ):
+            if induced.get(key) is not None:
+                payload[key] = induced[key]
+
     normalized = normalize_script_payload(
         payload,
         episode_id=episode_id,
@@ -5705,6 +6002,15 @@ async def write_episode_script(
     )
     if missing_characters:
         script.character_updates = [*script.character_updates, *missing_characters]
+    # Patch v4.56：零 LLM 定稿记忆收口——对齐 characters_present、清泛称别名、
+    # 回填未知性别、补全空外貌，并幂等兜底漏记角色（induce_memory=False 时
+    # 仍执行确定性收口，保证离线链路与老测试的记忆质量不降级）。
+    script = reconcile_episode_memory_with_script(
+        script,
+        canonicalizer=final_canonicalizer,
+        existing_characters=load_existing_character_profiles(series_dir),
+        vision=vision,
+    )
     # Patch v4.50：Stage 4 产出的剧本一律不预填 tts_text。
     # 送音文本（语气词标签 / 句中停顿 / [sfx:key] / 脱敏词改写）只由
     # Stage 4B「AI 一键校正」或审核台人工编辑写入；这里强收口，
@@ -5929,6 +6235,8 @@ async def run_stage4(
     reset_storyboard: bool = False,
     #: Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发上限（None = 用配置默认值）。
     chapter_concurrency: int | None = None,
+    #: Patch v4.56：4B 定稿后是否启用 LLM 后置记忆归纳（失败无感回退）。
+    induce_memory: bool = True,
 ) -> tuple[NarrationScript, Path]:
     """执行 Stage 4：出稿 → 落盘 → 更新记忆与快照，返回 ``(剧本, script.json 路径)``。
 
@@ -6014,6 +6322,7 @@ async def run_stage4(
         style_profile=style_profile,
         # Patch v4.51 收尾：章节并发上限由配置下发（None 时用默认 4）。
         chapter_concurrency=chapter_concurrency,
+        induce_memory=induce_memory,
     )
     # Patch v4.0 Patch 20.1：auto 版镜头组**总是**回写（把整幕视觉复核得到的
     # visual_recap 落盘，下次打开镜头编排 Tab 直接能看到摘要）；
@@ -6038,6 +6347,10 @@ async def run_stage4(
     (target_dir / READABLE_FILENAME).write_text(
         render_readable_script(script, base_source=source), encoding="utf-8"
     )
+    # Patch v4.56：单话记忆确定性体检随 script.json 一起落盘（零 LLM），
+    # 供审核台与 GET memory-audit 接口读取；体检只报告不阻断出稿。
+    audit_report = audit_episode_memory(script, base_bible=base, vision=vision)
+    save_model(audit_report, target_dir / MEMORY_AUDIT_FILENAME)
 
     arc = await _archive_arc(memory, script, compressor=arc_compressor)
     memory.apply_episode_result(script, base=base, arc_summary=arc)

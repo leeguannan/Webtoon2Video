@@ -46,6 +46,8 @@ __all__ = [
     "CharacterNameCanonicalizer",
     "are_homophone_name_variants",
     "build_character_canonicalizer",
+    "is_generic_alias_candidate",
+    "DISGUISE_MARKERS",
 ]
 
 
@@ -236,7 +238,7 @@ _STOPWORD_CHARS = frozenset("他她它我你俺咱们这那啥谁哪啊吧呢吗
 _DESCRIPTIVE_MARKERS = (
     "黑发", "棕发", "银发", "白发", "金发", "红发", "紫发", "蓝发", "卷发", "长发",
     "短发", "橙眼", "蓝眼", "绿眼", "紫眼", "灰眼", "金眼", "红眼", "异瞳",
-    "少年", "少女", "男子", "女人", "男人", "女孩", "男孩", "女主", "男主",
+    "少年", "少女", "男子", "女子", "女人", "男人", "女孩", "男孩", "女主", "男主",
     "主角", "反派", "老人", "青年", "女性", "男性", "小孩", "孩子", "大叔",
     "大妈", "小子", "丫头", "男人婆", "神秘人", "黑衣人", "面具男", "面具女",
 )
@@ -259,6 +261,48 @@ _RELATION_MARKERS = (
     "对象", "邻居", "同事", "同学", "老师", "医生", "护士", "律师",
     "店长", "老板", "警察", "司机", "服务员", "快递员",
     "教练", "队友", "经纪人", "秘书", "助理", "管家", "仆人", "侍卫",
+)
+
+# ----------------------------------------------------------------------
+# Patch v4.56：泛称/职业头衔三层拦截（防别名污染与龙套自动建档）
+# ----------------------------------------------------------------------
+#: 裸职业/身份头衔——覆盖现代悬疑、古风仙侠、西幻三题材。
+#: 这些词描述「身份」而非「专名」，不得收进角色 aliases，也不得据此自动建档。
+_GENERIC_OCCUPATION_TITLES: frozenset[str] = frozenset(
+    {
+        # 现代 / 悬疑
+        "侦探", "私家侦探", "刑警", "警官", "警察", "医生", "律师", "老师",
+        "学长", "社长", "委托人", "嫌犯", "犯人",
+        # 古风 / 仙侠
+        "掌门", "长老", "弟子", "外门弟子", "内门弟子", "修士", "师兄", "师姐",
+        "将军", "太监", "侍卫", "殿下", "大人",
+        # 西幻
+        "骑士", "法师", "勇者", "魔王", "祭司",
+    }
+)
+
+#: 第三层跨实体防线用的头衔后缀：候选以这些字/词结尾，说明它是身份称呼。
+_OCCUPATION_TITLE_SUFFIXES: tuple[str, ...] = (
+    "长老", "弟子", "夫人", "探", "警", "师", "长", "官", "员", "者", "生",
+)
+
+#: 修饰前缀：与身份词组合后仍是泛称（「年轻警察」「前刑警」），不是专名。
+_GENERIC_MODIFIER_PREFIXES: tuple[str, ...] = (
+    "年轻", "年老", "神秘", "陌生", "黑衣", "白衣", "蒙面", "前", "小",
+)
+
+#: 「姓氏 + 头衔」里不可能是真姓氏的修饰单字（小警察/老警察/男医生）。
+_TITLE_MODIFIER_CHARS: frozenset[str] = frozenset("老小前男女大新旧")
+
+#: 临时伪装/乔装/未知指代：含这些词的是临时状态或未知实体，不得作别名/固有外貌。
+_TRANSIENT_MARKERS: tuple[str, ...] = (
+    "伪装", "假扮", "乔装", "易容", "蒙面", "未知", "路人", "画外", "神秘", "陌生",
+)
+
+#: 临时伪装/乔装标记（Patch v4.56 公开常量）：``visual_traits`` 里含这些词的
+#: 片段描述的是临时态，必须与跨话不变的固有外貌分离，memory 合并与体检共用。
+DISGUISE_MARKERS: tuple[str, ...] = (
+    "伪装", "假扮", "乔装", "易容", "蒙面", "临时",
 )
 
 #: 惯用词前缀：``受人恩惠`` / ``施以恩惠`` / ``小恩小惠`` 这类搭配里的角色名
@@ -286,6 +330,83 @@ def _is_plausible_name(candidate: str) -> bool:
     if any(marker in candidate for marker in _DESCRIPTIVE_MARKERS):
         return False
     return True
+
+
+def _is_surname_title(candidate: str) -> bool:
+    """是否为「姓氏 + 头衔」的专属称呼（Patch v4.56 保护，如 ``金秘书`` / ``林长老``）。
+
+    去掉末尾头衔词后恰好剩一个真姓氏单字（不是 ``小/老/前/男/女`` 这类修饰字），
+    即视为某个角色的专属称呼，**不**当泛称拦截（v4.48 既有契约）。
+    """
+    title_words = (*_RELATION_MARKERS, *_GENERIC_OCCUPATION_TITLES)
+    for title in title_words:
+        if len(title) < 2 or not candidate.endswith(title):
+            continue
+        head = candidate[: -len(title)]
+        if len(head) == 1 and head not in _TITLE_MODIFIER_CHARS:
+            return True
+    return False
+
+
+def is_generic_alias_candidate(text: str, *, owner_name: str = "") -> bool:
+    """判断 ``text`` 是否为不可收进角色 ``aliases`` 的泛称/职业头衔/临时伪装。
+
+    Patch v4.56 三层防线，任一命中即返回 ``True``（应拦截）：
+
+    1. 通用角色槽位、外貌描述词、关系身份词、临时伪装/未知指代；
+    2. 裸职业头衔（现代/古风/西幻）或「修饰前缀 + 身份词」组合，
+       但带姓氏的专属称呼（``金秘书`` / ``林长老``）经 :func:`_is_surname_title`
+       保护，不误杀；
+    3. 跨实体硬防线：候选与属主名无公共汉字、非同音变体，却带头衔后缀——
+       说明它指向另一个身份实体，不能并入属主别名（昵称类如 ``小林`` / ``墨哥``
+       因共享汉字、``恩慧`` 因同音变体而豁免）。
+    """
+    candidate = (text or "").strip()
+    if not candidate:
+        return False
+    simplified = to_simplified_chinese(candidate)
+    owner = (owner_name or "").strip()
+
+    # 跨实体标志：属主与候选都够长、无公共汉字、非同音变体——说明指向不同人物。
+    # 昵称（小林/墨哥，共享汉字）与同音变体（恩慧/恩彗）因此豁免。
+    cross_entity = bool(
+        owner
+        and len(owner) >= 2
+        and len(simplified) >= 2
+        and not (set(owner) & set(simplified))
+        and not are_homophone_name_variants(owner, simplified)
+    )
+
+    # 带姓氏专属称呼（金秘书/林长老）在**不构成跨实体冲突**时放行，
+    # 不被下面的泛称规则误伤；若它其实指向另一个实体（崔刑警 vs 道振），
+    # 则交给第三层跨实体防线拦截。
+    if _is_surname_title(simplified) and not cross_entity:
+        return False
+
+    # 第一层：通用槽位 / 外貌泛词 / 关系身份词 / 临时伪装词。
+    if simplified in _GENERIC_ROLE_NAMES:
+        return True
+    if any(marker in simplified for marker in _DESCRIPTIVE_MARKERS):
+        return True
+    if any(marker in simplified for marker in _RELATION_MARKERS):
+        return True
+    if any(marker in simplified for marker in _TRANSIENT_MARKERS):
+        return True
+
+    # 第二层：裸职业头衔，或「修饰前缀 + 头衔」（年轻警察/前刑警/神秘委托人）。
+    if simplified in _GENERIC_OCCUPATION_TITLES:
+        return True
+    for prefix in _GENERIC_MODIFIER_PREFIXES:
+        if simplified.startswith(prefix) and len(simplified) > len(prefix):
+            if simplified[len(prefix) :] in _GENERIC_OCCUPATION_TITLES:
+                return True
+
+    # 第三层：跨实体硬防线。候选指向另一个实体、却带头衔后缀 → 拒绝并入属主。
+    if cross_entity and any(
+        simplified.endswith(suffix) for suffix in _OCCUPATION_TITLE_SUFFIXES
+    ):
+        return True
+    return False
 
 
 def extract_candidate_names(text: str) -> list[str]:

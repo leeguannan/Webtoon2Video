@@ -563,7 +563,10 @@ def test_character_merge_matches_by_alias(tmp_path) -> None:
     character = bible.characters[0]
     assert character.name == "黑发橙眼少年"
     assert "Bam" in character.aliases
-    assert character.aliases.count("主角") == 1
+    # Patch v4.56：描述性称呼→正式名的合并契约不变（仍并为一条、Bam 入别名），
+    # 但「主角」「登塔者」这类泛称/身份词不再允许收进 aliases（防污染合并）。
+    assert "主角" not in character.aliases
+    assert "登塔者" not in character.aliases
     assert character.name not in character.aliases
     assert character.first_seen_ep == 1
     assert character.last_seen_ep == 2

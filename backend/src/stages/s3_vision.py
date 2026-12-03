@@ -21,7 +21,12 @@ from typing import Any, Sequence
 
 from PIL import Image, ImageOps
 
-from core.normalize import coerce_str, normalize_panel_payload, to_simplified_chinese
+from core.normalize import (
+    TIMELINE_TYPES,
+    coerce_str,
+    normalize_panel_payload,
+    to_simplified_chinese,
+)
 from core.schemas import PanelVisionInfo, VisionWindowOutput, save_model
 from providers.image_utils import encode_image_data_url, encode_pil_data_url
 from providers.llm_base import ChatMessage, ContentPart, LLMClient, parse_json_response
@@ -100,6 +105,23 @@ NON_STORY_TYPES = frozenset(
 NON_STORY_BANNER_TYPES = frozenset({"copyright_notice", "promo_banner"})
 #: Patch v3.0-6：只含拟声词特效的画格（同样不进剧本）。
 NON_STORY_SFX_TYPES = frozenset({"sfx_only"})
+
+#: Patch v4.56：角色性别 → prompt 硬标签。识图模型据此做跨性别互斥，
+#: 严禁把男性角色的台词/动作张冠李戴到女性角色（或反之）。
+_GENDER_TAG: dict[str, str] = {
+    "male": "男",
+    "female": "女",
+    "unknown": "性别未知",
+}
+
+#: Patch v4.56：切片合并 timeline_type 的优先级——
+#: 回忆/梦境信息一旦在任一超高格切片中出现就必须保留，不被 present 覆盖。
+_TIMELINE_PRIORITY: dict[str, int] = {
+    "unknown": 0,
+    "present": 1,
+    "dream": 2,
+    "flashback": 3,
+}
 
 # --------------------------------------------------------------------------
 # Patch v4.44：动作向分镜标记（连招蒙太奇的输入）
@@ -312,7 +334,11 @@ def render_prompt(template: str, mapping: dict[str, str]) -> str:
 
 
 def format_character_block(characters: Any) -> str:
-    """把角色名单渲染成 Prompt 片段（兼容 ``CharacterProfile`` 与 ``CharacterReference``）。"""
+    """把角色名单渲染成 Prompt 片段（兼容 ``CharacterProfile`` 与 ``CharacterReference``）。
+
+    Patch v4.56：角色名后强制带 ``[男]/[女]/[性别未知]`` 硬标签，识图模型据此
+    做跨性别互斥——男性角色的台词/动作不得张冠李戴到女性角色（或反之）。
+    """
     lines: list[str] = []
     for character in characters or []:
         name = getattr(character, "name", "")
@@ -323,7 +349,10 @@ def format_character_block(characters: Any) -> str:
         traits = getattr(character, "visual_traits", "") or ""
         status = getattr(character, "current_status", "") or ""
         status_text = f"；当前状态：{status}" if status else ""
-        lines.append(f"- {name}{alias_text}：{traits}{status_text}")
+        # 旧对象没有 gender 字段时 getattr 回退 "unknown"，输出 [性别未知]。
+        gender = str(getattr(character, "gender", "unknown") or "unknown").lower()
+        tag = _GENDER_TAG.get(gender, "性别未知")
+        lines.append(f"- {name}[{tag}]{alias_text}：{traits}{status_text}")
     return "\n".join(lines)
 
 
@@ -812,6 +841,8 @@ def _merge_tile_payloads(
     valid_text_card_flags: list[bool] = []
     #: 每个「有效切片」（非空白）是否自报动作向分镜（Patch v4.44）。
     valid_action_flags: list[bool] = []
+    #: Patch v4.56：各切片自报的时空类型（回忆/梦境信息不被 present 覆盖）。
+    timeline_candidates: list[str] = []
 
     for tile, payload in tile_payloads:
         # Patch v4.13：视觉抽取结果落盘前统一简体——模型偶尔会照抄画格里的
@@ -857,6 +888,12 @@ def _merge_tile_payloads(
             valid_sfx_flags.append(raw_non_story in NON_STORY_SFX_TYPES)
             valid_text_card_flags.append(bool(payload.get("is_pure_text_card")))
             valid_action_flags.append(infer_action_beat(payload))
+        # Patch v4.56：收集时空类型；兼容旧版只给布尔 is_flashback 的切片。
+        raw_timeline = str(payload.get("timeline_type") or "").strip().lower()
+        if raw_timeline in TIMELINE_TYPES:
+            timeline_candidates.append(raw_timeline)
+        elif payload.get("is_flashback"):
+            timeline_candidates.append("flashback")
         blank_flags.append(bool(payload.get("is_transition_blank")))
 
     if (
@@ -892,6 +929,12 @@ def _merge_tile_payloads(
         and any(valid_action_flags)
         and not dialogues,
     }
+    if timeline_candidates:
+        # 优先级 flashback > dream > present > unknown：回忆/梦境只要在任一
+        # 切片出现就保留，防止超高格的回忆段被相邻 present 切片覆盖。
+        merged["timeline_type"] = max(
+            timeline_candidates, key=lambda value: _TIMELINE_PRIORITY.get(value, 0)
+        )
     return merged
 
 

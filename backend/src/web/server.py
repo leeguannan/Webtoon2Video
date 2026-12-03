@@ -123,6 +123,7 @@ from core.schemas import (
     ArcSummary,
     CharacterProfile,
     DialogueBubble,
+    EpisodeDigest,
     EpisodeStoryboard,
     NarrationScript,
     PlotThread,
@@ -413,6 +414,19 @@ class MemoryUpdateRequest(BaseModel):
     deleted_character_names: list[str] = Field(default_factory=list)
     #: Patch v4.26：是否把改动同步到 ``bible_snapshots/ep_*.json``。
     sync_snapshots: bool = True
+    #: Patch v4.56：分集详摘整表（与 view.story_bible 的 recent_digests 同构）。
+    episodes_index: list[dict[str, Any]] | None = None
+    #: Patch v4.56：分集详摘的别名入参（与 episodes_index 同传时后者优先）。
+    recent_digests: list[dict[str, Any]] | None = None
+
+
+class MemoryRefreshRequest(BaseModel):
+    """``POST /api/episodes/{episode_id}/memory/refresh`` 请求体（Patch v4.56）。"""
+
+    #: True 时调用 LLM 基于定稿重归纳记忆五字段；False 只跑零 LLM 确定性收口。
+    use_llm: bool = True
+    #: True 时把重算结果经 StoryBibleManager 回写 story_bible.json 与按话快照。
+    apply_to_bible: bool = True
 
 
 def _probe_video_geometry(path: Path) -> dict[str, Any]:
@@ -1314,8 +1328,12 @@ def _sync_bible_snapshots(
     old_characters: Sequence[CharacterProfile],
     renames: Sequence[CharacterRenameSync],
     deleted_names: Sequence[str],
+    sync_characters: bool = True,
+    sync_episodes_index: bool = False,
+    sync_plot_threads: bool = False,
+    sync_arc_summaries: bool = False,
 ) -> list[str]:
-    """把角色档案改动同步到按话只读快照（Patch v4.26）。
+    """把 live 记忆体改动同步到按话只读快照（Patch v4.26 / v4.56）。
 
     快照 ``bible_snapshots/ep_{N}.json`` 代表「截至第 N 话结束」的 live 状态，
     重跑第 N+1 话时会拿它当基线（见 ``memory.resolve_base_bible``），
@@ -1326,6 +1344,11 @@ def _sync_bible_snapshots(
     * live 里 ``first_seen_ep <= N`` 但快照缺失的角色补录进去；
     * 快照里的 ``current_status`` **只有**在本次确实改了状态、或发生改名合并时
       才覆盖，否则保留历史状态（避免把最新状态倒灌进历史快照）。
+
+    Patch v4.56 起四个 ``sync_*`` 开关分别控制角色 / 分集详摘 / 伏笔 / 篇章，
+    全部带默认值：``sync_characters=True``、其余 ``False``，因此 v4.26 的既有
+    调用方式（只传角色三件套）行为完全不变。非角色层同样按 ``<= N`` 裁剪，
+    伏笔在 live 已解决但 ``resolved_ep > N`` 时，快照里强制还原为 open。
 
     返回被改写的快照文件名列表。
     """
@@ -1355,115 +1378,161 @@ def _sync_bible_snapshots(
         merged_names: set[str] = set()
         merged_aliases: dict[str, list[str]] = {}
 
-        # 1) 删除：被删角色从快照里剔除
-        #    （若该角色是某次改名的源，则交给改名/合并分支处理，不在此删除）
-        if deleted:
-            keep = [
-                c
-                for c in snapshot.characters
-                if c.name not in deleted or c.name in rename_map
-            ]
-            if len(keep) != len(snapshot.characters):
-                snapshot.characters = keep
-                changed = True
-
-        # 2) 改名 / 合并
-        for old_name, new_name in rename_map.items():
-            names = {c.name for c in snapshot.characters}
-            if old_name in names and new_name in names:
-                # 合并：旧角色的别名并入新角色，新角色保留主名
-                old_profile = next(c for c in snapshot.characters if c.name == old_name)
-                new_profile = next(c for c in snapshot.characters if c.name == new_name)
-                aliases = list(new_profile.aliases)
-                for alias in [old_name, *old_profile.aliases]:
-                    if alias and alias != new_name and alias not in aliases:
-                        aliases.append(alias)
-                snapshot.characters = [
-                    c for c in snapshot.characters if c.name not in {old_name, new_name}
+        if sync_characters:
+            # 1) 删除：被删角色从快照里剔除
+            #    （若该角色是某次改名的源，则交给改名/合并分支处理，不在此删除）
+            if deleted:
+                keep = [
+                    c
+                    for c in snapshot.characters
+                    if c.name not in deleted or c.name in rename_map
                 ]
-                live_profile = live_by_name.get(new_name)
-                snapshot.characters.append(
-                    new_profile.model_copy(
-                        update={
-                            "aliases": aliases,
-                            "first_seen_ep": min(
-                                new_profile.first_seen_ep, old_profile.first_seen_ep
-                            ),
-                            "last_seen_ep": max(
-                                new_profile.last_seen_ep, old_profile.last_seen_ep
-                            ),
-                            "current_status": (
-                                live_profile.current_status
-                                if live_profile is not None
-                                else new_profile.current_status
-                            ),
-                        }
+                if len(keep) != len(snapshot.characters):
+                    snapshot.characters = keep
+                    changed = True
+
+            # 2) 改名 / 合并
+            for old_name, new_name in rename_map.items():
+                names = {c.name for c in snapshot.characters}
+                if old_name in names and new_name in names:
+                    # 合并：旧角色的别名并入新角色，新角色保留主名
+                    old_profile = next(c for c in snapshot.characters if c.name == old_name)
+                    new_profile = next(c for c in snapshot.characters if c.name == new_name)
+                    aliases = list(new_profile.aliases)
+                    for alias in [old_name, *old_profile.aliases]:
+                        if alias and alias != new_name and alias not in aliases:
+                            aliases.append(alias)
+                    snapshot.characters = [
+                        c for c in snapshot.characters if c.name not in {old_name, new_name}
+                    ]
+                    live_profile = live_by_name.get(new_name)
+                    snapshot.characters.append(
+                        new_profile.model_copy(
+                            update={
+                                "aliases": aliases,
+                                "first_seen_ep": min(
+                                    new_profile.first_seen_ep, old_profile.first_seen_ep
+                                ),
+                                "last_seen_ep": max(
+                                    new_profile.last_seen_ep, old_profile.last_seen_ep
+                                ),
+                                "current_status": (
+                                    live_profile.current_status
+                                    if live_profile is not None
+                                    else new_profile.current_status
+                                ),
+                            }
+                        )
+                    )
+                    merged_names.add(new_name)
+                    merged_aliases[new_name] = [
+                        alias for alias in aliases if alias not in new_profile.aliases
+                    ]
+                    changed = True
+                elif old_name in names:
+                    snapshot.characters = [
+                        c.model_copy(update={"name": new_name}) if c.name == old_name else c
+                        for c in snapshot.characters
+                    ]
+                    merged_names.add(new_name)
+                    changed = True
+
+            # 3) 对齐 live 字段 + 防剧透剔除
+            synced: list[CharacterProfile] = []
+            for profile in snapshot.characters:
+                live_profile = live_by_name.get(profile.name)
+                if live_profile is None:
+                    synced.append(profile)
+                    continue
+                if live_profile.first_seen_ep > ep_no:
+                    # 未来才登场的角色不得出现在该话快照里（防跨话剧透）
+                    changed = True
+                    continue
+                updates: dict[str, Any] = {
+                    "aliases": list(live_profile.aliases),
+                    "visual_traits": live_profile.visual_traits,
+                    "gender": live_profile.gender,
+                    "first_seen_ep": live_profile.first_seen_ep,
+                    # 快照是「截至第 N 话」的历史记录：绝不能因为 live 的全局
+                    # last_seen_ep 偏小就把「这一话里出现过」的事实抹掉，
+                    # 因此取两者的较大值再钳位到本话。
+                    "last_seen_ep": min(
+                        max(live_profile.last_seen_ep, profile.last_seen_ep), ep_no
+                    ),
+                }
+                for extra in merged_aliases.get(profile.name, []):
+                    if extra and extra not in updates["aliases"]:
+                        updates["aliases"].append(extra)
+                status_changed = old_status.get(profile.name) != live_profile.current_status
+                if status_changed or profile.name in merged_names:
+                    updates["current_status"] = live_profile.current_status
+                merged = profile.model_copy(update=updates)
+                if merged != profile:
+                    changed = True
+                synced.append(merged)
+
+            # 4) 补录：live 里首现不晚于该话、但快照里缺失的角色
+            existing = {c.name for c in synced}
+            for live_profile in live.characters:
+                if live_profile.name in existing or live_profile.first_seen_ep > ep_no:
+                    continue
+                synced.append(
+                    live_profile.model_copy(
+                        update={"last_seen_ep": min(live_profile.last_seen_ep, ep_no)}
                     )
                 )
-                merged_names.add(new_name)
-                merged_aliases[new_name] = [
-                    alias for alias in aliases if alias not in new_profile.aliases
-                ]
+                existing.add(live_profile.name)
                 changed = True
-            elif old_name in names:
-                profile = next(c for c in snapshot.characters if c.name == old_name)
-                snapshot.characters = [
-                    c.model_copy(update={"name": new_name}) if c.name == old_name else c
-                    for c in snapshot.characters
-                ]
-                merged_names.add(new_name)
-                changed = True
+            snapshot.characters = synced
 
-        # 3) 对齐 live 字段 + 防剧透剔除
-        synced: list[CharacterProfile] = []
-        for profile in snapshot.characters:
-            live_profile = live_by_name.get(profile.name)
-            if live_profile is None:
-                synced.append(profile)
-                continue
-            if live_profile.first_seen_ep > ep_no:
-                # 未来才登场的角色不得出现在该话快照里（防跨话剧透）
-                changed = True
-                continue
-            updates: dict[str, Any] = {
-                "aliases": list(live_profile.aliases),
-                "visual_traits": live_profile.visual_traits,
-                "gender": live_profile.gender,
-                "first_seen_ep": live_profile.first_seen_ep,
-                # 快照是「截至第 N 话」的历史记录：绝不能因为 live 的全局
-                # last_seen_ep 偏小就把「这一话里出现过」的事实抹掉，
-                # 因此取两者的较大值再钳位到本话。
-                "last_seen_ep": min(
-                    max(live_profile.last_seen_ep, profile.last_seen_ep), ep_no
-                ),
-            }
-            for extra in merged_aliases.get(profile.name, []):
-                if extra and extra not in updates["aliases"]:
-                    updates["aliases"].append(extra)
-            status_changed = old_status.get(profile.name) != live_profile.current_status
-            if status_changed or profile.name in merged_names:
-                updates["current_status"] = live_profile.current_status
-            merged = profile.model_copy(update=updates)
-            if merged != profile:
-                changed = True
-            synced.append(merged)
-
-        # 4) 补录：live 里首现不晚于该话、但快照里缺失的角色
-        existing = {c.name for c in synced}
-        for live_profile in live.characters:
-            if live_profile.name in existing or live_profile.first_seen_ep > ep_no:
-                continue
-            synced.append(
-                live_profile.model_copy(
-                    update={"last_seen_ep": min(live_profile.last_seen_ep, ep_no)}
-                )
+        # Patch v4.56：分集详摘按 episode_no <= N 裁剪（绝不漏未来详摘进历史快照）。
+        if sync_episodes_index:
+            expected_digests = sorted(
+                (d for d in live.episodes_index if d.episode_no <= ep_no),
+                key=lambda d: d.episode_no,
             )
-            existing.add(live_profile.name)
-            changed = True
+            if [d.model_dump() for d in expected_digests] != [
+                d.model_dump() for d in snapshot.episodes_index
+            ]:
+                snapshot.episodes_index = [
+                    digest.model_copy(deep=True) for digest in expected_digests
+                ]
+                changed = True
+
+        # Patch v4.56：伏笔按 introduced_ep <= N 裁剪；live 已解决但解决话次
+        # 晚于 N 的，在该历史快照里强制还原为 open（防剧透）。
+        if sync_plot_threads:
+            expected_threads: list[PlotThread] = []
+            for thread in live.plot_threads:
+                if thread.introduced_ep > ep_no:
+                    continue
+                if thread.status == "resolved" and (thread.resolved_ep or 0) > ep_no:
+                    expected_threads.append(
+                        thread.model_copy(update={"status": "open", "resolved_ep": None})
+                    )
+                else:
+                    expected_threads.append(thread.model_copy(deep=True))
+            if [t.model_dump() for t in expected_threads] != [
+                t.model_dump() for t in snapshot.plot_threads
+            ]:
+                snapshot.plot_threads = expected_threads
+                changed = True
+
+        # Patch v4.56：篇章按 ep_range 右端 <= N 裁剪。
+        if sync_arc_summaries:
+            expected_arcs = [
+                arc.model_copy(deep=True)
+                for arc in live.arc_summaries
+                if arc.ep_range[1] <= ep_no
+            ]
+            if [a.model_dump() for a in expected_arcs] != [
+                a.model_dump() for a in snapshot.arc_summaries
+            ]:
+                snapshot.arc_summaries = expected_arcs
+                changed = True
 
         if not changed:
             continue
-        snapshot.characters = synced
         save_model(snapshot, path)
         updated.append(path.name)
     return updated
@@ -3465,6 +3534,11 @@ def create_app(
             bible = StoryBibleV2(series_id=series_id, series_title="")
         # Patch v4.26：先记住旧角色，用于判断 current_status 是否被改过。
         old_characters = list(bible.characters)
+        # Patch v4.56：记录各层是否真的发生改动，供末尾一次性快照同步使用。
+        characters_changed = False
+        digests_changed = False
+        threads_changed = False
+        arcs_changed = False
         if payload.narration_style is not None:
             bible.narration_style = payload.narration_style
         if payload.characters is not None:
@@ -3472,25 +3546,63 @@ def create_app(
                 bible.characters = _normalize_characters(payload.characters)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            characters_changed = True
             # 改名 → 迁移专属音色键（series_config.yaml 的 tts.character_voices）。
             for rename in payload.character_renames:
                 if _migrate_character_voice(series_dir, rename.from_name, rename.to_name):
                     _reload_config()
-            if payload.sync_snapshots:
-                _sync_bible_snapshots(
-                    series_dir,
-                    bible,
-                    old_characters=old_characters,
-                    renames=payload.character_renames,
-                    deleted_names=payload.deleted_character_names,
-                )
         if payload.plot_threads is not None:
             bible.plot_threads = [PlotThread.model_validate(item) for item in payload.plot_threads]
+            threads_changed = True
         if payload.arc_summaries is not None:
             bible.arc_summaries = [
                 ArcSummary.model_validate(item) for item in payload.arc_summaries
             ]
+            arcs_changed = True
+        # Patch v4.56：分集详摘整表入参（episodes_index 优先于别名 recent_digests）。
+        digests_raw = payload.episodes_index
+        if digests_raw is None:
+            digests_raw = payload.recent_digests
+        if digests_raw is not None:
+            digests: list[EpisodeDigest] = []
+            seen_episode_nos: set[int] = set()
+            for index, item in enumerate(digests_raw):
+                try:
+                    digest = EpisodeDigest.model_validate(item)
+                except ValidationError as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"第 {index + 1} 条分集详摘格式不正确：{exc}",
+                    ) from exc
+                if digest.episode_no < 1:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"分集详摘的 episode_no 必须 >= 1，收到 {digest.episode_no}",
+                    )
+                if digest.episode_no in seen_episode_nos:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"分集详摘存在重复话次：{digest.episode_no}",
+                    )
+                seen_episode_nos.add(digest.episode_no)
+                digests.append(digest)
+            bible.episodes_index = sorted(digests, key=lambda item: item.episode_no)
+            digests_changed = True
         save_model(bible, path)
+        if payload.sync_snapshots and (
+            characters_changed or digests_changed or threads_changed or arcs_changed
+        ):
+            _sync_bible_snapshots(
+                series_dir,
+                bible,
+                old_characters=old_characters,
+                renames=payload.character_renames,
+                deleted_names=payload.deleted_character_names,
+                sync_characters=characters_changed,
+                sync_episodes_index=digests_changed,
+                sync_plot_threads=threads_changed,
+                sync_arc_summaries=arcs_changed,
+            )
         return view.story_bible(series_id)
 
     @app.post("/api/series/{series_id}/memory/backfill-characters")
@@ -3584,6 +3696,160 @@ def create_app(
             "filled_visual_traits": filled_traits,
             "updated_snapshots": updated_snapshots,
         }
+
+    @app.post("/api/episodes/{episode_id}/memory/refresh")
+    async def refresh_episode_memory(
+        episode_id: str, payload: MemoryRefreshRequest
+    ) -> dict[str, Any]:
+        """基于 4B 定稿重算单话记忆（Patch v4.56）。
+
+        读取该话 ``04_script/script.json``（缺失返回 404），``use_llm=True`` 且
+        LLM 可用时走后置归纳重写五个记忆字段，否则（以及归纳失败时）只跑零 LLM 的
+        确定性收口；随后重算体检报告并落盘，``apply_to_bible=True`` 时经
+        :class:`StoryBibleManager` 回写 live 记忆体与按话快照。
+        """
+        from core.memory_audit import audit_episode_memory
+        from core.normalize import normalize_script_payload
+        from stages.s4_scriptwriter import (
+            MEMORY_AUDIT_FILENAME,
+            reconcile_episode_memory_with_script,
+            render_readable_script,
+            synthesize_episode_memory_from_script,
+        )
+
+        located = view.find_episode(episode_id)
+        if located is None:
+            raise HTTPException(status_code=404, detail=f"找不到话次 {episode_id}")
+        series_id, episode_no = located
+        series_dir = view.registry.series_dir(series_id)
+        episode_dir = view.episode_dir(series_id, episode_no)
+        script_dir = episode_dir / "04_script"
+        script_path = script_dir / "script.json"
+        if not script_path.is_file():
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 4 剧本，无法刷新记忆")
+        script = load_model(NarrationScript, script_path)
+        vision = _load_episode_vision(episode_dir)
+        catalog = view.catalog(series_id)
+        manager = StoryBibleManager(
+            series_dir,
+            series_id=series_id,
+            series_title=catalog.series_title if catalog is not None else "",
+        )
+        base, source = manager.resolve_base_bible(episode_no)
+        context = manager.build_stage4_context(episode_no)
+
+        induced: dict[str, Any] | None = None
+        if payload.use_llm:
+            client = None
+            model = ""
+            try:
+                from providers.llm_bailian import BailianClient
+
+                client = BailianClient(config=app.state.config)
+                model = str(getattr(app.state.config.models, "script", "") or "")
+            except Exception as exc:  # noqa: BLE001 - 没有 LLM 就走确定性兜底
+                print(
+                    f"[server] 记忆刷新 LLM 不可用，改用确定性收口：{exc}",
+                    file=sys.stderr,
+                )
+                client = None
+            if client is not None and model:
+                overview_fallback = {
+                    "hook_title": script.hook_title,
+                    "episode_digest": script.episode_digest.model_dump(),
+                    "character_updates": [
+                        item.model_dump() for item in script.character_updates
+                    ],
+                    "new_plot_threads": [
+                        item.model_dump() for item in script.new_plot_threads
+                    ],
+                    "resolved_thread_ids": list(script.resolved_thread_ids),
+                }
+                induced = await synthesize_episode_memory_from_script(
+                    client,
+                    model=model,
+                    context=context,
+                    beats=[beat.model_dump() for beat in script.beats],
+                    vision=vision,
+                    episode_id=episode_id,
+                    series_title=manager.series_title,
+                    overview=overview_fallback,
+                )
+                # synthesize 失败时回退的就是 overview_fallback，据此识别「无实质改写」。
+                if induced is overview_fallback:
+                    induced = None
+
+        if induced is not None:
+            merged_payload = {
+                "hook_title": induced.get("hook_title", script.hook_title),
+                "episode_digest": induced.get("episode_digest")
+                or script.episode_digest.model_dump(),
+                "character_updates": induced.get("character_updates")
+                or [item.model_dump() for item in script.character_updates],
+                "new_plot_threads": induced.get("new_plot_threads")
+                or [item.model_dump() for item in script.new_plot_threads],
+                "resolved_thread_ids": induced.get("resolved_thread_ids")
+                or list(script.resolved_thread_ids),
+                "beats": [beat.model_dump() for beat in script.beats],
+            }
+            normalized = normalize_script_payload(
+                merged_payload,
+                episode_id=episode_id,
+                episode_no=episode_no,
+            )
+            script = NarrationScript.model_validate(normalized)
+            script.episode_id = episode_id
+            script.episode_digest.episode_no = episode_no
+
+        # 无论是否走 LLM，确定性收口都执行（补名单 / 清泛称 / 回填性别 / 补外貌）。
+        script = reconcile_episode_memory_with_script(
+            script,
+            existing_characters=manager.bible.characters,
+            vision=vision,
+        )
+        for beat in script.beats:
+            beat.tts_text = None
+        audit_report = audit_episode_memory(script, base_bible=base, vision=vision)
+
+        save_model(script, script_path)
+        (script_dir / "script_readable.md").write_text(
+            render_readable_script(script, base_source=source), encoding="utf-8"
+        )
+        save_model(audit_report, script_dir / MEMORY_AUDIT_FILENAME)
+        if payload.apply_to_bible:
+            # 与 run_stage4 同一落库入口：内部负责 live 记忆体与 ep_K 快照。
+            manager.apply_episode_result(script, base=base)
+        return {
+            "episode_id": episode_id,
+            "script": script.model_dump(),
+            "story_bible": view.story_bible(series_id),
+            "memory_audit": audit_report.model_dump(),
+        }
+
+    @app.get("/api/episodes/{episode_id}/memory-audit")
+    async def get_episode_memory_audit(episode_id: str) -> dict[str, Any]:
+        """读取单话记忆体检报告；报告缺失时基于剧本与基线即时计算（Patch v4.56）。"""
+        from core.memory_audit import MemoryAuditReport, audit_episode_memory
+        from stages.s4_scriptwriter import MEMORY_AUDIT_FILENAME
+
+        located = view.find_episode(episode_id)
+        if located is None:
+            raise HTTPException(status_code=404, detail=f"找不到话次 {episode_id}")
+        series_id, episode_no = located
+        episode_dir = view.episode_dir(series_id, episode_no)
+        audit_path = episode_dir / "04_script" / MEMORY_AUDIT_FILENAME
+        if audit_path.is_file():
+            return load_model(MemoryAuditReport, audit_path).model_dump()
+
+        script_path = episode_dir / "04_script" / "script.json"
+        if not script_path.is_file():
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 4 剧本，无体检报告")
+        script = load_model(NarrationScript, script_path)
+        vision = _load_episode_vision(episode_dir)
+        manager = StoryBibleManager(view.registry.series_dir(series_id), series_id=series_id)
+        base, _ = manager.resolve_base_bible(episode_no)
+        report = audit_episode_memory(script, base_bible=base, vision=vision)
+        return report.model_dump()
 
     # ------------------------------------------------------------------
     # 调度
