@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw
 from core.config import AppConfig, TTSConfig, WorkspaceConfig
 from core.schemas import NarrationScript, load_model, save_model
 from providers.llm_base import ChatResponse
+from providers.tts_minimax import DEFAULT_VOICE as MINIMAX_DEFAULT_VOICE
 from web.job_runner import JobRunner
 from web.server import DEFAULT_TTS_VOICE, create_app
 
@@ -503,7 +504,8 @@ def test_get_config_uses_tts_default_voice(client: TestClient) -> None:
     """默认音色来自 ``config.tts.default_voice``（不再写死旧值）。"""
     payload = client.get("/api/config").json()
     assert payload["ttsVoice"] == "Elias"
-    assert DEFAULT_TTS_VOICE == "Elias"
+    # Patch v4.59 整理：兜底默认音色改从 MiniMax provider 取，不再用百炼的 ``Elias``。
+    assert DEFAULT_TTS_VOICE == MINIMAX_DEFAULT_VOICE
 
 
 def test_get_config_prefers_configured_default_voice(workspace: Path) -> None:

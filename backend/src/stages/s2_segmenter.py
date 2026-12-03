@@ -334,12 +334,6 @@ def list_slice_paths(raw_dir: str | Path) -> list[Path]:
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 
 
-def stitch_slices(paths: list[str | Path], **kwargs) -> StitchResult:
-    """读取切片文件并纵拼。"""
-    images = [imread_unicode(path) for path in paths]
-    return stitch_images(images, **kwargs)
-
-
 # --------------------------------------------------------------------------
 # 行统计与切点
 # --------------------------------------------------------------------------
@@ -530,56 +524,6 @@ def is_blank_panel(gray: np.ndarray) -> bool:
     if mid >= BLANK_PANEL_INK_RATIO or edges >= BLANK_PANEL_EDGE_RATIO:
         return False
     return not _has_local_structure(gray)
-
-
-def _detect_overlaps(images: list[np.ndarray]) -> tuple[int, ...]:
-    """逐对检测切片重叠行数（第 i 片与第 i-1 片重叠的行数）。"""
-    overlaps = [0]
-    for index in range(1, len(images)):
-        overlaps.append(
-            find_overlap(to_gray(images[index - 1]), to_gray(images[index]))
-        )
-    return tuple(overlaps)
-
-
-def build_episode_panels(
-    images: list[np.ndarray],
-    overlaps: tuple[int, ...],
-    *,
-    max_height: int = MAX_PANEL_HEIGHT,
-    min_height: int = MIN_PANEL_HEIGHT,
-    merge_slices: int = 1,
-) -> list[tuple[list[int], np.ndarray]]:
-    """把切片分组拼成面板，返回 ``(切片下标列表, 面板图像)``。"""
-    heights = [int(image.shape[0]) for image in images]
-    groups = group_slices(
-        heights,
-        max_height=max_height,
-        min_height=min_height,
-        max_slices_per_group=max(1, merge_slices),
-    )
-    panels: list[tuple[list[int], np.ndarray]] = []
-    for group in groups:
-        parts: list[np.ndarray] = []
-        for index in group:
-            image = images[index]
-            overlap = overlaps[index] if index > 0 else 0
-            if overlap > 0:
-                image = image[overlap:]
-            parts.append(image)
-        if len(parts) == 1 and parts[0].shape[0] > max_height:
-            # 超高单片：退回像素级滑窗
-            for cut in segment_image(
-                parts[0], max_height=max_height, min_height=min_height
-            ):
-                sub = parts[0][cut.top : cut.bottom]
-                if sub.size:
-                    panels.append((group, sub))
-            continue
-        width = max(int(part.shape[1]) for part in parts)
-        parts = [_pad_to_width(part, width) for part in parts]
-        panels.append((group, np.vstack(parts)))
-    return panels
 
 
 def segment_episode(
@@ -1070,29 +1014,6 @@ def find_uniform_gaps(gray: np.ndarray, *, min_gap: int) -> list[tuple[int, int]
     """
     mask = uniform_row_mask(gray)
     if mask.size == 0 or not bool(mask.any()):
-        return []
-    padded = np.concatenate(([False], mask, [False])).astype(np.int8)
-    changes = np.diff(padded)
-    starts = np.nonzero(changes == 1)[0]
-    ends = np.nonzero(changes == -1)[0]
-    return [
-        (int(start), int(end))
-        for start, end in zip(starts, ends)
-        if int(end) - int(start) >= min_gap
-    ]
-
-
-def find_blank_gaps(gray: np.ndarray, *, min_gap: int) -> list[tuple[int, int]]:
-    """（保留）只找**纯白**留白带：规范第 4.2 节判据 + 白度下限。
-
-    主流程已改用 :func:`find_uniform_gaps`；本函数只留给需要「纯白带」语义的调用方。
-    """
-    mask = blank_row_mask(gray)
-    if mask.size == 0 or not bool(mask.any()):
-        return []
-    row_mean = gray.astype(np.float32).mean(axis=1)
-    mask = mask & (row_mean >= WHITE_ROW_MEAN_MIN)
-    if not bool(mask.any()):
         return []
     padded = np.concatenate(([False], mask, [False])).astype(np.int8)
     changes = np.diff(padded)

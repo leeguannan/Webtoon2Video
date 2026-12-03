@@ -1,5 +1,11 @@
 """``edge-tts`` 兜底合成器（规范 M4-T1）。
 
+.. deprecated:: PATCH v4.59
+   主力 TTS 已收敛为 **MiniMax speech-2.8**（:mod:`providers.tts_minimax`），
+   本模块仅为历史兼容保留：Stage 5 与 Web 端不再从本模块取音色，
+   保留原因是有旧单测仍直接 ``import`` 本模块的 ``DEFAULT_VOICE``。
+   新代码请勿再依赖本模块。
+
 百炼不可用时可用本实现顶上，代价是**不支持情绪指令**——``instruction``
 会被拼成 SSML 的 ``prosody``/``style`` 只能近似表达，因此 Stage 5 应在
 ``instruction`` 非空且必须保留情绪时优先走百炼。

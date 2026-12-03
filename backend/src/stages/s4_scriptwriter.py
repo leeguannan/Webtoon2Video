@@ -2713,13 +2713,6 @@ def format_panel_list(
     return "\n".join(lines)
 
 
-def format_panel_block(vision: VisionWindowOutput | None) -> str:
-    """把整话 Stage 3 视觉结果渲染成撰稿 Prompt 片段。"""
-    if vision is None:
-        return format_panel_list([])
-    return format_panel_list(vision.panels)
-
-
 def chunk_panels(
     panels: Sequence[PanelVisionInfo], size: int = DEFAULT_BATCH_SIZE
 ) -> list[list[PanelVisionInfo]]:
@@ -2727,11 +2720,6 @@ def chunk_panels(
     if size <= 0:
         raise ValueError("分批大小必须为正整数")
     return [list(panels[i : i + size]) for i in range(0, len(panels), size)]
-
-
-def _panel_sort_key(panel_id: str) -> tuple[str, int, str]:
-    """分镜 ID 的自然序（``p_2`` 排在 ``p_10`` 前面）。"""
-    return panel_sort_key(panel_id)
 
 
 def _ordered_panel_ids(valid_panel_ids: Iterable[str]) -> list[str]:
@@ -4460,16 +4448,6 @@ def canonicalizer_lock(canonicalizer: CharacterNameCanonicalizer | None) -> str:
     if canonicalizer is None:
         return ""
     return canonicalizer.prompt_lock_block()
-
-
-def _with_character_lock(memory_block: str, canonicalizer: CharacterNameCanonicalizer | None) -> str:
-    """把「角色名锁定」提示追加到记忆块末尾（Patch v4.16）。"""
-    if canonicalizer is None:
-        return memory_block
-    lock = canonicalizer.prompt_lock_block()
-    if not lock:
-        return memory_block
-    return f"{memory_block}\n\n{lock}"
 
 
 async def _write_overview(
@@ -6441,12 +6419,3 @@ def build_arc_compressor(
     return compress
 
 
-def summarize_episode_digests(digests: Sequence[object]) -> str:
-    """把若干详摘拼成一段文本（调试与测试辅助）。"""
-    lines: list[str] = []
-    for digest in digests:
-        episode_no = getattr(digest, "episode_no", 0)
-        hook = getattr(digest, "one_line_hook", "")
-        summary = getattr(digest, "summary", "")
-        lines.append(f"第{episode_no}话：{hook}｜{summary}")
-    return "\n".join(lines)

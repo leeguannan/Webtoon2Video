@@ -1,7 +1,7 @@
 # backend —— WEBTOON2Video 后端
 
 Python 后端独立目录，存放全部后端代码（规范 `WEBTOON2VIDEO_DEV_SPEC.md` 中的 `src/core`、`src/stages`、`src/providers`、`src/web`）。
-根目录的 `src/`、`package.json`、`vite.config.ts` 是已定稿的前端原型，本目录不修改、不依赖。
+根目录的 `src/`、`package.json`、`vite.config.ts` 是与后端同仓联调的前端控制台，本目录不修改它们、不依赖它们。
 
 ## 目录结构
 
@@ -40,14 +40,14 @@ backend/.venv/bin/python -m pytest backend/tests
 
 ## 测试跑法（分级）
 
-后端共 **880** 条用例。默认 `pytest` 行为保持兼容（串行跑全部，含重型 ffmpeg），
+后端共 **1595** 条用例（86 个测试文件，实测 2026-12-03）。默认 `pytest` 行为保持兼容（串行跑全部，含重型 ffmpeg），
 但开发期建议按下表分档执行：
 
 | 档位 | 命令 | 用例数 | 用途 |
 | :--- | :--- | :--- | :--- |
-| 快速回归 | `pytest -n auto -m "not slow"` | 858 | 日常小改动：纯单测 + API，跳过重型 ffmpeg |
+| 快速回归 | `pytest -n auto -m "not slow"` | 1557 | 日常小改动：纯单测 + API，跳过重型 ffmpeg |
 | 定向验证 | `pytest tests/test_patch_v412_single_beat_tts.py` | 18 | 单句重配 TTS 等指定模块的精确验证 |
-| 全量兜底 | `pytest -n auto --dist loadfile` | 880 | 改动 s5/s6/s7 媒体链路，或准备提交前必跑 |
+| 全量兜底 | `pytest -n auto --dist loadfile` | 1595 | 改动 s5/s6/s7 媒体链路，或准备提交前必跑 |
 
 > `-n auto` 依赖 `pytest-xdist`（已列入 `[project.optional-dependencies].dev`）。
 > 全量档建议加 `--dist loadfile`：同一文件的用例固定在同一个 worker，
@@ -66,18 +66,22 @@ markers = [
 只有真正 spawn 外部媒体进程做**视频编码 / 长链路渲染 / 完整 E2E** 的用例才标 `slow`；
 纯 mock、纯 Python、纯 `TestClient` 的用例一律不标，因此快速回归档的覆盖率与全量一致。
 
-当前 **22** 条 `slow` 用例分布：
+当前 **38** 条 `slow` 用例分布：
 
 | 文件 | 条数 | 用例 |
 | :--- | :--- | :--- |
 | `tests/test_s7_renderer.py` | 8 | 真渲染 MP4、ffprobe 抽帧、20 场景分段渲染 |
+| `tests/test_patch_v437_audio_mastering.py` | 6 | 真 ffmpeg 母带两遍处理与侧链压缩 |
+| `tests/test_patch_v451_s7_encoder_cache.py` | 5 | 硬件编码与分段缓存真渲染 |
+| `tests/test_patch_v452_draft_preview.py` | 4 | 草稿低画质出片与转正片全链路 |
 | `tests/test_pipeline_e2e.py` | 3 | 全链路 E2E（模块级 `pytestmark` 整模块标记） |
-| `tests/test_patch_v45_branding.py` | 3 | 封面/片尾/品牌真渲染 |
 | `tests/test_patch_v47_scene_bgm.py` | 3 | 真合成 BGM 混音 |
+| `tests/test_patch_v45_branding.py` | 3 | 封面/片尾/品牌真渲染 |
 | `tests/test_patch_v34_audio_hygiene.py` | 2 | 真 ffmpeg 静音裁剪与响度归一 |
-| `tests/test_patch_v32_audio_mix.py` | 1 | 真 ffmpeg 音效合成 |
-| `tests/test_patch_v32_tts_settings.py` | 1 | 真 ffmpeg 语速裁剪 |
 | `tests/test_s5_tts.py` | 1 | 真 ffmpeg 静音裁剪 |
+| `tests/test_patch_v451_sync_and_throughput.py` | 1 | 真编码吞吐与并发对齐 |
+| `tests/test_patch_v32_tts_settings.py` | 1 | 真 ffmpeg 语速裁剪 |
+| `tests/test_patch_v32_audio_mix.py` | 1 | 真 ffmpeg 音效合成 |
 
 `tests/test_patch_v412_single_beat_tts.py`（单句重配）**不标** `slow`：它用假合成器、
 不走网络，单条重配只调一次 TTS，整文件 2.5 秒内跑完，是日常最该常跑的一档。
@@ -534,7 +538,8 @@ data: {"type":"state","status":"running","current_stage":"s1_crawler","stages":{
 ### 前端对接（只改 `src/App.tsx`）
 
 - `src/components/*.tsx` 四个组件**一行未改**，`src/types/studio.ts`、`src/data/mockStudioData.ts` 也未改
-  （Mock 数据文件保留但 App.tsx 不再 import）。
+  （Mock 数据文件保留但 App.tsx 不再 import。**补记（PATCH v4.59 整理）**：该文件早已无任何 import，
+  作为死代码已删除。）
 - 数据流：`GET /api/series` + `/api/config` + `/api/pronunciation-rules` 并发拉取 → 前端类型映射；
   轮询 5s 一次（有任务在跑时每次刷，空闲时每 4 轮刷一次）+ `EventSource` 订阅当前话的事件流。
 - `EpisodeItem.selected`（勾选态）后端恒返回 `false`，由前端 `selectedMap` 本地维护。
@@ -592,7 +597,8 @@ data: {"type":"state","status":"running","current_stage":"s1_crawler","stages":{
 
 前端原型保护边界核对：`src/components/*.tsx`（CatalogView / ConfigDictView / EpisodeStudioView /
 MemoryView）、`src/types/studio.ts`、`src/data/mockStudioData.ts` 的 mtime 全部仍为 `Nov 14 10:14:40`
-（本阶段只改 `src/App.tsx` 与 `vite.config.ts`）。
+（本阶段只改 `src/App.tsx` 与 `vite.config.ts`）。**注：上述 mtime 是当时的核对快照；
+`src/data/mockStudioData.ts` 已在 PATCH v4.59 的文档/死代码整理中删除。**
 
 ## 实机验收（Stage 4 截断修复：wt_5081《唯一的希望》第 1 话，77 格面板）
 

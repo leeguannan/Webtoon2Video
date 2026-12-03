@@ -301,11 +301,6 @@ def align_down(ms: int, fps: int = DEFAULT_FPS) -> int:
 # --------------------------------------------------------------------------
 # 面板索引
 # --------------------------------------------------------------------------
-def _trailing_number(value: str) -> int | None:
-    """取字符串尾部数字（``panel_001`` → 1）；没有数字返回 ``None``。"""
-    return trailing_number(value)
-
-
 def _panel_stem(panel: PanelMeta) -> str:
     """面板的规范标识（图片文件名主干，如 ``p_001``）。
 

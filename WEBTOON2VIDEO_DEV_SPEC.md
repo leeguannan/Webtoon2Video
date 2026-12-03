@@ -3,6 +3,21 @@
 > **文档用途**：本规格书用于指导 **`minimax-3.1-flash`** 进行端到端开发。  
 > **核心升级（v2.4）**：在 v2.3 多作品隔离与 `StoryBible v2` 四层记忆体基础上，**锁定仅输出 `9:16`（`1080×1920`）竖屏短视频**以完整保留条漫构图，并补齐**成片本地集中归档、浏览器单话/打包导出及 CLI 导出规范**。
 
+> **⚠️ 现状注记（2026-12-03 补录，PATCH v4.59 文档整理）**
+>
+> 本文是项目启动期（2026-11）的 **v2.4 技术蓝图**，Phase 1 / Phase 2 的分期计划与下面第 2 节的模型选型表**按历史原貌保留**，用于追溯设计意图；
+> 现行实现已在其上迭代到 **PATCH v4.58**（完整版本演进见仓库根 [`PATCH_INDEX.md`](PATCH_INDEX.md)）。与本文原始设计的主要差异：
+>
+> | 本文原始设计 | 现行实现（2026-12） |
+> | :--- | :--- |
+> | Stage 5 TTS：百炼 `qwen3-tts-flash` / `qwen-audio-3.1-tts-plus` | **MiniMax `speech-2.8`（默认 `speech-2.8-hd`）为唯一配音主力**；`tts_qwen.py` / `tts_edge.py` 仅按旧单测直接 import 而保留，已标注 `[DEPRECATED]` |
+> | Stage 3 识图：`qwen3-vl-plus` | 主力 `qwen3.7-plus`（`PATCH v4.22` 起），含视觉防偏置与身份护栏（`v4.58`） |
+> | Stage 4 单段撰稿：`qwen-plus` / `qwen3-max` | **拆为 4A 故事稿 + 4B 解说稿双层解耦**：4A 用 `story_model`（默认 `qwen4-max`，降级 `qwen3.8-max`→`qwen3.7-plus`→`qwen-plus`），4B 用 `script` 模型（默认 `qwen3.7-plus`），中间插入人工改写停点 |
+> | Web 控制台为「待对接的原型」 | 前端 `src/` 已与 FastAPI 同仓联调，是**真实可用的控制台**（分镜、记忆确认卡、配置、任务调度等全链路打通） |
+> | 记忆库以 `bible_snapshots/ep_{K}.json` 为核心 | 追加 **4B 后置记忆归纳 + 记忆审计（`memory_audit.json`）+ 人工确认闸门（`memory_draft.json`）**（`v4.56` / `v4.57`） |
+>
+> **六条工程铁律仍然全部有效**（见下方第 0.4 节），后续所有补丁都必须遵守；本注记不改变铁律，只解释模型与流程的演进。
+
 ---
 
 ## 0. 给 `minimax-3.1-flash` 的开发执行总则（Agent Execution Protocol）
@@ -68,7 +83,7 @@ workspace/
 | **Stage 4 撰稿** | 百炼 **`qwen-plus`**（或 `qwen3-max`） | 结合 `StoryBible v2` 产出短句 `ScriptBeat`（10~28 字）与自然语言 `emotion_instruction`。 |
 | **Stage 5 TTS** | 百炼 **`qwen3-tts-flash`**（进阶 `qwen-audio-3.1-tts-plus`） | 原生支持 `input.instruction` 情绪控制；叠加全局+作品级 `pronunciation_overrides` 双文本替换，**零字幕错字**。 |
 | **Stage 6 & 7 视频** | `FFmpeg` `filter_complex` + `ASS` 字幕 | **锁定 `9:16`（`1080×1920`, 30fps）**：底层原图高斯模糊铺底、顶层居中保留完整分镜运镜；Audio-First 对齐 + BGM 闪避输出 MP4（并同步复制至 `exports/`）。 |
-| **Web 控制台** | **React 19 + Tailwind v4（原型已定稿）** + FastAPI (SSE) | 原型已覆盖**多作品书架切换、四层记忆库可视化、分镜/多音字审核、9:16 成片预览与一键导出（MP4 / ASS / 批量 ZIP）**。 |
+| **Web 控制台** | **React 19 + Tailwind v4（已与后端联调）** + FastAPI (SSE) | 控制台已覆盖**多作品书架切换、四层记忆库可视化、分镜/多音字审核、9:16 成片预览与一键导出（MP4 / ASS / 批量 ZIP）**。 |
 
 ---
 
@@ -309,9 +324,9 @@ def load_model(model_cls: type[BaseModel], path: Path):
 
 ---
 
-## 5. Web 控制台原型与 FastAPI 接口契约（Milestone 7）
+## 5. Web 控制台与 FastAPI 接口契约（Milestone 7）
 
-前端原型（`src/App.tsx`, `CatalogView.tsx`, `EpisodeStudioView.tsx`, `MemoryView.tsx`, `ConfigDictView.tsx`）已定稿。FastAPI 后端（`src/web/server.py`）只需补齐以下端点即可与原型无缝对接：
+前端控制台（`src/App.tsx`, `CatalogView.tsx`, `EpisodeStudioView.tsx`, `MemoryView.tsx`, `ConfigDictView.tsx`）与 FastAPI 后端同仓联调，本节列的是**对接之初的契约基线**；后续补丁已在此之上追加大量端点（记忆确认、审计、校正、渲染缓存等），现行完整端点以 `backend/src/web/server.py` 与 `PATCH_INDEX.md` 为准。
 
 | 方法与路径 | 功能说明 |
 | :--- | :--- |
@@ -355,14 +370,14 @@ def load_model(model_cls: type[BaseModel], path: Path):
 | **M5-T1** | M4-T2 | `src/stages/s6_timeline.py`, `tests/test_s6_timeline.py` | Audio-First 权重分配、30fps 帧对齐与 `subtitles.ass`。 |
 | **M5-T2** | M5-T1 | `src/stages/s7_renderer.py`, `tests/test_s7_renderer.py` | FFmpeg 并行运镜、`concat`、BGM 闪避与 ASS 烧录。 |
 | **M6-T1b** | M5-T2 | `src/cli.py`, `tests/test_pipeline_e2e.py` | `w2v run` 全链路命令、`w2v export` 批量导出与端到端离线集成测试。 |
-| **M7-T1 & T2** | M6-T1b | `src/web/server.py`, `src/web/job_runner.py` & `src/App.tsx` 对接 | FastAPI 多作品并发调度 + SSE 推送 + MP4/ASS/ZIP 导出端点对接已定稿前端原型。 |
+| **M7-T1 & T2** | M6-T1b | `src/web/server.py`, `src/web/job_runner.py` & `src/App.tsx` 对接 | FastAPI 多作品并发调度 + SSE 推送 + MP4/ASS/ZIP 导出端点对接前端控制台。 |
 
 ---
 
 ## 7. 场景一（Coding Agent + `minimax-3.1-flash`）逐轮实操步骤
 
 1. **第 1 轮（骨架、契约与四层记忆体：`M1-T1 ~ M1-T3`）**：
-   > 「请阅读根目录 `WEBTOON2VIDEO_DEV_SPEC.md`。当前只开发 Phase 1，不要修改现有前端原型文件。请先完成 `M1-T1`、`M1-T2`、`M1-T3`（含 `src/core/memory.py` 的四层记忆组装、按话快照回退与关键词召回逻辑）及对应单元测试，运行 `pytest` 全部通过。」
+   > 「请阅读根目录 `WEBTOON2VIDEO_DEV_SPEC.md`。当前只开发 Phase 1，除非本任务需要，不要修改前端控制台文件。请先完成 `M1-T1`、`M1-T2`、`M1-T3`（含 `src/core/memory.py` 的四层记忆组装、按话快照回退与关键词召回逻辑）及对应单元测试，运行 `pytest` 全部通过。」
 2. **第 2 轮（多作品目录与本地图片下载：`M2-T0 ~ M2-T1`）**：
    > 「完成 `M2-T0` 和 `M2-T1`（多作品 `workspace/index.json` 注册、`s0_catalog.py` 与 `s1_crawler.py` 带 `Referer` 仅本地图片下载），使用 `respx` 编写离线测试并运行 `pytest` 通过。」
 3. **第 3 轮（本地防切破智能分镜：`M2-T2`）**：
@@ -372,4 +387,4 @@ def load_model(model_cls: type[BaseModel], path: Path):
 5. **第 5 轮（Qwen TTS 情绪/多音字与 FFmpeg 合成：`M4-T1 ~ M6-T1b`）**：
    > 「Phase 1 出稿验收通过。现在开始 Phase 2，请依次完成 `M4-T1`、`M4-T2`（`qwen3-tts-flash` 情绪指令与双文本多音字替换）、`M5-T1`、`M5-T2` 和 `M6-T1b`，跑通 `pytest tests/test_pipeline_e2e.py`。」
 6. **第 6 轮（FastAPI 后端对接现有 Web 原型：`M7-T1 & M7-T2`）**：
-   > 「完成 `M7-T1` 与 `M7-T2`：按 `WEBTOON2VIDEO_DEV_SPEC.md` 第 5 节实现 `src/web/server.py` 与 `job_runner.py`（跨作品并发 + 部内 Stage 4 串行锁），并将现有前端原型 `src/App.tsx` 中的 Mock 数据替换为真实 API 与 SSE 对接。」
+   > 「完成 `M7-T1` 与 `M7-T2`：按 `WEBTOON2VIDEO_DEV_SPEC.md` 第 5 节实现 `src/web/server.py` 与 `job_runner.py`（跨作品并发 + 部内 Stage 4 串行锁），并将现有前端控制台 `src/App.tsx` 中的数据源替换为真实 API 与 SSE 对接。」

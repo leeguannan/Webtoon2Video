@@ -152,9 +152,9 @@ from providers.tts_minimax import (
     MINIMAX_NARRATOR_VOICE_IDS,
     MINIMAX_VOICES,
     voice_sample_filename as minimax_voice_sample_filename,
+    DEFAULT_VOICE,
 )
 from providers.tts_qwen import (
-    DEFAULT_VOICE,
     QWEN3_TTS_VOICES,
     voice_sample_filename,
 )
@@ -171,8 +171,10 @@ from web.job_runner import (
 #: 面板图片后缀。
 PANEL_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
 
-#: 前端 ``StudioConfig`` 的默认音色（对应 ``src/data/mockStudioData.ts``）。
-#: Patch v3.1 Patch 11 A1：直接取 provider 的系统默认音色（``Elias``），不再写死旧值。
+#: 前端 ``StudioConfig`` 的默认音色。
+#: Patch v3.1 Patch 11 A1：直接取 provider 的系统默认音色，不再写死旧值。
+#: Patch v4.59 整理：主力 TTS provider 已收敛为 MiniMax，默认音色改从
+#: :mod:`providers.tts_minimax` 取（原取自 ``tts_qwen`` 的 ``Elias``）。
 DEFAULT_TTS_VOICE = DEFAULT_VOICE
 DEFAULT_MAX_IMAGE_LONG_EDGE = 1280
 
@@ -6078,7 +6080,14 @@ def create_app(
             # （百炼音色发给 MiniMax 会直接 2013 invalid voice_id），不兼容时
             # 自动换成新模型的推荐旁白音色。
             if not payload.ttsVoice:
-                current_voice = str(tts.get("default_voice") or DEFAULT_TTS_VOICE).strip()
+                # Patch v4.59：兜底音色来源改为「文件里没写就取当前生效配置」，
+                # 再退到最后一级 provider 默认值。切模型前先判断旧音色是否兼容，
+                # 不兼容才换成新模型推荐旁白（v3.4 契约不变）。
+                current_voice = str(
+                    tts.get("default_voice")
+                    or app.state.config.tts.default_voice
+                    or DEFAULT_TTS_VOICE
+                ).strip()
                 if (
                     current_voice
                     and resolve_voice_for_tts_model(
@@ -6210,7 +6219,7 @@ def _config_payload(config: AppConfig) -> dict[str, Any]:
         # Patch v3.4 Patch 16：TTS 模型下拉（百炼 / MiniMax / Edge）。
         "ttsModelOptions": list(TTS_MODEL_OPTIONS),
         # Patch v3.1 Patch 11 A1/A2：默认音色来自 ``config.tts.default_voice``，
-        # 没有配置时退回 provider 的系统默认音色（``Elias``）。
+        # 没有配置时退回 provider 的系统默认音色（Patch v4.59 起为 MiniMax 默认旁白音色）。
         # Patch v3.4 Patch 16：回显按当前 TTS 模型做跨模型兜底（百炼音色发给
         # MiniMax 会直接 2013 invalid voice_id，这里提前换成 MiniMax 音色）。
         "ttsVoice": resolve_voice_for_tts_model(

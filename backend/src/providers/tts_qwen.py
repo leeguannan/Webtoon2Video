@@ -1,5 +1,15 @@
 """百炼 ``qwen3-tts-flash`` 语音合成（规范 M4-T1）。
 
+.. deprecated:: PATCH v4.59
+   主力 TTS 自 Patch v3.4 起已收敛为 **MiniMax speech-2.8**
+    （见 :mod:`providers.tts_minimax`），本模块仅为历史兼容保留：
+   **Stage 5 与 Web 端不再从本模块取 ``DEFAULT_VOICE``**（已改从
+   :mod:`providers.tts_minimax` 导入）。保留原因是有旧单测仍直接
+   ``import`` 本模块的音色常量；新代码请勿再依赖：
+
+   * :data:`DEFAULT_VOICE`（``Elias``，仅百炼音色体系有效）
+   * 新增 TTS provider 时不要照抄本模块的接口形态。
+
 接口形态（已用真实 key 探针验证）：
 
 - 端点：``https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation``

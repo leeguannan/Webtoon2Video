@@ -48,7 +48,7 @@ from core.schemas import (
     load_model,
 )
 from providers.tts_base import TTSResult
-from providers.tts_qwen import DEFAULT_VOICE
+from providers.tts_minimax import DEFAULT_VOICE
 from utils.tts_tags import (
     INLINE_SFX_TAG_PATTERN,
     MINIMAX_INTERJECTION_TAGS,
