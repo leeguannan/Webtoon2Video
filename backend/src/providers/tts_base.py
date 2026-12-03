@@ -25,6 +25,7 @@ __all__ = [
     "TTSResponseError",
     "TTSResult",
     "TTSSynthesizer",
+    "WordTiming",
 ]
 
 
@@ -41,6 +42,20 @@ class TTSResponseError(TTSError):
 
 
 @dataclass(frozen=True)
+class WordTiming:
+    """单字 / 词片段的发音时间窗口（毫秒，相对原始返回音频起点）。
+
+    Patch v4.54：MiniMax 的 ``subtitle_enable=True`` 会返回字级字幕时间戳，
+    合成器可以据此把句中音效（``[sfx:key]``）精确对齐到对应的字词位置。
+    合成器不支持时留空即可，Stage 5 会退回到加权字符估算。
+    """
+
+    text: str
+    start_ms: int
+    end_ms: int
+
+
+@dataclass(frozen=True)
 class TTSResult:
     """一次合成的结果。
 
@@ -53,6 +68,8 @@ class TTSResult:
     sample_rate: int = 24000
     voice: str = ""
     word_timestamps: list[WordTimestamp] = field(default_factory=list)
+    #: Patch v4.54：字级发音时间窗口（毫秒），无字级时间戳时为空元组。
+    word_timings: tuple[WordTiming, ...] = ()
 
     @property
     def suffix(self) -> str:

@@ -29,6 +29,7 @@ Patch v4.47 补充：**情绪字段必须放在 ``voice_setting.emotion``**（t2
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import re
 import time
@@ -43,7 +44,13 @@ from core.config import (
 )
 from core.http_client import build_client
 from core.schemas import MINIMAX_SOUND_EFFECTS, MINIMAX_STABLE_EMOTIONS
-from providers.tts_base import TTSError, TTSRequestError, TTSResponseError, TTSResult
+from providers.tts_base import (
+    TTSError,
+    TTSRequestError,
+    TTSResponseError,
+    TTSResult,
+    WordTiming,
+)
 
 __all__ = [
     "MiniMaxTTS",
@@ -61,11 +68,14 @@ __all__ = [
     "voice_sample_filename",
     "normalize_minimax_emotion",
     "normalize_minimax_sound_effect",
+    "parse_minimax_subtitles",
     "MINIMAX_EMOTION_WHITELIST",
     "MINIMAX_SOUND_EFFECT_WHITELIST",
     "MINIMAX_PITCH_RANGE",
     "MINIMAX_INTENSITY_RANGE",
 ]
+
+logger = logging.getLogger(__name__)
 
 #: Patch v4.47：情绪 / 声场特效白名单（与 :mod:`core.schemas` 同源）。
 #:
@@ -512,6 +522,101 @@ def _locate_sample_rate(data: dict[str, Any]) -> int:
     return 32000
 
 
+# ---------------------------------------------------------------------------
+# Patch v4.54：字级字幕时间戳（``subtitle_enable=True`` 时随响应下发）
+# ---------------------------------------------------------------------------
+
+#: 字幕文件字段名候选（不同版本的 t2a_v2 返回结构不一致，全部兜住）。
+_SUBTITLE_CONTAINER_KEYS: tuple[str, ...] = (
+    "words",
+    "sentences",
+    "subtitles",
+    "subtitle",
+)
+
+#: 起始时间字段名候选（毫秒）。
+_SUBTITLE_BEGIN_KEYS: tuple[str, ...] = ("time_begin", "begin_time", "start_time")
+
+#: 结束时间字段名候选（毫秒）。
+_SUBTITLE_END_KEYS: tuple[str, ...] = ("time_end", "end_time")
+
+
+def _subtitle_number(entry: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    """按候选字段名取一个数值（取不到返回 ``None``）。"""
+    for key in keys:
+        if key not in entry:
+            continue
+        try:
+            return float(entry[key])
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _word_timing_from_entry(entry: Any) -> WordTiming | None:
+    """把一条字幕条目转成 :class:`WordTiming`（不合法返回 ``None``）。"""
+    if not isinstance(entry, dict):
+        return None
+    text = str(entry.get("text") or entry.get("word") or "").strip()
+    if not text:
+        return None
+    begin = _subtitle_number(entry, _SUBTITLE_BEGIN_KEYS)
+    end = _subtitle_number(entry, _SUBTITLE_END_KEYS)
+    if begin is None or end is None:
+        return None
+    start_ms = int(round(begin))
+    end_ms = int(round(end))
+    if end_ms < start_ms:
+        # 无效区间（结束早于开始）直接丢弃。
+        return None
+    return WordTiming(text=text, start_ms=start_ms, end_ms=end_ms)
+
+
+def parse_minimax_subtitles(raw: Any) -> tuple[WordTiming, ...]:
+    """宽容解析 MiniMax 字级字幕时间戳。
+
+    兼容的结构：
+
+    - 顶层列表：``[{"text": "恩", "time_begin": 0, "time_end": 120}, ...]``；
+    - 顶层字典：``{"sentences": [...]}`` / ``{"words": [...]}`` / ``{"subtitles": [...]}``；
+    - 句子内嵌字词：``{"sentences": [{"words": [{"text": "恩", ...}]}]}``。
+
+    字段名同时兼容 ``text`` / ``word``、``time_begin`` / ``begin_time`` /
+    ``start_time``、``time_end`` / ``end_time``。解析失败一律返回空元组，
+    绝不抛异常拖垮主合成。
+    """
+    entries: list[Any] = []
+    if isinstance(raw, list):
+        entries = list(raw)
+    elif isinstance(raw, dict):
+        for key in _SUBTITLE_CONTAINER_KEYS:
+            value = raw.get(key)
+            if isinstance(value, list):
+                entries = list(value)
+                break
+        else:
+            # 单条结构（本身就是一条字幕）。
+            if "text" in raw or "word" in raw:
+                entries = [raw]
+
+    timings: list[WordTiming] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        nested = entry.get("words")
+        if isinstance(nested, list) and nested:
+            # 句子级条目下嵌套字词：优先展开字词级，保证时间戳足够细。
+            for sub in nested:
+                item = _word_timing_from_entry(sub)
+                if item is not None:
+                    timings.append(item)
+            continue
+        item = _word_timing_from_entry(entry)
+        if item is not None:
+            timings.append(item)
+    return tuple(timings)
+
+
 def _voice_description(description: Any, fallback: str) -> str:
     """音色描述：MiniMax 的 ``description`` 是**字符串列表**，取第一条。"""
     if isinstance(description, str):
@@ -620,6 +725,10 @@ class MiniMaxTTS:
     #: 会让后续请求的节流时隙脱节、冷却结束后突发连打，引发 1002 雪崩。
     #: 串行 + provider 内 RPM 闸门与时隙始终和真实时间同步，实测 12 RPM 可稳定跑完。
     serial_requests: bool = True
+
+    #: Patch v4.54：支持按需请求字级字幕时间戳（``subtitle_enable=True``）。
+    #: Stage 5 借它把句中音效（``[sfx:key]``）精确对齐到对应字词。
+    supports_subtitles: bool = True
 
     def __init__(
         self,
@@ -734,6 +843,7 @@ class MiniMaxTTS:
         pitch: int | None = None,
         pronunciation_tones: Sequence[str] | None = None,
         text_normalization: bool = True,
+        subtitle_enable: bool = False,
     ) -> TTSResult:
         """合成一句语音，返回音频字节。
 
@@ -751,6 +861,8 @@ class MiniMaxTTS:
         - ``pronunciation_tones``：``pronunciation_dict.tone`` 词条。
         - ``text_normalization``：``voice_setting.text_normalization``（数字/符号
           读法归一），默认开。
+        - ``subtitle_enable``：Patch v4.54，是否请求字级字幕时间戳。**只有句中
+          音效需要精准落点时才开**（普通句子请求体零变化，避免多传无用字段）。
 
         重要：**情绪必须写在 ``voice_setting.emotion``**（t2a_v2 规范），
         顶层 ``payload["emotion"]`` 会被服务端忽略。
@@ -801,6 +913,11 @@ class MiniMaxTTS:
         tones = [str(item).strip() for item in (pronunciation_tones or []) if str(item).strip()]
         if tones:
             payload["pronunciation_dict"] = {"tone": tones}
+
+        # Patch v4.54：字级字幕时间戳（仅在显式要求时才写进请求体）。
+        if subtitle_enable:
+            payload["subtitle_enable"] = True
+            payload["subtitle_type"] = "word"
 
         headers = {
             "Authorization": f"Bearer {self._resolve_key()}",
@@ -856,7 +973,12 @@ class MiniMaxTTS:
                     code = int(base_resp.get("status_code", 0) or 0)
                     if code == 0:
                         self._limiter.on_success()
-                        return await self._extract_audio(client, data, effective_voice)
+                        return await self._extract_audio(
+                            client,
+                            data,
+                            effective_voice,
+                            want_word_timings=bool(payload.get("subtitle_enable")),
+                        )
                     message = str(base_resp.get("status_msg") or "").strip()
                     if code in RETRYABLE_CODES:
                         # 可重试错误码（限流/繁忙/上游临时故障）：退避后重试。
@@ -916,11 +1038,16 @@ class MiniMaxTTS:
         client: httpx.AsyncClient,
         data: dict[str, Any],
         voice: str,
+        *,
+        want_word_timings: bool = False,
     ) -> TTSResult:
         """从成功响应里取出音频字节（hex 或可下载 URL）。"""
         raw = _locate_audio_payload(data)
         if not raw:
             raise TTSResponseError(f"MiniMax TTS 响应里没有音频：{_brief(str(data))}")
+        word_timings: tuple[WordTiming, ...] = ()
+        if want_word_timings:
+            word_timings = await self._fetch_word_timings(client, data)
         if raw.startswith("http"):
             download = await client.get(raw)
             if download.status_code != 200:
@@ -933,6 +1060,7 @@ class MiniMaxTTS:
                 content_type="audio/wav",
                 sample_rate=_locate_sample_rate(data),
                 voice=voice,
+                word_timings=word_timings,
             )
         try:
             audio = bytes.fromhex(raw)
@@ -943,7 +1071,47 @@ class MiniMaxTTS:
             content_type="audio/wav",
             sample_rate=_locate_sample_rate(data),
             voice=voice,
+            word_timings=word_timings,
         )
+
+    async def _fetch_word_timings(
+        self,
+        client: httpx.AsyncClient,
+        data: dict[str, Any],
+    ) -> tuple[WordTiming, ...]:
+        """下载并解析字级字幕时间戳。
+
+        Patch v4.54：**任何失败都只告警并回退空元组**，绝不拖垮主合成
+        （Stage 5 会退回到加权字符估算落点）。
+        """
+        inner = data.get("data")
+        subtitle_url = ""
+        if isinstance(inner, dict):
+            subtitle_url = str(inner.get("subtitle_file") or "").strip()
+        if not subtitle_url:
+            subtitle_url = str(data.get("subtitle_file") or "").strip()
+        if not subtitle_url.startswith("http"):
+            return ()
+        try:
+            response = await client.get(subtitle_url)
+        except Exception as exc:  # noqa: BLE001 - 字幕失败绝不影响主合成
+            logger.warning("MiniMax TTS 字级字幕下载失败（忽略）：%s", exc)
+            return ()
+        if response.status_code != 200:
+            logger.warning(
+                "MiniMax TTS 字级字幕下载失败（HTTP %s，忽略）", response.status_code
+            )
+            return ()
+        try:
+            payload = response.json()
+        except Exception as exc:  # noqa: BLE001 - 字幕解析失败绝不影响主合成
+            logger.warning("MiniMax TTS 字级字幕解析失败（忽略）：%s", exc)
+            return ()
+        try:
+            return parse_minimax_subtitles(payload)
+        except Exception as exc:  # noqa: BLE001 - 兜底，绝不影响主合成
+            logger.warning("MiniMax TTS 字级字幕结构异常（忽略）：%s", exc)
+            return ()
 
     async def aclose(self) -> None:
         if self._http_client is not None:

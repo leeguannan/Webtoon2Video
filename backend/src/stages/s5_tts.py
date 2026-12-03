@@ -52,6 +52,7 @@ from providers.tts_qwen import DEFAULT_VOICE
 from utils.tts_tags import (
     INLINE_SFX_TAG_PATTERN,
     MINIMAX_INTERJECTION_TAGS,
+    MINIMAX_PAUSE_TAG_PATTERN,
     MINIMAX_TAG_SPLIT_PATTERN,
     normalize_minimax_pause_tags,
     strip_minimax_tts_tags,
@@ -71,6 +72,7 @@ __all__ = [
     "LOUDNORM_FILTER",
     "SILENCE_TRIM_FILTER",
     "TTSStageError",
+    "align_inline_sfx_offsets",
     "apply_pronunciation",
     "audio_dir_for",
     "audition_single_beat",
@@ -707,6 +709,220 @@ def inline_sfx_edge_offsets(
     ]
 
 
+# --------------------------------------------------------------------------
+# Patch v4.54：句中音效落点双层对齐（字级时间戳 + 加权字符估算）
+# --------------------------------------------------------------------------
+#: 可发音字符（汉字 / 字母 / 数字）——标点与空白不参与发音时长。
+_PRONOUNCEABLE_RE: re.Pattern[str] = re.compile(r"[^0-9A-Za-z一-鿿]")
+
+#: 句末标点：停顿权重最高（3.5）。
+_WEIGHT_SENTENCE_END = 3.5
+#: 省略号 / 破折号：权重 3.0。
+_WEIGHT_DASH = 3.0
+#: 句内标点：权重 2.0。
+_WEIGHT_CLAUSE = 2.0
+#: 汉字 / 数字：权重 1.0。
+_WEIGHT_CHAR = 1.0
+#: 拉丁字母：每字母 0.6。
+_WEIGHT_LATIN = 0.6
+
+#: 各类标点的权重表。
+_PUNCT_WEIGHTS: dict[str, float] = {
+    "。": _WEIGHT_SENTENCE_END,
+    "！": _WEIGHT_SENTENCE_END,
+    "？": _WEIGHT_SENTENCE_END,
+    "!": _WEIGHT_SENTENCE_END,
+    "?": _WEIGHT_SENTENCE_END,
+    "…": _WEIGHT_DASH,
+    "—": _WEIGHT_DASH,
+    "，": _WEIGHT_CLAUSE,
+    "、": _WEIGHT_CLAUSE,
+    "；": _WEIGHT_CLAUSE,
+    "：": _WEIGHT_CLAUSE,
+    ",": _WEIGHT_CLAUSE,
+    ";": _WEIGHT_CLAUSE,
+    ":": _WEIGHT_CLAUSE,
+}
+
+
+def _strip_control_tags(text: str) -> str:
+    """剥掉停顿标签、语气标签与音效标签，只留可发音正文。"""
+    cleaned = INLINE_SFX_TAG_PATTERN.sub("", text)
+    for tag in MINIMAX_INTERJECTION_TAGS:
+        cleaned = cleaned.replace(tag, "")
+    cleaned = MINIMAX_PAUSE_TAG_PATTERN.sub("", cleaned)
+    return cleaned
+
+
+def _pronounceable_chars(text: str) -> str:
+    """取文本里的可发音字符序列（汉字 / 字母 / 数字）。"""
+    return _PRONOUNCEABLE_RE.sub("", _strip_control_tags(text))
+
+
+def _explicit_pause_ms(text: str) -> int:
+    """文本里显式停顿标签（``<#0.4#>``）的总毫秒数。"""
+    total = 0
+    for match in MINIMAX_PAUSE_TAG_PATTERN.finditer(text):
+        try:
+            total += int(round(float(match.group(1)) * 1000))
+        except (TypeError, ValueError):  # pragma: no cover - 正则已保证可解析
+            continue
+    return total
+
+
+def _text_weight(text: str) -> float:
+    """文本的「发音时长权重」。
+
+    * 句末标点 3.5；省略号 / 破折号 3.0；句内标点 2.0；
+    * 汉字与数字 1.0；拉丁字母每字母 0.6；引号 / 括号 / 空白 0.0。
+    """
+    weight = 0.0
+    for char in _strip_control_tags(text):
+        if char in _PUNCT_WEIGHTS:
+            weight += _PUNCT_WEIGHTS[char]
+        elif char.isdigit():
+            weight += _WEIGHT_CHAR
+        elif "一" <= char <= "鿿":
+            weight += _WEIGHT_CHAR
+        elif char.isascii() and char.isalpha():
+            weight += _WEIGHT_LATIN
+    return weight
+
+
+def _match_word_timing(word_timings: Sequence[Any], char_count: int) -> int | None:
+    """按前缀可发音字数匹配字级时间戳，返回目标时间（毫秒）。
+
+    匹配到某个字词内部时按字符比例线性插值；前缀超出全部发音字时返回 ``None``。
+    """
+    cursor = 0
+    for timing in word_timings:
+        token = _pronounceable_chars(str(getattr(timing, "text", "") or ""))
+        if not token:
+            continue
+        start = int(getattr(timing, "start_ms", 0) or 0)
+        end = int(getattr(timing, "end_ms", 0) or 0)
+        if cursor + len(token) >= char_count:
+            if end <= start:
+                return start
+            ratio = (char_count - cursor) / len(token)
+            return int(round(start + ratio * (end - start)))
+        cursor += len(token)
+    return None
+
+
+def _estimate_inline_offsets(spoken: str, duration_ms: int) -> list[InlineSfxOffset]:
+    """兜底落点估算：中文标点停顿权重 + 显式 ``<#x#>`` 停顿权重。
+
+    Patch v4.54：无字级时间戳时（服务端不支持字幕，或字幕下载失败）用它估算
+    每个句中音效的落点。
+
+    * 句末标点 3.5；省略号 / 破折号 3.0；句内标点 2.0；
+    * 汉字与数字 1.0；拉丁字母每字母 0.6；引号 / 括号 / 空白 0.0；
+    * 显式停顿 ``<#0.4#>`` 单独计入停顿时间池（不参与字符权重）。
+    """
+    duration_ms = max(0, int(duration_ms))
+    offsets: list[InlineSfxOffset] = []
+    matches = list(INLINE_SFX_TAG_PATTERN.finditer(spoken))
+    if not matches:
+        return offsets
+
+    total_weight = _text_weight(spoken)
+    total_pause_ms = _explicit_pause_ms(spoken)
+    total_chars = len(_pronounceable_chars(spoken))
+
+    for match in matches:
+        key = match.group(1).strip().lower()
+        prefix_raw = spoken[: match.start()]
+        prefix_chars = _pronounceable_chars(prefix_raw)
+
+        if not prefix_chars:
+            # 音效紧跟在句首（前面没有可发音字）→ 落点 0。
+            offsets.append(InlineSfxOffset(sfx_key=key, offset_ms=0))
+            continue
+        if total_chars and len(prefix_chars) >= total_chars:
+            # 音效紧跟在全部发音字之后 → 落到句尾。
+            offsets.append(
+                InlineSfxOffset(
+                    sfx_key=key,
+                    offset_ms=max(0, duration_ms - INLINE_SFX_TAIL_OFFSET_MS),
+                )
+            )
+            continue
+
+        speech_budget = max(1, duration_ms - total_pause_ms)
+        prefix_weight = _text_weight(prefix_raw)
+        prefix_pause_ms = _explicit_pause_ms(prefix_raw)
+        value = int(
+            round(
+                prefix_pause_ms
+                + speech_budget * (prefix_weight / max(0.0001, total_weight))
+            )
+        )
+        offsets.append(
+            InlineSfxOffset(sfx_key=key, offset_ms=max(0, min(duration_ms, value)))
+        )
+    return offsets
+
+
+def align_inline_sfx_offsets(
+    spoken: str,
+    duration_ms: int,
+    *,
+    word_timings: Sequence[Any] = (),
+) -> list[InlineSfxOffset]:
+    """算句中音效的落点（毫秒，相对本句音频起点）。
+
+    Patch v4.54 双层策略：
+
+    1. **主路径**：有字级时间戳（MiniMax ``subtitle_enable``）时，按前缀可发音
+       字数匹配到对应字词的结束时刻，并按「原始时间跨度 → 裁剪后时长」线性
+       映射（自动扣掉首尾静音裁剪与倍速带来的偏移）；
+    2. **兜底路径**：没有字级时间戳时，用「中文标点停顿权重 + 显式 ``<#x#>``
+       停顿权重」估算落点（见 :func:`_estimate_inline_offsets`）。
+
+    边界：前缀没有可发音字 → 落点 0；前缀覆盖了全部发音字 → 落点落在句尾
+    （音频结束前 :data:`INLINE_SFX_TAIL_OFFSET_MS` 毫秒）。
+    """
+    duration_ms = max(0, int(duration_ms))
+    offsets = _estimate_inline_offsets(spoken, duration_ms)
+    if not offsets:
+        return offsets
+
+    timings = [
+        timing
+        for timing in word_timings
+        if str(getattr(timing, "text", "") or "").strip()
+    ]
+    if len(timings) < 2:
+        # 字级时间戳不足（整体只有一条）→ 维持加权估算。
+        return offsets
+
+    speech_start = int(getattr(timings[0], "start_ms", 0) or 0)
+    speech_end = int(getattr(timings[-1], "end_ms", 0) or 0)
+    speech_span = max(1, speech_end - speech_start)
+    matches = list(INLINE_SFX_TAG_PATTERN.finditer(spoken))
+    total_chars = len(_pronounceable_chars(spoken))
+
+    refined: list[InlineSfxOffset] = []
+    for index, match in enumerate(matches):
+        offset = offsets[index]
+        prefix_chars = _pronounceable_chars(spoken[: match.start()])
+        if not prefix_chars or (total_chars and len(prefix_chars) >= total_chars):
+            refined.append(offset)
+            continue
+        target_raw_ms = _match_word_timing(timings, len(prefix_chars))
+        if target_raw_ms is None:
+            refined.append(offset)
+            continue
+        value = int(round((target_raw_ms - speech_start) * (duration_ms / speech_span)))
+        refined.append(
+            InlineSfxOffset(
+                sfx_key=offset.sfx_key, offset_ms=max(0, min(duration_ms, value))
+            )
+        )
+    return refined
+
+
 # ----------------------------------------------------------------------
 # 音频处理：ffmpeg 静音裁剪与时长探测
 # ----------------------------------------------------------------------
@@ -918,6 +1134,11 @@ async def _normalize_audio_format(src: Path, dst: Path, *, ffmpeg_bin: str) -> b
 
 
 async def _make_silence(dst: Path, *, duration_ms: int, ffmpeg_bin: str) -> bool:
+    """生成一段静音 wav。
+
+    Patch v4.54：句中音效不再切段拼接，本函数不再被句内音效路径调用，
+    但作为通用工具保留（不删除，避免破坏外部引用）。
+    """
     """生成一段指定时长的静音 wav（参数与拼接格式一致）。"""
     ffmpeg = _resolve_binary(ffmpeg_bin)
     if not ffmpeg:
@@ -953,7 +1174,11 @@ async def _make_silence(dst: Path, *, duration_ms: int, ffmpeg_bin: str) -> bool
 async def _concat_wav_files(
     parts: Sequence[Path], out_path: Path, *, ffmpeg_bin: str
 ) -> bool:
-    """用 concat demuxer 拼接同格式 wav（参数一致，可直接 copy）。"""
+    """用 concat demuxer 拼接同格式 wav（参数一致，可直接 copy）。
+
+    Patch v4.54：句中音效改为整句一次合成，本函数不再被句内音效路径调用，
+    但作为通用工具保留（不删除，避免破坏外部引用）。
+    """
     ffmpeg = _resolve_binary(ffmpeg_bin)
     if not ffmpeg or not parts:
         return False
@@ -998,6 +1223,9 @@ async def _apply_inline_sfx_loudness(src: Path, dst: Path, *, ffmpeg_bin: str) -
 
     子段分别合成时每段的响度都可能偏（短句尤甚），拼起来更不平；统一过一遍
     loudnorm 才不会出现「前半句轻、后半句响」。
+
+    Patch v4.54：句中音效改为整句一次合成（响度由引擎一次性给出，与普通句
+    路径一致），本函数不再被句内音效路径调用，但作为通用工具保留。
     """
     ffmpeg = _resolve_binary(ffmpeg_bin)
     if not ffmpeg:
@@ -1042,21 +1270,28 @@ async def _synthesize_text_segment(
     ffmpeg_bin: str,
     trim_silence: bool,
     speed: float = 1.0,
-) -> tuple[Path | None, int, str | None]:
-    """合成**一段**文本，返回 ``(音频路径, 时长毫秒, 错误描述)``。
+    subtitle_enable: bool = False,
+) -> tuple[Path | None, int, str | None, tuple[Any, ...]]:
+    """合成**一段**文本，返回 ``(音频路径, 时长毫秒, 错误描述, 字级时间戳)``。
 
     与整句路径的行为保持一致：静音裁剪失败**不**让这条 beat 失败，
     只是保留原音频并返回错误描述（由调用方决定要不要记 issue）。
+
+    Patch v4.54：``subtitle_enable=True`` 时向引擎请求字级时间戳（仅
+    支持该能力的合成器才会真的带上这个参数）。
     """
     if not text.strip():
-        return None, 0, "空文本"
+        return None, 0, "空文本", ()
+    call_extra = dict(extra)
+    if subtitle_enable:
+        call_extra["subtitle_enable"] = True
     try:
-        result: TTSResult = await client.synthesize(text, instruction=instruction, **extra)
+        result: TTSResult = await client.synthesize(text, instruction=instruction, **call_extra)
     except Exception as exc:  # noqa: BLE001 - 单段失败由调用方兜底
-        return None, 0, f"合成失败：{type(exc).__name__}: {exc}"
+        return None, 0, f"合成失败：{type(exc).__name__}: {exc}", ()
     audio = getattr(result, "audio", b"") or b""
     if not audio:
-        return None, 0, "合成结果为空音频"
+        return None, 0, "合成结果为空音频", ()
     suffix = getattr(result, "suffix", None) or ".wav"
     if not suffix.startswith("."):
         suffix = f".{suffix}"
@@ -1066,7 +1301,7 @@ async def _synthesize_text_segment(
         raw_path.parent.mkdir(parents=True, exist_ok=True)
         raw_path.write_bytes(audio)
     except OSError as exc:
-        return None, 0, f"写入音频失败：{exc}"
+        return None, 0, f"写入音频失败：{exc}", ()
     final_path = raw_path
     if trim_silence:
         trimmed, problem = await _trim_silence(
@@ -1077,9 +1312,10 @@ async def _synthesize_text_segment(
         else:
             logger.warning("[s5_tts] 子段静音裁剪失败：%s", problem)
     duration = await _probe_duration_ms(final_path, ffmpeg_bin=ffmpeg_bin)
+    word_timings = tuple(getattr(result, "word_timings", ()) or ())
     if duration <= 0:
-        return final_path, 0, "无法读取音频时长"
-    return final_path, duration, None
+        return final_path, 0, "无法读取音频时长", word_timings
+    return final_path, duration, None, word_timings
 
 
 # ----------------------------------------------------------------------
@@ -1914,6 +2150,11 @@ def _resolve_beat_synth_plan(
         fingerprint["pitch"] = int(pitch)
     if pronunciation_tones:
         fingerprint["pronunciation_tones"] = list(pronunciation_tones)
+    # Patch v4.54：句中音效从「切段 + 80ms 静音拼接」升级为「整句一次合成 +
+    # 同步叠放」，含 ``[sfx:`` 的句子必须重配。**只有含音效标签的句子会变**，
+    # 普通句子的指纹一个字节都不变（缓存命中率不受影响）。
+    if INLINE_SFX_TAG_PATTERN.search(spoken):
+        fingerprint["inline_sfx_mode"] = "sync_v2"
     digest = hashlib.sha256(
         json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:24]
@@ -1952,15 +2193,14 @@ async def _synthesize_beat_with_inline_sfx(
 ) -> tuple[AudioClipMeta | None, list[_Issue]]:
     """合成**带句内音效标签**的 beat，返回 ``(清单项, 问题列表)``。
 
-    Patch v4.40。规则：
+    Patch v4.40 起的规则，Patch v4.54 收敛为「**整句一次合成 + 音效同步叠放**」：
 
     * ``[sfx:key]`` 标签**绝不会**被送进 TTS 引擎（引擎会把拉丁字母读成拼音）；
-    * 标签只在句首 / 句尾时**不拆分整句**：剥掉标签后整句合成一次，
-      音效落点由音频总时长算出（句首 = 0，句尾 = 末尾前 120ms）；
-    * 标签落在句中时按标签切子段、各自合成、再拼回一条完整音频，
-      拼接处插入静音间隙，音效落点 = 前置子段的**真实耗时**累加；
-    * 任何子段合成失败 → 回退「剥掉全部标签整句合成」，
-      落点按字符比例估算，绝不因此丢掉整条配音。
+    * 标签只在句首 / 句尾时落点 = 音频开头 / 结尾前 120ms；
+    * 标签落在句中时同样**整句一次合成**（不再切成多段各自合成、中间硬塞
+      80ms 静音），人声连续不断；音效只作为时间轴上的独立事件叠放在
+      对应字词处，落点由字级时间戳（主路径）或加权字符估算（兜底）给出；
+    * 任何合成失败 → 记 issue 并放弃这条 beat 的音效（绝不因此丢掉整条配音）。
 
     内联音效**不进入配音音频**：它是时间轴上的独立事件（见
     :class:`core.schemas.InlineSfxOffset`），由 Stage 6 排到时间轴上。
@@ -1981,7 +2221,7 @@ async def _synthesize_beat_with_inline_sfx(
     # 边缘模式：句首 / 句尾音效 —— 整句合成，不拆分
     # ------------------------------------------------------------------
     if edge_kind is not None:
-        seg_path, duration_ms, error = await _synthesize_text_segment(
+        seg_path, duration_ms, error, _word_timings = await _synthesize_text_segment(
             client,
             plain,
             instruction=plan.instruction,
@@ -2012,196 +2252,43 @@ async def _synthesize_beat_with_inline_sfx(
         )
 
     # ------------------------------------------------------------------
-    # 句中模式：切子段 → 各自合成 → 拼接
+    # 句中模式（Patch v4.54）：整句一次合成，音效在人声不停顿处同步叠放
     # ------------------------------------------------------------------
-    text_parts: list[str] = []
-    sfx_groups: list[list[_InlineSfxPart]] = []
-    group_index = -1
-    for part in parts:
-        if part.kind == "text":
-            if not part.text.strip():
-                continue
-            text_parts.append(part.text)
-            group_index += 1
-            sfx_groups.append([])
-        elif part.kind == "sfx":
-            if group_index < 0:
-                # 句首音效（理论上边缘模式已拦下），忽略以免越界。
-                continue
-            sfx_groups[group_index].append(part)
-
-    work_dir = Path(audio_dir) / "_inline_sfx_work" / safe_beat_id(beat.beat_id)
-    try:
-        work_dir.mkdir(parents=True, exist_ok=True)
-        segment_files: list[Path] = []
-        segment_durations: list[int] = []
-        gap_files: list[Path] = []
-        gap_durations: list[int] = []
-        failed = False
-        for index, text in enumerate(text_parts):
-            raw_seg, raw_ms, error = await _synthesize_text_segment(
-                client,
-                text,
-                instruction=plan.instruction,
-                extra=extra,
-                out_path=work_dir / f"seg_{index}.in",
-                ffmpeg_bin=ffmpeg_bin,
-                trim_silence=trim_silence,
-                speed=plan.trim_speed,
-            )
-            if raw_seg is None or raw_ms <= 0:
-                issues.append(
-                    _Issue(beat.beat_id, "inline_sfx", error or "子段合成失败")
-                )
-                failed = True
-                break
-            normalized = work_dir / f"norm_{index}.wav"
-            if not await _normalize_audio_format(raw_seg, normalized, ffmpeg_bin=ffmpeg_bin):
-                issues.append(
-                    _Issue(beat.beat_id, "inline_sfx", f"子段音频格式统一失败：{text[:20]}")
-                )
-                failed = True
-                break
-            segment_files.append(normalized)
-            segment_durations.append(raw_ms)
-
-            if index < len(text_parts) - 1:
-                group = sfx_groups[index] if index < len(sfx_groups) else []
-                gap_ms = 0
-                for item in group:
-                    if item.gap_before_ms:
-                        gap_ms = item.gap_before_ms
-                        break
-                if not gap_ms and group:
-                    gap_ms = group[-1].gap_after_ms
-                if not gap_ms:
-                    gap_ms = INLINE_SFX_DEFAULT_GAP_MS
-                gap_path = work_dir / f"gap_{index}.wav"
-                if not await _make_silence(
-                    gap_path, duration_ms=gap_ms, ffmpeg_bin=ffmpeg_bin
-                ):
-                    issues.append(
-                        _Issue(beat.beat_id, "inline_sfx", "静音间隙生成失败")
-                    )
-                    failed = True
-                    break
-                gap_files.append(gap_path)
-                gap_durations.append(gap_ms)
-
-        if failed:
-            # 回退：剥掉全部标签整句合成，落点按字符比例估算。
-            logger.warning(
-                "[s5_tts] %s：句内音效分段合成失败，回退为整句合成", beat.beat_id
-            )
-            plain_path, plain_ms, error = await _synthesize_text_segment(
-                client,
-                plain,
-                instruction=plan.instruction,
-                extra=extra,
-                out_path=target_path,
-                ffmpeg_bin=ffmpeg_bin,
-                trim_silence=trim_silence,
-                speed=plan.trim_speed,
-            )
-            if plain_path is None or plain_ms <= 0:
-                issues.append(
-                    _Issue(beat.beat_id, "inline_sfx", error or "整句回退合成失败")
-                )
-                return None, issues
-            offsets = _estimate_inline_offsets(parts, plain, plain_ms)
-            return _finalize_inline_sfx_beat(
-                beat,
-                audio_path=plain_path,
-                duration_ms=plain_ms,
-                offsets=offsets,
-                issues=issues,
-                cache_dir=cache_dir,
-                plan=plan,
-                write_cache=write_cache,
-                use_cache=use_cache,
-                cache_records=cache_records,
-                stats_out=stats_out,
-            )
-
-        # 拼接：文字段 + 间隙
-        ordered: list[Path] = []
-        for index, seg in enumerate(segment_files):
-            ordered.append(seg)
-            if index < len(gap_files):
-                ordered.append(gap_files[index])
-        merged = work_dir / "merged.wav"
-        if not await _concat_wav_files(ordered, merged, ffmpeg_bin=ffmpeg_bin):
-            issues.append(_Issue(beat.beat_id, "inline_sfx", "子段拼接失败"))
-            return None, issues
-        loud = work_dir / "loud.wav"
-        if await _apply_inline_sfx_loudness(merged, loud, ffmpeg_bin=ffmpeg_bin):
-            final_audio = loud
-        else:
-            # 归一失败不致命：用未归一的拼接结果（格式已统一）。
-            final_audio = merged
-        try:
-            if target_path.exists():
-                target_path.unlink()
-            final_audio.replace(target_path)
-        except OSError as exc:
-            issues.append(_Issue(beat.beat_id, "inline_sfx", f"写入成品音频失败：{exc}"))
-            return None, issues
-        duration_ms = await _probe_duration_ms(target_path, ffmpeg_bin=ffmpeg_bin)
-        if duration_ms <= 0:
-            issues.append(_Issue(beat.beat_id, "inline_sfx", "无法读取拼接后音频时长"))
-            return None, issues
-
-        # 落点：音效紧跟在第 i 段文字之后 → offset = 前 i+1 段文字真实耗时
-        # + 前 i 段间隙长度（也就是「这段话说完的那一刻」）。
-        offsets: list[InlineSfxOffset] = []
-        elapsed = 0
-        for index, group in enumerate(sfx_groups):
-            base = elapsed + (
-                segment_durations[index] if index < len(segment_durations) else 0
-            )
-            for item in group:
-                offsets.append(
-                    InlineSfxOffset(sfx_key=item.text, offset_ms=max(0, base))
-                )
-            elapsed = base
-            if index < len(gap_durations):
-                elapsed += gap_durations[index]
-
-        return _finalize_inline_sfx_beat(
-            beat,
-            audio_path=target_path,
-            duration_ms=duration_ms,
-            offsets=offsets,
-            issues=issues,
-            cache_dir=cache_dir,
-            plan=plan,
-            write_cache=write_cache,
-            use_cache=use_cache,
-            cache_records=cache_records,
-            stats_out=stats_out,
-        )
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
-
-
-def _estimate_inline_offsets(
-    parts: Sequence[_InlineSfxPart], plain: str, duration_ms: int
-) -> list[InlineSfxOffset]:
-    """子段合成失败时的兜底落点估算（按字符比例）。"""
-    total = max(1, len(plain))
-    consumed = 0
-    offsets: list[InlineSfxOffset] = []
-    for part in parts:
-        if part.kind == "sfx":
-            ratio = min(1.0, consumed / total)
-            offsets.append(
-                InlineSfxOffset(
-                    sfx_key=part.text, offset_ms=max(0, int(duration_ms * ratio))
-                )
-            )
-        else:
-            consumed += len(part.text.strip())
-    return offsets
+    # 旧实现按标签把句子切成多段分别合成、中间硬塞 80ms 静音再拼回，
+    # 人声被切成两截、「恩彗」之后出现生硬断句。新契约：剥掉音效标签后
+    # **整句一次合成**（停顿标签与语气标签留给引擎原生处理），音效只在
+    # 时间轴上对齐落点，不打断人声。
+    supports_subtitles = bool(getattr(client, "supports_subtitles", False))
+    seg_path, duration_ms, error, word_timings = await _synthesize_text_segment(
+        client,
+        plain,
+        instruction=plan.instruction,
+        extra=extra,
+        out_path=target_path,
+        ffmpeg_bin=ffmpeg_bin,
+        trim_silence=trim_silence,
+        speed=plan.trim_speed,
+        subtitle_enable=supports_subtitles,
+    )
+    if seg_path is None or duration_ms <= 0:
+        issues.append(_Issue(beat.beat_id, "inline_sfx", error or "整句合成失败"))
+        return None, issues
+    offsets = align_inline_sfx_offsets(
+        plan.spoken, duration_ms, word_timings=word_timings
+    )
+    return _finalize_inline_sfx_beat(
+        beat,
+        audio_path=seg_path,
+        duration_ms=duration_ms,
+        offsets=offsets,
+        issues=issues,
+        cache_dir=cache_dir,
+        plan=plan,
+        write_cache=write_cache,
+        use_cache=use_cache,
+        cache_records=cache_records,
+        stats_out=stats_out,
+    )
 
 
 def _finalize_inline_sfx_beat(

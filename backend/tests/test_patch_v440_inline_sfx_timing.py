@@ -277,8 +277,11 @@ def test_end_inline_sfx_offset_sits_before_the_tail() -> None:
 
 
 @requires_ffmpeg
-def test_mid_inline_sfx_splits_and_computes_exact_offset() -> None:
-    """句中音效：切成两段分别合成，落点 = 前一段的真实耗时。"""
+def test_mid_inline_sfx_synthesizes_whole_sentence_once() -> None:
+    """句中音效（Patch v4.54）：整句只合成一次，不再切两段 + 塞 80ms 静音。
+
+    新契约：音效只作为时间轴上的独立事件叠放，人声连续不断。
+    """
     client = _FakeClient()
     beat = _beat(
         "b1",
@@ -288,16 +291,17 @@ def test_mid_inline_sfx_splits_and_computes_exact_offset() -> None:
     meta, issues = asyncio.run(_synth(client, beat, Path("/tmp/v440_test_mid")))
     assert issues == []
     assert meta is not None
-    # 两段文字 → 两次合成，且送进引擎的文本里绝不能有标签。
-    assert len(client.calls) == 2
-    for call in client.calls:
-        assert "[sfx:" not in call
-    # 第一段 "他" → 0.5 + 0.1 = 0.6s = 600ms。
+    # 整句一次合成，且送进引擎的文本里绝不能有标签。
+    assert len(client.calls) == 1, "句中音效不该把整句拆开"
+    assert "[sfx:" not in client.calls[0]
+    assert client.calls[0] == "他一拳挥出，鲜血飞溅。"
+    # 落点按加权字符估算，落在「他」之后、整句结束之前。
     offset = meta.inline_sfx[0].offset_ms
     assert meta.inline_sfx[0].sfx_key == "slap"
-    assert 520 <= offset <= 680, f"落点应≈第一段真实耗时 600ms，实际 {offset}"
-    # 总时长 = 第一段 600ms + 默认间隙 80ms + 第二段 1500ms。
-    assert 2100 <= meta.duration_ms <= 2260
+    assert 0 <= offset <= 400, f"落点应贴近前缀「他」之后，实际 {offset}"
+    # 总时长 = 整句一次性合成（0.5 + 0.1 * 11 ≈ 1.5s），
+    # **不含**旧实现那 80ms 人工静音间隙。
+    assert 1350 <= meta.duration_ms <= 1650, f"实际 {meta.duration_ms}"
 
 
 @requires_ffmpeg
