@@ -168,6 +168,11 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
     setResolvedIds([...(draft.resolved_thread_ids ?? [])]);
     setForceConfirmOpen(false);
     setAuditFromError(null);
+    // Patch v4.57.1：已确认且体检无错 → 默认折叠；待确认或体检有错 → 默认展开。
+    setCollapsed(
+      next.memory_status === 'confirmed' &&
+        (next.memory_audit?.error_count ?? 0) === 0
+    );
   }, []);
 
   const load = useCallback(async () => {
@@ -236,9 +241,20 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
         if (action === 'save') {
           const resp = await saveEpisodeMemoryDraft(episodeId, payload);
           setData((prev) =>
-            prev ? { ...prev, draft: resp.draft, memory_audit: resp.memory_audit } : prev,
+            prev
+              ? {
+                  ...prev,
+                  // Patch v4.57.1：暂存后草稿状态可能从 confirmed 退回 pending
+                  // （已确认的草稿被改动即需重新确认），徽标要跟着走。
+                  memory_status: resp.draft.status,
+                  draft: resp.draft,
+                  memory_audit: resp.memory_audit,
+                }
+              : prev,
           );
           setNotice('草稿已暂存，体检已按最新编辑重算');
+          // 同步刷新目录页的记忆徽标。
+          onCommitted?.();
           return;
         }
         // confirm

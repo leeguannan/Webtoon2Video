@@ -2312,6 +2312,13 @@ export default function App() {
                 setActiveEpisodeId(epId);
                 setNavView('studio');
               }}
+              onSaveDigests={(digests) => {
+                void saveMemory(
+                  activeSeries.series_id,
+                  { episodes_index: digests, sync_snapshots: true },
+                  '已更新分集详摘并同步快照'
+                );
+              }}
             />
           )}
 

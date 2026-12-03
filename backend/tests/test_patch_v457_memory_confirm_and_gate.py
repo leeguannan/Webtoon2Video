@@ -639,6 +639,30 @@ class TestMemoryConfirmAPI:
         resp = client.post(f"/api/episodes/{series_id}_ep_002/memory/confirm", json={})
         assert resp.status_code == 404
 
+    def test_confirm_preserves_existing_tts_text(
+        self, api_workspace: tuple[TestClient, JobRunner, AppConfig, str, Path]
+    ) -> None:
+        """Patch v4.57.1：确认入库不得清空已有 ``beat.tts_text``。
+
+        Stage 5 之后 ``tts_text`` 承载人工锁定的送音文本（音效标签 / 多音字 /
+        AI 校正）；确认入库时若清空，这些改动会静默丢失，重跑 S5 也会退回字幕原句。
+        """
+        client, _, _, series_id, series_dir = api_workspace
+        episode_id, script_dir = _seed_episode_script(series_dir, series_id, 1)
+        script = load_model(NarrationScript, script_dir / "script.json")
+        locked = "夜色笼罩整条街道。[sfx:slap]"
+        script.beats[0].tts_text = locked
+        save_model(script, script_dir / "script.json")
+
+        resp = client.post(f"/api/episodes/{episode_id}/memory/confirm", json={})
+        assert resp.status_code == 200, resp.text
+
+        persisted = load_model(NarrationScript, script_dir / "script.json")
+        # 锁定的送音文本原样保留。
+        assert persisted.beats[0].tts_text == locked
+        # 没写过的句子也不被凭空补写。
+        assert persisted.beats[1].tts_text is None
+
 
 # ---------------------------------------------------------------------------
 # 5. 跨话推进闸门

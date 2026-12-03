@@ -3928,8 +3928,9 @@ def create_app(
             existing_characters=manager.bible.characters,
             vision=vision,
         )
-        for beat in script.beats:
-            beat.tts_text = None
+        # Patch v4.57.1：原样保留已有 beat.tts_text。Stage 5 之后 tts_text 承载
+        # 人工锁定的送音文本（音效标签 / 多音字 / AI 校正），「重新归纳」若清空，
+        # 这些改动会静默丢失，重跑 S5 也会退回字幕原句。
         audit_report = audit_episode_memory(script, base_bible=base, vision=vision)
 
         save_model(script, script_path)
@@ -4169,8 +4170,9 @@ def create_app(
             existing, payload, episode_no=episode_no
         )
         merged_script = apply_draft_to_script(script, draft)
-        for beat in merged_script.beats:
-            beat.tts_text = None
+        # Patch v4.57.1：确认入库时**原样保留**已有 beat.tts_text。
+        # Stage 5 之后 tts_text 承载人工锁定的送音文本（音效标签 / 多音字 / AI 校正），
+        # 清空会让这些改动在确认入库时静默丢失，重跑 S5 也会退回字幕原句。
         audit_report = audit_episode_memory(
             merged_script, base_bible=base, vision=vision
         )

@@ -813,6 +813,11 @@ class TestModuleBRefreshAPI:
     ) -> None:
         client, series_id, series_dir = api_workspace
         episode_id, script_dir = self._seed_script(series_dir, series_id)
+        # Patch v4.57.1：预置一条已锁定的送音文本，「重新归纳」不得清空。
+        locked_tts = "夜色笼罩街道。[sfx:slap]"
+        seeded = load_model(NarrationScript, script_dir / "script.json")
+        seeded.beats[0].tts_text = locked_tts
+        save_model(seeded, script_dir / "script.json")
 
         resp = client.post(
             f"/api/episodes/{episode_id}/memory/refresh",
@@ -828,15 +833,43 @@ class TestModuleBRefreshAPI:
         assert en_hui["aliases"] == ["小彗"] and en_hui["gender"] == "female"
         assert data["memory_audit"]["episode_no"] == 1
 
-        # 三件套落盘，tts_text 收口为 None。
+        # 三件套落盘；Patch v4.57.1：tts_text 原样保留，不被「重新归纳」清空。
         on_disk = load_model(NarrationScript, script_dir / "script.json")
         assert "崔太守" in on_disk.episode_digest.characters_present
-        assert all(beat.tts_text is None for beat in on_disk.beats)
+        assert on_disk.beats[0].tts_text == locked_tts
+        assert all(beat.tts_text is None for beat in on_disk.beats[1:])
         assert (script_dir / "script_readable.md").is_file()
         assert (script_dir / "memory_audit.json").is_file()
         # apply_to_bible=True：live 记忆体建档新角色。
         live = load_model(StoryBibleV2, series_dir / "story_bible.json")
         assert {c.name for c in live.characters} >= {"恩彗", "崔太守"}
+
+    def test_refresh_preserves_existing_tts_text(
+        self, api_workspace: tuple[TestClient, str, Path]
+    ) -> None:
+        """Patch v4.57.1：「重新归纳」不得清空 Stage 5 之后人工锁定的送音文本。
+
+        ``tts_text`` 承载音效标签 / 多音字 / AI 校正结果；一旦被清空，
+        重跑 S5 会退回字幕原句，人工调整静默丢失。
+        """
+        client, series_id, series_dir = api_workspace
+        episode_id, script_dir = self._seed_script(series_dir, series_id)
+        locked = "这件事我必须查清楚。[sfx:slap]"
+        seeded = load_model(NarrationScript, script_dir / "script.json")
+        seeded.beats[2].tts_text = locked
+        save_model(seeded, script_dir / "script.json")
+
+        resp = client.post(
+            f"/api/episodes/{episode_id}/memory/refresh",
+            json={"use_llm": False, "apply_to_bible": True},
+        )
+        assert resp.status_code == 200, resp.text
+
+        on_disk = load_model(NarrationScript, script_dir / "script.json")
+        # 锁定的送音文本原样保留。
+        assert on_disk.beats[2].tts_text == locked
+        # 没写过的句子也不被凭空补写。
+        assert all(beat.tts_text is None for beat in on_disk.beats[:2])
 
     def test_refresh_unknown_episode_404(
         self, api_workspace: tuple[TestClient, str, Path]

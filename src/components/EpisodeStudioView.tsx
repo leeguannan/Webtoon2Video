@@ -6016,12 +6016,17 @@ export const EpisodeStudioView: React.FC<EpisodeStudioViewProps> = ({
   }
   return (
     <div className="space-y-6">
-      {/* Patch v4.57：单话记忆确认卡（S4 出稿先 pending，人工确认才入库）。 */}
-      <MemoryConfirmCard
-        episodeId={episode.episode_id}
-        onCommitted={onMemoryCommitted}
-        onNavigateNext={onNavigateEpisode}
-      />
+      {/* Patch v4.57：单话记忆确认卡（S4 出稿先 pending，人工确认才入库）。
+          Patch v4.57.1：未出 S4 剧本的话次不挂卡——既不请求也不显示空红框。 */}
+      {episode.beats.length > 0 ||
+      episode.memory_status === 'pending' ||
+      episode.memory_status === 'confirmed' ? (
+        <MemoryConfirmCard
+          episodeId={episode.episode_id}
+          onCommitted={onMemoryCommitted}
+          onNavigateNext={onNavigateEpisode}
+        />
+      ) : null}
       {/* 8-Step Interactive Pipeline Stepper */}
       <section className="bg-white border border-slate-200 rounded-xl p-5">
         <div

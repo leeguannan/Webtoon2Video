@@ -13,6 +13,7 @@ import {
 import type {
   CharacterProfile,
   CharacterSaveOptions,
+  EpisodeDigest,
   PlotThread,
   SeriesItem,
 } from '../types/studio';
@@ -43,6 +44,12 @@ interface MemoryViewProps {
   onBackfillCharacters: (seriesId: string) => void;
   /** Patch v4.57：待确认队列里点「去确认」跳到该话审核台的记忆确认卡。 */
   onOpenEpisode?: (episodeId: string) => void;
+  /**
+   * Patch v4.57.1：内联修订 Layer 2 分集详摘（钩子 / 梗概 / 出场名单 / 关键词）。
+   *
+   * 保存时由上层写回 ``story_bible.episodes_index`` 并按话快照同步。
+   */
+  onSaveDigests?: (digests: EpisodeDigest[]) => void;
 }
 
 type Gender = 'male' | 'female' | 'unknown';
@@ -97,6 +104,14 @@ function splitAliases(raw: string): string[] {
     .filter(Boolean);
 }
 
+/** Patch v4.57.1：分集详摘的内联编辑草稿。 */
+interface DigestDraft {
+  oneLineHook: string;
+  summary: string;
+  present: string;
+  keywords: string;
+}
+
 export const MemoryView: React.FC<MemoryViewProps> = ({
   series,
   onAddCharacter,
@@ -106,8 +121,45 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
   onUpdateStyle,
   onBackfillCharacters,
   onOpenEpisode,
+  onSaveDigests,
 }) => {
   const { story_bible } = series;
+
+  /** Patch v4.57.1：正在内联编辑的分集详摘（按话次定位）。 */
+  const [editingDigestNo, setEditingDigestNo] = useState<number | null>(null);
+  const [digestDraft, setDigestDraft] = useState<DigestDraft | null>(null);
+
+  const startDigestEdit = (d: EpisodeDigest) => {
+    setEditingDigestNo(d.episode_no);
+    setDigestDraft({
+      oneLineHook: d.one_line_hook,
+      summary: d.summary,
+      present: d.characters_present.join('、'),
+      keywords: d.keywords.join('、'),
+    });
+  };
+
+  const cancelDigestEdit = () => {
+    setEditingDigestNo(null);
+    setDigestDraft(null);
+  };
+
+  const saveDigestEdit = () => {
+    if (!digestDraft || editingDigestNo == null) return;
+    const nextDigests = story_bible.recent_digests.map((d) =>
+      d.episode_no === editingDigestNo
+        ? {
+            ...d,
+            one_line_hook: digestDraft.oneLineHook.trim(),
+            summary: digestDraft.summary.trim(),
+            characters_present: splitAliases(digestDraft.present),
+            keywords: splitAliases(digestDraft.keywords),
+          }
+        : d
+    );
+    onSaveDigests?.(nextDigests);
+    cancelDigestEdit();
+  };
 
   /** Patch v4.57：待人工确认（或被闸门拦截）的话次队列，按话次升序。 */
   const pendingEpisodes = useMemo(
@@ -901,19 +953,102 @@ export const MemoryView: React.FC<MemoryViewProps> = ({
             <div className="text-xs font-medium text-slate-500">
               近话高保真摘要与关键词索引（Recent Digests · 按需召回）
             </div>
-            {story_bible.recent_digests.map((d) => (
-              <div key={d.episode_no} className="p-3 border border-slate-200 rounded-lg text-xs space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono-tabular font-semibold text-slate-900">
-                    EP.{String(d.episode_no).padStart(3, '0')} · {d.one_line_hook}
-                  </span>
+            {story_bible.recent_digests.map((d) => {
+              const editing = editingDigestNo === d.episode_no && digestDraft !== null;
+              return (
+                <div key={d.episode_no} className="p-3 border border-slate-200 rounded-lg text-xs space-y-1">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-mono-tabular font-semibold text-slate-900">
+                      EP.{String(d.episode_no).padStart(3, '0')} · {d.one_line_hook}
+                    </span>
+                    {/* Patch v4.57.1：详摘内联修订入口。 */}
+                    {!editing && onSaveDigests ? (
+                      <button
+                        type="button"
+                        onClick={() => startDigestEdit(d)}
+                        aria-label={`编辑第 ${d.episode_no} 话详摘`}
+                        className="inline-flex items-center gap-1 shrink-0 rounded-md border border-slate-200 px-2 py-0.5 text-[11px] text-slate-500 hover:border-blue-300 hover:text-blue-600 transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        编辑
+                      </button>
+                    ) : null}
+                  </div>
+                  {editing ? (
+                    <div className="space-y-2 pt-1">
+                      <label className="block">
+                        <span className="text-[11px] text-slate-500">一句话钩子</span>
+                        <input
+                          value={digestDraft.oneLineHook}
+                          onChange={(e) =>
+                            setDigestDraft({ ...digestDraft, oneLineHook: e.target.value })
+                          }
+                          className="mt-1 w-full rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-800 focus:border-blue-400 focus:outline-none"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-[11px] text-slate-500">本话梗概</span>
+                        <textarea
+                          value={digestDraft.summary}
+                          rows={3}
+                          onChange={(e) =>
+                            setDigestDraft({ ...digestDraft, summary: e.target.value })
+                          }
+                          className="mt-1 w-full rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-800 focus:border-blue-400 focus:outline-none resize-y"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-[11px] text-slate-500">
+                          出场角色（顿号 / 逗号分隔）
+                        </span>
+                        <input
+                          value={digestDraft.present}
+                          onChange={(e) =>
+                            setDigestDraft({ ...digestDraft, present: e.target.value })
+                          }
+                          className="mt-1 w-full rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-800 focus:border-blue-400 focus:outline-none"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="text-[11px] text-slate-500">
+                          关键词（顿号 / 逗号分隔）
+                        </span>
+                        <input
+                          value={digestDraft.keywords}
+                          onChange={(e) =>
+                            setDigestDraft({ ...digestDraft, keywords: e.target.value })
+                          }
+                          className="mt-1 w-full rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-800 focus:border-blue-400 focus:outline-none"
+                        />
+                      </label>
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={saveDigestEdit}
+                          className="rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700 transition-colors cursor-pointer"
+                        >
+                          保存并同步快照
+                        </button>
+                        <button
+                          type="button"
+                          onClick={cancelDigestEdit}
+                          className="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] text-slate-500 hover:border-slate-300 transition-colors cursor-pointer"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="text-slate-600">{d.summary}</p>
+                      <div className="text-[11px] text-slate-400 font-mono-tabular">
+                        出场：{d.characters_present.join(' / ')} · 关键词：{d.keywords.join(', ')}
+                      </div>
+                    </>
+                  )}
                 </div>
-                <p className="text-slate-600">{d.summary}</p>
-                <div className="text-[11px] text-slate-400 font-mono-tabular">
-                  出场：{d.characters_present.join(' / ')} · 关键词：{d.keywords.join(', ')}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </section>
