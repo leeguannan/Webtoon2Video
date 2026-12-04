@@ -503,12 +503,57 @@ def test_preset_builtin40_matches_internal_catalog() -> None:
 
 def test_preset_extra_has_catalogue_and_labels() -> None:
     specs = gen.build_preset("extra")
-    assert 15 <= len(specs) <= 20
+    # Patch v4.62：44 条（14 条既有 + 30 条漫剧高频扩充）
+    assert len(specs) == 44
     for spec in specs:
         assert spec.label
         assert spec.group in {"动作", "环境", "转场", "道具"}
         assert spec.category
         assert spec.envelope_profile in {"transient", "transition", "loop_cue"}
+
+
+def test_v462_expansion_keys_present() -> None:
+    """Patch v4.62 扩充的 30 条漫剧高频音效已进 extra 预置。"""
+    extra = {spec.key for spec in gen.build_preset("extra")}
+    expanded = {
+        "rain_heavy", "dog_bark", "cat_meow", "crow_caw", "cicada_summer", "bird_chirp",
+        "police_siren", "fire_alarm", "ambulance_siren", "explosion", "electric_spark",
+        "body_fall", "bone_crack", "running_steps", "bow_release", "magic_cast",
+        "shield_block", "car_engine", "subway_pass", "plate_break", "pour_liquid",
+        "lighter_click", "coins_drop", "knife_drop", "camera_record", "zipper_pull",
+        "wood_gavel", "wrong_buzzer", "bell_temple", "whistle_sharp",
+    }
+    assert len(expanded) == 30
+    assert expanded <= extra
+    # 新增条目一律不设 loop=True（循环语义由 envelope_profile=loop_cue 表达）
+    for spec in gen.build_preset("extra"):
+        if spec.key in expanded:
+            assert spec.loop is False, f"{spec.key} 不应设 loop=True"
+
+
+def test_v462_duplicate_custom_sfx_removed() -> None:
+    """与内置撞车的 2 条自定义音效已从词典移除。"""
+    extra = {spec.key for spec in gen.build_preset("extra")}
+    assert "glass_clink" not in extra  # 与内置 cup_clink 重复
+    assert "camera_flash" not in extra  # 与内置 camera_shutter 重复
+    assert "glass_clink" not in gen.SPECS
+    assert "camera_flash" not in gen.SPECS
+
+
+def test_v462_upgraded_builtin_specs() -> None:
+    """4 条老 Freesound CC0 音效已换成 ElevenLabs 新 prompt 与参数。"""
+    cases = {
+        "car_horn": ("loop_cue", 2.0, 0.50),
+        "door_open": ("transition", 1.3, 0.50),
+        "glass_shatter": ("transient", 1.2, 0.60),
+        "sword_clash": ("transient", 1.1, 0.60),
+    }
+    for key, (envelope, duration, influence) in cases.items():
+        spec = gen.SPECS[key]
+        assert spec.envelope_profile == envelope
+        assert spec.duration_seconds == duration
+        assert spec.prompt_influence == influence
+        assert spec.loop is False
 
 
 def test_retired_custom_sfx_removed_from_dictionary() -> None:

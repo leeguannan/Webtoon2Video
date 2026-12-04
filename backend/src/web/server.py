@@ -112,6 +112,7 @@ from core.normalize import (
     get_effective_sfx_catalog,
     is_valid_sfx_key,
     load_custom_sfx_config,
+    load_elevenlabs_pack_manifest,
     save_custom_sfx_config,
     to_simplified_chinese,
 )
@@ -1513,6 +1514,10 @@ SFX_UPLOAD_MAX_BYTES = 30 * 1024 * 1024
 #: Patch v4.42：CC0 采编工具写的溯源清单（文件名固定）。
 SFX_SOURCES_FILENAME = "SOURCES_CC0.json"
 
+#: Patch v4.63：ElevenLabs 生成音效的溯源清单（与 CC0 清单并列）。
+#: 命中的键在曲库里要显示成 ``elevenlabs`` 来源，而不是误报 ``freesound_cc0``。
+SFX_SOURCES_ELEVENLABS_FILENAME = "SOURCES_ELEVENLABS.json"
+
 #: Patch v4.43：全局音效资源库的请求体。
 #: Patch v4.43：音效上传体积上限（单个音效文件本来都很小，给 30MB 余量）。
 SFX_UPLOAD_MAX_BYTES = 30 * 1024 * 1024
@@ -1535,13 +1540,16 @@ _SFX_DURATION_CACHE: dict[tuple[str, float, int], int] = {}
 _SFX_HEALTH_CACHE: dict[tuple[str, float, int], dict[str, Any]] = {}
 
 
-def _sfx_sources_index() -> dict[str, dict[str, Any]]:
-    """读取 CC0 采编工具写的溯源清单 ``<assets>/sfx/SOURCES_CC0.json``。
+def _sfx_sources_index(filename: str = SFX_SOURCES_FILENAME) -> dict[str, dict[str, Any]]:
+    """读取音效溯源清单（默认 ``<assets>/sfx/SOURCES_CC0.json``）。
+
+    Patch v4.63：改为接受文件名，ElevenLabs 清单
+    （``SOURCES_ELEVENLABS.json``）复用同一套容错解析。
 
     文件缺失 / 不是合法 JSON / 结构不是字典 —— 一律回退成空字典，
     **绝不抛异常**：溯源信息只是锦上添花，不能让它把整个曲库接口打挂。
     """
-    path = assets_root() / s7_renderer.SFX_DIR_NAME / SFX_SOURCES_FILENAME
+    path = assets_root() / s7_renderer.SFX_DIR_NAME / filename
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1553,6 +1561,11 @@ def _sfx_sources_index() -> dict[str, dict[str, Any]]:
         for key, value in raw.items()
         if isinstance(value, dict)
     }
+
+
+def _sfx_elevenlabs_sources_index() -> dict[str, dict[str, Any]]:
+    """ElevenLabs 生成音效的溯源清单（Patch v4.63）。"""
+    return _sfx_sources_index(SFX_SOURCES_ELEVENLABS_FILENAME)
 
 
 def _sfx_duration_ms(path: Path | None) -> int | None:
@@ -1611,6 +1624,20 @@ def _sfx_custom_audio_dir() -> Path:
 def _sfx_custom_audio_path(sfx_key: str) -> Path | None:
     """用户上传的音频文件（``sfx/custom/<key>.<ext>``）；没有则返回 ``None``。"""
     return s7_renderer.resolve_audio_asset(_sfx_custom_audio_dir(), sfx_key)
+
+
+def _sfx_pack_audio_dir() -> Path:
+    """官方扩展音包目录（``<assets>/sfx/pack_elevenlabs/``，Patch v4.63）。"""
+    return (
+        s7_renderer.assets_root()
+        / s7_renderer.SFX_DIR_NAME
+        / s7_renderer.SFX_PACK_AUDIO_DIRNAME
+    )
+
+
+def _sfx_pack_audio_path(sfx_key: str) -> Path | None:
+    """官方扩展音包里的音频文件；没有则返回 ``None``。"""
+    return s7_renderer.resolve_audio_asset(_sfx_pack_audio_dir(), sfx_key)
 
 
 def _remove_sfx_custom_audio(sfx_key: str) -> list[str]:
@@ -1754,9 +1781,16 @@ def _sfx_library_payload() -> dict[str, Any]:
     Patch v4.43 追加：is_builtin（是否内置条目）/ has_custom_audio
     （是否被用户上传的音频覆盖）/ source_type 新增 ``custom_upload``；
     顶层追加 hidden_builtin_keys（被停用的内置音效）与 custom_keys。
+
+    Patch v4.63 追加：source_type 新增 ``elevenlabs``（官方扩展音包或
+    ``SOURCES_ELEVENLABS.json`` 命中且盘面有音频 —— 内置键被 ElevenLabs
+    覆写后不再误报 ``freesound_cc0``）；顶层追加 pack_keys。
     """
     sources = _sfx_sources_index()
+    elevenlabs_sources = _sfx_elevenlabs_sources_index()
     config = load_custom_sfx_config()
+    pack = load_elevenlabs_pack_manifest()
+    pack_keys = {item["key"] for item in pack["items"]}
     builtin_keys = {entry["key"] for entry in SFX_CUE_CATALOG}
     custom_keys = {entry["key"] for entry in config["custom"]}
     items: list[dict[str, Any]] = []
@@ -1764,11 +1798,13 @@ def _sfx_library_payload() -> dict[str, Any]:
         key = entry["key"]
         fallback_key = entry.get("fallback_key") or ""
         custom_asset = _sfx_custom_audio_path(key)
+        pack_asset = _sfx_pack_audio_path(key)
         resolved = custom_asset or s7_renderer.resolve_sfx_asset(key)
         resolved_name = resolved.name if resolved is not None else ""
         health = _sfx_health_report(resolved)
 
         source = sources.get(key)
+        elevenlabs_source = elevenlabs_sources.get(key)
         duration_ms = _sfx_duration_ms(resolved)
         if duration_ms is None and source is not None:
             try:
@@ -1791,6 +1827,11 @@ def _sfx_library_payload() -> dict[str, Any]:
 
         if custom_asset is not None:
             source_type = "custom_upload"
+        elif (key in pack_keys or elevenlabs_source is not None) and resolved is not None:
+            # Patch v4.63：官方扩展音包 / ElevenLabs 覆写内置素材 —— 溯源以
+            # ElevenLabs 为准，CC0 明细置空（避免与已清理的 CC0 清单打架）。
+            source_type = "elevenlabs"
+            cc0_source = None
         elif key in custom_keys:
             # 已登记但还没上传音频的自定义条目。
             source_type = "custom"
@@ -1812,8 +1853,25 @@ def _sfx_library_payload() -> dict[str, Any]:
                 "duration_ms": duration_ms,
                 "source_type": source_type,
                 "cc0_source": cc0_source,
+                # Patch v4.63：ElevenLabs 生成参数（前端暂不展示，保留给溯源用）。
+                "elevenlabs_source": (
+                    {
+                        "dest": str(elevenlabs_source.get("dest") or ""),
+                        "model_id": str(elevenlabs_source.get("model_id") or ""),
+                        "prompt": str(elevenlabs_source.get("prompt") or ""),
+                        "prompt_influence": elevenlabs_source.get("prompt_influence"),
+                        "duration_seconds": elevenlabs_source.get("duration_seconds"),
+                        "loop": bool(elevenlabs_source.get("loop")),
+                        "generated_at": str(elevenlabs_source.get("generated_at") or ""),
+                    }
+                    if elevenlabs_source is not None
+                    else None
+                ),
                 # Patch v4.43：内置 / 自定义归属与「是否被用户音频覆盖」。
-                "is_builtin": key in builtin_keys,
+                # Patch v4.63：官方扩展音包也归为内置官方素材。
+                "is_builtin": key in builtin_keys or key in pack_keys,
+                "in_pack": key in pack_keys,
+                "pack_audio": pack_asset.name if pack_asset is not None else "",
                 "has_custom_audio": custom_asset is not None,
                 # Patch v4.46：包络档位 + 体检指标（前端据此标「偏长 / 音量偏低」）。
                 "envelope_profile": entry.get("envelope_profile")
@@ -1824,14 +1882,22 @@ def _sfx_library_payload() -> dict[str, Any]:
                 "warnings": list((health or {}).get("warnings") or []),
             }
         )
+    # Patch v4.63：生效隐藏集 = 扩展包 default_hidden ∪ 本机 hidden − 显式还原。
+    default_hidden = set(pack["default_hidden"])
+    effective_hidden = (default_hidden | set(config["hidden"])) - set(
+        config["unhidden"]
+    )
     return {
         "items": items,
         "aliases": dict(SFX_CUE_ALIASES),
         "allowed_suffixes": list(SFX_ALLOWED_SUFFIXES),
-        "hidden_builtin_keys": [
-            key for key in config["hidden"] if key in builtin_keys
-        ],
+        "hidden_builtin_keys": sorted(
+            key for key in effective_hidden if key in builtin_keys
+        ),
         "custom_keys": sorted(custom_keys),
+        "pack_keys": sorted(pack_keys),
+        "pack_default_hidden": sorted(default_hidden),
+        "unhidden_keys": sorted(config["unhidden"]),
     }
 
 

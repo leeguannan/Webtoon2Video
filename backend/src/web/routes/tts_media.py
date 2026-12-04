@@ -51,6 +51,7 @@ from web.server import (  # noqa: F401  门面：复用 server.py 的模块级�
     is_known_envelope_profile,
     is_valid_sfx_key,
     load_custom_sfx_config,
+    load_elevenlabs_pack_manifest,
     load_model,
     load_series_config,
     merge_pronunciation_overrides,
@@ -684,6 +685,9 @@ def delete_sfx_asset(
     key = Path(str(sfx_key or "")).name.strip().lower()
     config = load_custom_sfx_config()
     builtin_keys = {entry["key"] for entry in SFX_CUE_CATALOG}
+    # Patch v4.63：官方扩展音包（pack_elevenlabs）是产品内置资产，与内置 40 条
+    # 一样「不能直接删、但可以停用 / 还原」。
+    pack_keys = {item["key"] for item in load_elevenlabs_pack_manifest()["items"]}
     is_custom = any(item["key"] == key for item in config["custom"])
 
     if mode == "restore_audio":
@@ -699,17 +703,19 @@ def delete_sfx_asset(
         }
 
     if mode == "disable":
-        if key not in builtin_keys and not is_custom:
+        if key not in builtin_keys and key not in pack_keys and not is_custom:
             raise HTTPException(status_code=404, detail=f"音效不存在：{key}")
         hidden = list(config["hidden"])
         if key not in hidden:
             hidden.append(key)
         config["hidden"] = hidden
+        # Patch v4.63：停用要压过扩展包的 default_hidden 还原记录。
+        config["unhidden"] = [item for item in config["unhidden"] if item != key]
         save_custom_sfx_config(config)
         return {**_sfx_library_payload(), "message": f"已停用音效：{key}"}
 
     if not is_custom:
-        if key in builtin_keys:
+        if key in builtin_keys or key in pack_keys:
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -731,9 +737,17 @@ def restore_sfx_asset(request: Request, sfx_key: str) -> dict[str, Any]:
     """把已停用的内置音效重新启用（Patch v4.43）。"""
     key = Path(str(sfx_key or "")).name.strip().lower()
     config = load_custom_sfx_config()
-    if key not in config["hidden"]:
+    # Patch v4.63：扩展包的 default_hidden 随仓库生效，本机无法直接删掉它；
+    # 用户点「还原启用」时把键记进 unhidden，靠它压过默认停用。
+    default_hidden = set(load_elevenlabs_pack_manifest()["default_hidden"])
+    if key in config["hidden"]:
+        config["hidden"] = [item for item in config["hidden"] if item != key]
+    elif key in default_hidden and key not in config["unhidden"]:
+        config["unhidden"] = [*config["unhidden"], key]
+    elif key in default_hidden:
+        raise HTTPException(status_code=404, detail=f"音效已处于启用状态：{key}")
+    else:
         raise HTTPException(status_code=404, detail=f"音效没有被停用：{key}")
-    config["hidden"] = [item for item in config["hidden"] if item != key]
     save_custom_sfx_config(config)
     return {**_sfx_library_payload(), "message": f"已恢复音效：{key}"}
 

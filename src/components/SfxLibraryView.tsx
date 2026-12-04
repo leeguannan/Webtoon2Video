@@ -42,6 +42,7 @@ const SOURCE_LABELS: Record<string, string> = {
   builtin_cc0: '仓库内置 CC0',
   custom_upload: '用户上传',
   custom: '自定义（未上传音频）',
+  elevenlabs: 'ElevenLabs 合成',
 };
 
 /**

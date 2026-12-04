@@ -1,0 +1,365 @@
+{
+  "default_hidden": [
+    "gasp",
+    "record_scratch",
+    "sword_draw",
+    "page_turn",
+    "boom_hit"
+  ],
+  "items": [
+    {
+      "category": "门",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "knock_door",
+      "label": "敲门"
+    },
+    {
+      "category": "交通",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "道具",
+      "key": "car_brake",
+      "label": "汽车刹车"
+    },
+    {
+      "category": "爆炸",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "gunshot",
+      "label": "枪声"
+    },
+    {
+      "category": "击打",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "knife_slash",
+      "label": "刀刃划过"
+    },
+    {
+      "category": "水",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "water_splash",
+      "label": "水花飞溅"
+    },
+    {
+      "category": "火",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "fire_ignite",
+      "label": "火苗燃起"
+    },
+    {
+      "category": "通讯",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "道具",
+      "key": "elevator_ding",
+      "label": "电梯到站"
+    },
+    {
+      "category": "家具",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "chair_scrape",
+      "label": "挪动椅子"
+    },
+    {
+      "category": "铃",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "转场",
+      "key": "school_bell",
+      "label": "校园铃声"
+    },
+    {
+      "category": "器械",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "hospital_beep",
+      "label": "监护仪滴声"
+    },
+    {
+      "category": "金属",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "metal_chain",
+      "label": "铁链拖动"
+    },
+    {
+      "category": "人群",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "crowd_murmur",
+      "label": "人群低语"
+    },
+    {
+      "category": "纸页",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "paper_crumple",
+      "label": "揉皱纸张"
+    },
+    {
+      "category": "门",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "door_creak",
+      "label": "门轴吱呀"
+    },
+    {
+      "category": "天气",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "rain_heavy",
+      "label": "室外暴雨"
+    },
+    {
+      "category": "动物",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "dog_bark",
+      "label": "犬吠"
+    },
+    {
+      "category": "动物",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "cat_meow",
+      "label": "猫叫"
+    },
+    {
+      "category": "动物",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "转场",
+      "key": "crow_caw",
+      "label": "乌鸦叫"
+    },
+    {
+      "category": "动物",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "cicada_summer",
+      "label": "夏夜蝉鸣"
+    },
+    {
+      "category": "动物",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "bird_chirp",
+      "label": "清晨鸟鸣"
+    },
+    {
+      "category": "警报",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "转场",
+      "key": "police_siren",
+      "label": "警笛"
+    },
+    {
+      "category": "警报",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "fire_alarm",
+      "label": "火警铃"
+    },
+    {
+      "category": "警报",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "转场",
+      "key": "ambulance_siren",
+      "label": "救护车笛"
+    },
+    {
+      "category": "爆炸",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "explosion",
+      "label": "剧烈爆炸"
+    },
+    {
+      "category": "电",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "electric_spark",
+      "label": "电流短路"
+    },
+    {
+      "category": "脚步",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "running_steps",
+      "label": "急促奔跑"
+    },
+    {
+      "category": "奇幻",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "转场",
+      "key": "magic_cast",
+      "label": "法术施放"
+    },
+    {
+      "category": "击打",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "shield_block",
+      "label": "重击格挡"
+    },
+    {
+      "category": "交通",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "道具",
+      "key": "car_engine",
+      "label": "汽车发动"
+    },
+    {
+      "category": "交通",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "环境",
+      "key": "subway_pass",
+      "label": "地铁进站"
+    },
+    {
+      "category": "碎裂",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "plate_break",
+      "label": "碗碟摔碎"
+    },
+    {
+      "category": "液体",
+      "envelope_profile": "transition",
+      "fallback_key": "",
+      "group": "道具",
+      "key": "pour_liquid",
+      "label": "倒水倒酒"
+    },
+    {
+      "category": "金属",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "道具",
+      "key": "coins_drop",
+      "label": "硬币散落"
+    },
+    {
+      "category": "金属",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "knife_drop",
+      "label": "器物落地"
+    },
+    {
+      "category": "通讯",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "道具",
+      "key": "camera_record",
+      "label": "录像提示"
+    },
+    {
+      "category": "服饰",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "zipper_pull",
+      "label": "拉链拉开"
+    },
+    {
+      "category": "敲击",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "wood_gavel",
+      "label": "法槌拍案"
+    },
+    {
+      "category": "提示",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "转场",
+      "key": "wrong_buzzer",
+      "label": "出错蜂鸣"
+    },
+    {
+      "category": "铃",
+      "envelope_profile": "loop_cue",
+      "fallback_key": "",
+      "group": "转场",
+      "key": "bell_temple",
+      "label": "古寺钟声"
+    },
+    {
+      "category": "铃",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "whistle_sharp",
+      "label": "尖锐哨声"
+    },
+    {
+      "category": "武器",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "bow_release",
+      "label": "拉弓射箭"
+    },
+    {
+      "category": "摔倒",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "body_fall",
+      "label": "人物倒地"
+    },
+    {
+      "category": "火",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "道具",
+      "key": "lighter_click",
+      "label": "打火机点火"
+    },
+    {
+      "category": "击打",
+      "envelope_profile": "transient",
+      "fallback_key": "",
+      "group": "动作",
+      "key": "bone_crack",
+      "label": "骨裂关节响"
+    }
+  ],
+  "source_type": "elevenlabs",
+  "version": 1
+}

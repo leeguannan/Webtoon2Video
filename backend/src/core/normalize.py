@@ -270,11 +270,24 @@ SFX_CUSTOM_KEY_RE: re.Pattern[str] = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 #: 音效元数据里允许被用户覆盖 / 自定义的字段。
 SFX_EDITABLE_META_FIELDS: tuple[str, ...] = ("label", "group", "category", "fallback_key")
 
-#: 动态曲库缓存：键 = 配置文件路径，值 = (mtime, catalog, keys)。
+#: Patch v4.63：官方扩展音包目录名（``<assets>/sfx/pack_elevenlabs/``）。
+#:
+#: ElevenLabs 精选扩展音效属于**产品内置资产**，随仓库分发；``custom/``
+#: 继续专属于「运行时用户本机上传」，两者互不污染（前者入库，后者被
+#: ``.gitignore`` 忽略）。
+SFX_PACK_DIRNAME = "pack_elevenlabs"
+
+#: Patch v4.63：官方扩展音包的清单文件名。
+SFX_PACK_MANIFEST_FILENAME = "pack_manifest.json"
+
+#: 动态曲库缓存：键 = 配置文件路径，值 = (配置 mtime, 扩展包 mtime, catalog, keys)。
 #:
 #: 归一化每句都要校验音效标签，逐句读盘太慢；配置文件是静态资产，
-#: 按 mtime 缓存即可，用户一改配置缓存自然失效。
-_SFX_REGISTRY_CACHE: dict[str, tuple[float, list[dict[str, str]], tuple[str, ...]]] = {}
+#: 按 mtime 缓存即可，用户一改配置缓存自然失效。扩展包清单单独记一份
+#: mtime：``pack_elevenlabs/`` 随仓库更新时缓存同样要失效。
+_SFX_REGISTRY_CACHE: dict[
+    str, tuple[float, float, list[dict[str, str]], tuple[str, ...]]
+] = {}
 
 
 def _sfx_assets_root(assets_dir: str | Path | None = None) -> Path:
@@ -293,6 +306,90 @@ def _sfx_assets_root(assets_dir: str | Path | None = None) -> Path:
 def _sfx_config_path(assets_dir: str | Path | None = None) -> Path:
     """自定义音效注册表文件的绝对路径。"""
     return _sfx_assets_root(assets_dir) / "sfx" / SFX_CUSTOM_CONFIG_FILENAME
+
+
+def _sfx_pack_manifest_path(assets_dir: str | Path | None = None) -> Path:
+    """官方扩展音包清单文件的绝对路径（Patch v4.63）。"""
+    return (
+        _sfx_assets_root(assets_dir) / "sfx" / SFX_PACK_DIRNAME / SFX_PACK_MANIFEST_FILENAME
+    )
+
+
+def load_elevenlabs_pack_manifest(
+    assets_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """读取官方扩展音包清单（Patch v4.63）。
+
+    结构：``{"version": 1, "source_type": "elevenlabs",
+    "default_hidden": [...], "items": [...]}``。
+
+    * ``items`` —— 随仓库分发的扩展音效条目（与内置条目同构的 6 个元数据字段）；
+    * ``default_hidden`` —— 随仓库生效的默认停用键，让新克隆环境与产品口径一致；
+    * 用户在本机点「还原启用」记录的 ``unhidden`` 会把它覆盖回来。
+
+    文件缺失 / 不是合法 JSON / 结构不符 —— 一律回退成空清单，**绝不抛异常**：
+    历史单测用空 ``tmp_path`` 当 assets 根，此时这里必须返回空且不报错。
+    """
+    empty: dict[str, Any] = {
+        "version": 0,
+        "source_type": "",
+        "default_hidden": [],
+        "items": [],
+    }
+    path = _sfx_pack_manifest_path(assets_dir)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(raw, dict):
+        return empty
+
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw.get("items") or []:
+        if not isinstance(item, Mapping):
+            continue
+        key = str(item.get("key") or "").strip().lower()
+        if not SFX_CUSTOM_KEY_RE.match(key) or key in seen:
+            continue
+        seen.add(key)
+        items.append(
+            {
+                "key": key,
+                "label": str(item.get("label") or key),
+                "category": str(item.get("category") or "扩展"),
+                "group": str(item.get("group") or "道具"),
+                "fallback_key": str(item.get("fallback_key") or ""),
+                "envelope_profile": str(
+                    item.get("envelope_profile") or DEFAULT_ENVELOPE_PROFILE
+                ),
+            }
+        )
+
+    default_hidden: list[str] = []
+    for item in raw.get("default_hidden") or []:
+        name = str(item or "").strip().lower()
+        if name and name not in default_hidden:
+            default_hidden.append(name)
+
+    try:
+        version = int(raw.get("version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+
+    return {
+        "version": version,
+        "source_type": str(raw.get("source_type") or ""),
+        "default_hidden": default_hidden,
+        "items": items,
+    }
+
+
+def load_pack_sfx_keys(assets_dir: str | Path | None = None) -> tuple[str, ...]:
+    """官方扩展音包里的音效键（Patch v4.63）。"""
+    return tuple(
+        item["key"] for item in load_elevenlabs_pack_manifest(assets_dir)["items"]
+    )
 
 
 def load_custom_sfx_config(assets_dir: str | Path | None = None) -> dict[str, Any]:
@@ -348,7 +445,20 @@ def load_custom_sfx_config(assets_dir: str | Path | None = None) -> dict[str, An
         if name and name not in hidden:
             hidden.append(name)
 
-    return {"custom": custom, "overrides": overrides, "hidden": hidden}
+    # Patch v4.63：用户显式「还原启用」的键 —— 用来压过官方扩展包的
+    # ``default_hidden``（后者随仓库走，本机无法直接删掉）。
+    unhidden: list[str] = []
+    for item in raw.get("unhidden") or []:
+        name = str(item or "").strip().lower()
+        if name and name not in unhidden:
+            unhidden.append(name)
+
+    return {
+        "custom": custom,
+        "overrides": overrides,
+        "hidden": hidden,
+        "unhidden": unhidden,
+    }
 
 
 def save_custom_sfx_config(
@@ -361,6 +471,8 @@ def save_custom_sfx_config(
         "custom": list(config.get("custom") or []),
         "overrides": dict(config.get("overrides") or {}),
         "hidden": list(config.get("hidden") or []),
+        # Patch v4.63：显式还原清单（压过官方扩展包的 default_hidden）。
+        "unhidden": list(config.get("unhidden") or []),
     }
     tmp = path.with_name(f"{path.name}.tmp")
     tmp.write_text(
@@ -376,13 +488,15 @@ def get_effective_sfx_catalog(
 ) -> list[dict[str, str]]:
     """返回**当前生效**的音效曲库（内置 + 覆盖 + 自定义 − 停用）。
 
-    生效顺序：
+    生效顺序（Patch v4.63 起四段）：
 
     1. 内置 :data:`SFX_CUE_CATALOG`（v4.46 起 40 条）；
     2. 套上 ``overrides`` 里的元数据覆盖（label / group / category / fallback_key /
        envelope_profile）；
-    3. 追加 ``custom`` 里的自定义条目（同名覆盖内置条目）；
-    4. 剔除 ``hidden`` 里的键（停用的内置音效）。
+    3. 追加官方扩展音包 ``pack_elevenlabs/pack_manifest.json`` 的条目
+       （随仓库分发；同名自定义条目优先，故这里跳过 ``custom`` 里已有的键）；
+    4. 追加 ``custom`` 里的自定义条目（同名覆盖内置 / 扩展包条目）；
+    5. 剔除停用键：``pack.default_hidden ∪ custom.hidden − custom.unhidden``。
 
     返回的每个条目形如
     ``{"key", "label", "category", "group", "fallback_key", "envelope_profile"}``。
@@ -392,13 +506,24 @@ def get_effective_sfx_catalog(
         mtime = path.stat().st_mtime
     except OSError:
         mtime = -1.0
+    pack_path = _sfx_pack_manifest_path(assets_dir)
+    try:
+        pack_mtime = pack_path.stat().st_mtime
+    except OSError:
+        pack_mtime = -1.0
     cached = _SFX_REGISTRY_CACHE.get(str(path))
-    if cached is not None and cached[0] == mtime:
-        return [dict(entry) for entry in cached[1]]
+    if cached is not None and cached[0] == mtime and cached[1] == pack_mtime:
+        return [dict(entry) for entry in cached[2]]
 
     config = load_custom_sfx_config(assets_dir)
+    pack = load_elevenlabs_pack_manifest(assets_dir)
     overrides = config["overrides"]
-    hidden = set(config["hidden"])
+    custom_keys = {entry["key"] for entry in config["custom"]}
+    # Patch v4.63：官方扩展包的 default_hidden 随仓库生效，用户点「还原启用」
+    # 记进 unhidden 后可重新压回来。
+    hidden = (set(pack["default_hidden"]) | set(config["hidden"])) - set(
+        config["unhidden"]
+    )
 
     catalog: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -421,12 +546,21 @@ def get_effective_sfx_catalog(
         catalog.append(merged)
         seen.add(key)
 
+    # Patch v4.63：官方扩展音包（产品内置资产，随仓库分发）。
+    # 同名时让位给用户自定义条目 —— 用户传过音频的键以用户元数据为准。
+    for entry in pack["items"]:
+        key = entry["key"]
+        if key in hidden or key in seen or key in custom_keys:
+            continue
+        catalog.append(dict(entry))
+        seen.add(key)
+
     for entry in config["custom"]:
         key = entry["key"]
         if key in hidden:
             continue
         if key in seen:
-            # 自定义条目与内置同名 —— 以自定义为准（后写覆盖先写）。
+            # 自定义条目与内置 / 扩展包同名 —— 以自定义为准（后写覆盖先写）。
             for index, item in enumerate(catalog):
                 if item["key"] == key:
                     merged_custom = dict(entry)
@@ -443,6 +577,7 @@ def get_effective_sfx_catalog(
 
     _SFX_REGISTRY_CACHE[str(path)] = (
         mtime,
+        pack_mtime,
         [dict(entry) for entry in catalog],
         tuple(entry["key"] for entry in catalog),
     )
@@ -484,6 +619,9 @@ def is_known_sfx_key(sfx_key: str, assets_dir: str | Path | None = None) -> bool
     if not key:
         return False
     if key in SFX_CUE_KEYS:
+        return True
+    # Patch v4.63：官方扩展音包（随仓库分发）的键同样算「目录里存在」。
+    if key in {item["key"] for item in load_elevenlabs_pack_manifest(assets_dir)["items"]}:
         return True
     return any(
         entry["key"] == key

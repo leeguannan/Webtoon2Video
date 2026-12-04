@@ -142,6 +142,12 @@ SFX_DIR_NAME = "sfx"
 #: 成片里就应该响用户那一份；删掉 ``custom/`` 下的文件即可还原默认。
 SFX_CUSTOM_AUDIO_DIRNAME = "custom"
 
+#: Patch v4.63：官方扩展音包子目录（``<assets>/sfx/pack_elevenlabs/``）。
+#:
+#: ElevenLabs 精选扩展音效属于**产品内置资产**，随仓库分发；与用户上传的
+#: ``custom/`` 分开存放，避免本机用户态与官方资产互相污染。
+SFX_PACK_AUDIO_DIRNAME = "pack_elevenlabs"
+
 #: 音效默认增益（dB）。Patch v3.2 Patch 14 从 -10dB 提升到 -3.5dB：
 #: 旧值混入后心跳/甩门等音效几乎听不见；混入前另做 ``dynaudnorm`` 峰值归一防破音。
 #: Patch v4.0 Patch 18 再抬到 -2.0dB：扇耳光 / 摔碎这类关键音效要听得见。
@@ -230,31 +236,41 @@ def resolve_sfx_asset(
     自定义音效配的兜底同样生效；自定义音效的素材文件就是
     ``sfx/<key>.<ext>``，按名字找的那一步天然支持。
 
+    Patch v4.63：新增官方扩展音包 ``pack_elevenlabs/<key>.*``（随仓库分发），
+    查找顺序变成**用户上传 → 主内置目录 → 官方扩展包**，回源链同样跑这三档。
+
     规则：
 
     * ``custom/<sfx_key>.*``（用户上传）有真实文件就**优先命中**；
     * 否则 ``<sfx_key>.*``（仓库默认 / 采编素材）命中；
-    * 没有就按 catalog 的 ``fallback_key`` 回源，回源同样先找真实文件；
+    * 再否则 ``pack_elevenlabs/<sfx_key>.*``（官方扩展音包）命中；
+    * 都没有就按 catalog 的 ``fallback_key`` 回源，回源同样跑上面三档；
     * 回源链最多两级（``fallback`` 的 fallback 不再追），且不会成环；
-    * 两者都没有 → 返回 ``None``（成片里这一条音效就没有，不静默换别的）。
+    * 三档都没有 → 返回 ``None``（成片里这一条音效就没有，不静默换别的）。
     """
     root = Path(assets_dir).expanduser() if assets_dir else assets_root()
     sfx_dir = root / SFX_DIR_NAME
-    # Patch v4.43：用户上传的音频优先（可在资源库里替换内置音效的素材）。
-    custom = resolve_audio_asset(sfx_dir / SFX_CUSTOM_AUDIO_DIRNAME, sfx_key)
-    if custom is not None:
-        return custom
 
-    direct = resolve_audio_asset(sfx_dir, sfx_key)
+    def _lookup(name: str) -> Path | None:
+        """按「用户上传 → 主目录 → 官方扩展包」三档找一份素材。"""
+        # Patch v4.43：用户上传的音频优先（可在资源库里替换内置音效的素材）。
+        hit = resolve_audio_asset(sfx_dir / SFX_CUSTOM_AUDIO_DIRNAME, name)
+        if hit is not None:
+            return hit
+        hit = resolve_audio_asset(sfx_dir, name)
+        if hit is not None:
+            return hit
+        # Patch v4.63：官方扩展音包（随仓库分发的 ElevenLabs 精选音效）。
+        return resolve_audio_asset(sfx_dir / SFX_PACK_AUDIO_DIRNAME, name)
+
+    direct = _lookup(sfx_key)
     if direct is not None:
         return direct
 
     fallback = sfx_fallback_key(sfx_key, assets_dir=root)
     if not fallback:
         return None
-    return resolve_audio_asset(sfx_dir / SFX_CUSTOM_AUDIO_DIRNAME, fallback) or (
-        resolve_audio_asset(sfx_dir, fallback)
-    )
+    return _lookup(fallback)
 
 
 # --------------------------------------------------------------------------

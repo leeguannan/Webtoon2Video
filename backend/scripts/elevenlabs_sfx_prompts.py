@@ -107,8 +107,11 @@ GAP26_KEYS: tuple[str, ...] = (
 )
 
 # ---------------------------------------------------------------------------
-# extra：16 条自定义新音效（source="custom"），与内置 key 无重叠。
-# （原 18 条中的 sigh_breath / chuckle_soft 已按用户要求彻底移除。）
+# extra：44 条自定义新音效（source="custom"），与内置 key 无重叠。
+#
+# 历史：原 18 条 → 移除 sigh_breath / chuckle_soft（用户要求彻底删除）→ 16 条；
+# Patch v4.62：移除撞车的 camera_flash（与内置 camera_shutter 重复）、
+# glass_clink（与内置 cup_clink 重复）→ 14 条，再扩充 30 条漫剧高频音效 → 44 条。
 # ---------------------------------------------------------------------------
 
 EXTRA_KEYS: tuple[str, ...] = (
@@ -122,12 +125,41 @@ EXTRA_KEYS: tuple[str, ...] = (
     "chair_scrape",
     "school_bell",
     "hospital_beep",
-    "camera_flash",
     "metal_chain",
-    "glass_clink",
     "crowd_murmur",
     "paper_crumple",
     "door_creak",
+    # ---- Patch v4.62 扩充：30 条漫剧高频音效 ----
+    "rain_heavy",
+    "dog_bark",
+    "cat_meow",
+    "crow_caw",
+    "cicada_summer",
+    "bird_chirp",
+    "police_siren",
+    "fire_alarm",
+    "ambulance_siren",
+    "explosion",
+    "electric_spark",
+    "body_fall",
+    "bone_crack",
+    "running_steps",
+    "bow_release",
+    "magic_cast",
+    "shield_block",
+    "car_engine",
+    "subway_pass",
+    "plate_break",
+    "pour_liquid",
+    "lighter_click",
+    "coins_drop",
+    "knife_drop",
+    "camera_record",
+    "zipper_pull",
+    "wood_gavel",
+    "wrong_buzzer",
+    "bell_temple",
+    "whistle_sharp",
 )
 
 
@@ -166,10 +198,10 @@ SPECS: dict[str, SfxSpec] = {
         key="door_open", label="开门", category="门", group="动作",
         envelope_profile="transition",
         prompt=(
-            "A wooden door swinging open on a dry hinge, latch turning over first then the "
-            "panel creaking aside, close-mic studio foley, medium indoor room, single one-shot"
+            "A modern wooden bedroom door handle clicking down and swinging smoothly open, "
+            "clean indoor latch release with gentle air sweep, close-mic studio foley"
         ),
-        duration_seconds=1.5, prompt_influence=0.45,
+        duration_seconds=1.3, prompt_influence=0.50,
     ),
     "footstep": SfxSpec(
         key="footstep", label="脚步", category="脚步", group="动作",
@@ -203,10 +235,10 @@ SPECS: dict[str, SfxSpec] = {
         key="sword_clash", label="刀剑交击", category="击打", group="动作",
         envelope_profile="transient",
         prompt=(
-            "Two steel blades striking each other, bright ringing metallic clang then a short "
-            "sliding scrape along the edge, wide cinematic space, single clean one-shot"
+            "Two sharp steel swords clashing heavily together in combat, bright ringing metallic "
+            "impact followed by brief blade slide, close-mic cinematic foley"
         ),
-        duration_seconds=1.1, prompt_influence=0.55,
+        duration_seconds=1.1, prompt_influence=0.60,
     ),
     "boom_hit": SfxSpec(
         key="boom_hit", label="轰击", category="爆炸", group="转场",
@@ -230,8 +262,8 @@ SPECS: dict[str, SfxSpec] = {
         key="glass_shatter", label="玻璃碎裂", category="碎裂", group="环境",
         envelope_profile="transient",
         prompt=(
-            "A pane of thin glass breaking on a hard floor, initial bright crack then a spray "
-            "of small shards skittering away, close-mic studio foley, single clean one-shot"
+            "A large window pane shattering violently into sparkling shards falling onto a hard "
+            "floor, sharp crisp breaking burst with bright glass debris scatter"
         ),
         duration_seconds=1.2, prompt_influence=0.60,
     ),
@@ -302,10 +334,10 @@ SPECS: dict[str, SfxSpec] = {
         key="car_horn", label="鸣笛", category="交通", group="道具",
         envelope_profile="loop_cue",
         prompt=(
-            "A car horn blaring in traffic, two layered electronic horn tones holding steady "
-            "with a slight buzz and engine wash underneath, wide street ambience, one-shot"
+            "Two short crisp modern sedan car horn honks from a city street, clean dual-tone "
+            "horn blast in open urban air"
         ),
-        duration_seconds=2.2, prompt_influence=0.45,
+        duration_seconds=2.0, prompt_influence=0.50,
     ),
     "phone_msg": SfxSpec(
         key="phone_msg", label="短信提示", category="通讯", group="道具",
@@ -588,15 +620,6 @@ SPECS: dict[str, SfxSpec] = {
         ),
         duration_seconds=2.2, prompt_influence=0.40, loop=True, source="custom",
     ),
-    "camera_flash": SfxSpec(
-        key="camera_flash", label="相机闪光", category="相机", group="道具",
-        envelope_profile="transient",
-        prompt=(
-            "A camera flash firing, capacitor whine rising then a bright electronic discharge "
-            "snap with a faint click, tight close-mic studio foley, one-shot"
-        ),
-        duration_seconds=0.9, prompt_influence=0.45, source="custom",
-    ),
     "metal_chain": SfxSpec(
         key="metal_chain", label="铁链拖动", category="金属", group="动作",
         envelope_profile="transition",
@@ -605,15 +628,6 @@ SPECS: dict[str, SfxSpec] = {
             "in a rough dragging roll, medium interior space, one-shot"
         ),
         duration_seconds=1.8, prompt_influence=0.45, source="custom",
-    ),
-    "glass_clink": SfxSpec(
-        key="glass_clink", label="玻璃轻碰", category="器具", group="道具",
-        envelope_profile="transient",
-        prompt=(
-            "Two thin drinking glasses touching, delicate crystal clink with a short high ring "
-            "and a faint finger tap, tight indoor table, one-shot"
-        ),
-        duration_seconds=1.0, prompt_influence=0.45, source="custom",
     ),
     "crowd_murmur": SfxSpec(
         key="crowd_murmur", label="人群低语", category="人群", group="环境",
@@ -641,6 +655,281 @@ SPECS: dict[str, SfxSpec] = {
             "with a slow rubbing friction, wide empty hallway, one-shot"
         ),
         duration_seconds=1.8, prompt_influence=0.45, source="custom",
+    ),
+    # ------------------------------------------------------------------
+    # Patch v4.62 扩充：30 条漫剧高频音效（source="custom"）
+    # 全部为 one-shot 提示（不设 loop=True），可循环条目由 envelope_profile
+    # 的 ``loop_cue`` 表达「适合循环铺底」的语义，交给 Stage 7 去裁。
+    # ------------------------------------------------------------------
+    "rain_heavy": SfxSpec(
+        key="rain_heavy", label="室外暴雨", category="天气", group="环境",
+        envelope_profile="loop_cue",
+        prompt=(
+            "Heavy outdoor rainstorm pouring steadily onto pavement and leaves, dense roaring "
+            "downpour ambience in an open courtyard"
+        ),
+        duration_seconds=2.6, prompt_influence=0.45, source="custom",
+    ),
+    "dog_bark": SfxSpec(
+        key="dog_bark", label="犬吠", category="动物", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A medium guard dog barking twice fiercely outdoors, sharp resonant vocal barks "
+            "with brief pause between each bark, clear yard acoustics"
+        ),
+        duration_seconds=1.4, prompt_influence=0.55, source="custom",
+    ),
+    "cat_meow": SfxSpec(
+        key="cat_meow", label="猫叫", category="动物", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A domestic cat letting out one clear expressive meow indoors, gentle melodic "
+            "feline voice, close-mic quiet room"
+        ),
+        duration_seconds=1.2, prompt_influence=0.55, source="custom",
+    ),
+    "crow_caw": SfxSpec(
+        key="crow_caw", label="乌鸦叫", category="动物", group="转场",
+        envelope_profile="transition",
+        prompt=(
+            "Two dry cawing calls from a lone crow in still outdoor air, rough raspy bird caw "
+            "echoing faintly across quiet open sky"
+        ),
+        duration_seconds=1.6, prompt_influence=0.55, source="custom",
+    ),
+    "cicada_summer": SfxSpec(
+        key="cicada_summer", label="夏夜蝉鸣", category="动物", group="环境",
+        envelope_profile="loop_cue",
+        prompt=(
+            "Warm summer evening cicadas buzzing steadily in distant trees, continuous "
+            "nostalgic outdoor night insect chorus"
+        ),
+        duration_seconds=2.5, prompt_influence=0.40, source="custom",
+    ),
+    "bird_chirp": SfxSpec(
+        key="bird_chirp", label="清晨鸟鸣", category="动物", group="环境",
+        envelope_profile="loop_cue",
+        prompt=(
+            "Cheerful morning songbirds chirping lightly outside an open window, bright clean "
+            "trills in peaceful dawn air"
+        ),
+        duration_seconds=2.2, prompt_influence=0.45, source="custom",
+    ),
+    "police_siren": SfxSpec(
+        key="police_siren", label="警笛", category="警报", group="转场",
+        envelope_profile="loop_cue",
+        prompt=(
+            "An emergency police car wail siren sounding loudly down a city street, clear "
+            "oscillating two-tone siren echoing off urban buildings"
+        ),
+        duration_seconds=2.5, prompt_influence=0.55, source="custom",
+    ),
+    "fire_alarm": SfxSpec(
+        key="fire_alarm", label="火警铃", category="警报", group="环境",
+        envelope_profile="loop_cue",
+        prompt=(
+            "An indoor building fire alarm bell ringing rapidly in urgent metal clangs, bright "
+            "pulsing emergency evacuation bell inside a hallway"
+        ),
+        duration_seconds=2.4, prompt_influence=0.55, source="custom",
+    ),
+    "ambulance_siren": SfxSpec(
+        key="ambulance_siren", label="救护车笛", category="警报", group="转场",
+        envelope_profile="loop_cue",
+        prompt=(
+            "An ambulance hi-lo emergency siren passing along an avenue, alternating two-tone "
+            "horn wail with slight urban street echo"
+        ),
+        duration_seconds=2.5, prompt_influence=0.55, source="custom",
+    ),
+    "explosion": SfxSpec(
+        key="explosion", label="剧烈爆炸", category="爆炸", group="动作",
+        envelope_profile="transition",
+        prompt=(
+            "A powerful cinematic explosion detonating outdoors, massive low boom blast "
+            "followed by fiery crackle and scattering rubble tail"
+        ),
+        duration_seconds=1.8, prompt_influence=0.60, source="custom",
+    ),
+    "electric_spark": SfxSpec(
+        key="electric_spark", label="电流短路", category="电", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "High voltage electrical short circuit sparking sharply, snappy electric arc zap "
+            "and sizzling static crackle, tight indoor room"
+        ),
+        duration_seconds=1.3, prompt_influence=0.55, source="custom",
+    ),
+    "body_fall": SfxSpec(
+        key="body_fall", label="人物倒地", category="摔倒", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A person collapsing heavily onto a wooden floor, dull heavy body thud followed by "
+            "limp limbs settling, close-mic indoor room"
+        ),
+        duration_seconds=1.2, prompt_influence=0.55, source="custom",
+    ),
+    "bone_crack": SfxSpec(
+        key="bone_crack", label="骨裂关节响", category="击打", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "Sharp dry knuckle and joint cracking snap in a quiet room, tight crisp organic "
+            "crunch with a short hollow resonance trailing off, close-mic studio foley"
+        ),
+        duration_seconds=1.4, prompt_influence=0.60, source="custom",
+    ),
+    "running_steps": SfxSpec(
+        key="running_steps", label="急促奔跑", category="脚步", group="动作",
+        envelope_profile="transition",
+        prompt=(
+            "Someone running hurriedly in sneakers across concrete pavement, rapid rhythmic "
+            "footsteps accelerating down a corridor"
+        ),
+        duration_seconds=2.0, prompt_influence=0.50, source="custom",
+    ),
+    "bow_release": SfxSpec(
+        key="bow_release", label="拉弓射箭", category="武器", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A taut bowstring snapping upon release as an arrow shoots cleanly through air, "
+            "crisp string twang into fast arrow whoosh"
+        ),
+        duration_seconds=1.1, prompt_influence=0.55, source="custom",
+    ),
+    "magic_cast": SfxSpec(
+        key="magic_cast", label="法术施放", category="奇幻", group="转场",
+        envelope_profile="transition",
+        prompt=(
+            "Arcane magical energy gathering and bursting outward, bright crystalline chime "
+            "swelling with airy shimmer whoosh, wide fantasy space"
+        ),
+        duration_seconds=1.6, prompt_influence=0.50, source="custom",
+    ),
+    "shield_block": SfxSpec(
+        key="shield_block", label="重击格挡", category="击打", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A heavy impact striking a thick metal shield, dense dull metallic thud with tight "
+            "resonant ring absorption, cinematic combat foley"
+        ),
+        duration_seconds=1.1, prompt_influence=0.55, source="custom",
+    ),
+    "car_engine": SfxSpec(
+        key="car_engine", label="汽车发动", category="交通", group="道具",
+        envelope_profile="transition",
+        prompt=(
+            "A sports sedan engine starting up with a crisp ignition crank and revving smoothly "
+            "forward, clean exterior driveway perspective"
+        ),
+        duration_seconds=2.2, prompt_influence=0.50, source="custom",
+    ),
+    "subway_pass": SfxSpec(
+        key="subway_pass", label="地铁进站", category="交通", group="环境",
+        envelope_profile="loop_cue",
+        prompt=(
+            "A city subway train rushing past an underground station platform, rhythmic steel "
+            "rail clatter and low wind whoosh"
+        ),
+        duration_seconds=2.5, prompt_influence=0.45, source="custom",
+    ),
+    "plate_break": SfxSpec(
+        key="plate_break", label="碗碟摔碎", category="碎裂", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A ceramic dinner plate smashing onto a tiled kitchen floor, sharp porcelain crack "
+            "and spinning broken shards settling"
+        ),
+        duration_seconds=1.2, prompt_influence=0.60, source="custom",
+    ),
+    "pour_liquid": SfxSpec(
+        key="pour_liquid", label="倒水倒酒", category="液体", group="道具",
+        envelope_profile="transition",
+        prompt=(
+            "Clear liquid pouring smoothly from a bottle into a glass cup, crisp rising glug and "
+            "gentle splash inside a quiet room"
+        ),
+        duration_seconds=1.8, prompt_influence=0.50, source="custom",
+    ),
+    "lighter_click": SfxSpec(
+        key="lighter_click", label="打火机点火", category="火", group="道具",
+        envelope_profile="transient",
+        prompt=(
+            "A metal flip lighter snapping open, flint wheel sparking once and a soft flame "
+            "puffing lit, tight close-mic studio foley"
+        ),
+        duration_seconds=0.9, prompt_influence=0.60, source="custom",
+    ),
+    "coins_drop": SfxSpec(
+        key="coins_drop", label="硬币散落", category="金属", group="道具",
+        envelope_profile="transient",
+        prompt=(
+            "Several metal coins dropping onto a hard wooden table, bright jingling metallic "
+            "clinks scattering and settling quickly"
+        ),
+        duration_seconds=1.2, prompt_influence=0.55, source="custom",
+    ),
+    "knife_drop": SfxSpec(
+        key="knife_drop", label="器物落地", category="金属", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A stainless steel kitchen knife clattering onto a tile floor, sharp metallic ring "
+            "and two quick bounces before stopping"
+        ),
+        duration_seconds=1.1, prompt_influence=0.55, source="custom",
+    ),
+    "camera_record": SfxSpec(
+        key="camera_record", label="录像提示", category="通讯", group="道具",
+        envelope_profile="transient",
+        prompt=(
+            "A compact camcorder starting recording, crisp two-tone electronic beep followed by "
+            "a faint mechanical button click, close-mic"
+        ),
+        duration_seconds=0.9, prompt_influence=0.55, source="custom",
+    ),
+    "zipper_pull": SfxSpec(
+        key="zipper_pull", label="拉链拉开", category="服饰", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A metal jacket zipper sliding up quickly in one smooth zip, crisp fine toothed "
+            "metallic buzz, dry close-mic foley"
+        ),
+        duration_seconds=0.9, prompt_influence=0.55, source="custom",
+    ),
+    "wood_gavel": SfxSpec(
+        key="wood_gavel", label="法槌拍案", category="敲击", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A heavy wooden gavel striking a courtroom sounding block twice firmly, crisp "
+            "authoritative wood knock in a quiet hall"
+        ),
+        duration_seconds=1.0, prompt_influence=0.60, source="custom",
+    ),
+    "wrong_buzzer": SfxSpec(
+        key="wrong_buzzer", label="出错蜂鸣", category="提示", group="转场",
+        envelope_profile="transient",
+        prompt=(
+            "A short game show wrong answer buzzer sound, clean flat low electronic buzz tone "
+            "signaling error, studio dry"
+        ),
+        duration_seconds=1.0, prompt_influence=0.55, source="custom",
+    ),
+    "bell_temple": SfxSpec(
+        key="bell_temple", label="古寺钟声", category="铃", group="转场",
+        envelope_profile="loop_cue",
+        prompt=(
+            "A large ancient bronze temple bell struck once deeply, warm low resonant hum "
+            "booming slowly across quiet mountain air"
+        ),
+        duration_seconds=2.6, prompt_influence=0.50, source="custom",
+    ),
+    "whistle_sharp": SfxSpec(
+        key="whistle_sharp", label="尖锐哨声", category="铃", group="动作",
+        envelope_profile="transient",
+        prompt=(
+            "A crisp pea whistle blown sharply once by a coach or traffic officer, bright "
+            "piercing trill stopping cleanly outdoors"
+        ),
+        duration_seconds=1.0, prompt_influence=0.55, source="custom",
     ),
 }
 

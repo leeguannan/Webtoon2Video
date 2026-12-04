@@ -1,11 +1,11 @@
 # 全量补丁索引（PATCH_INDEX）
 
-> 本索引覆盖仓库根目录全部 **63 份**补丁规格书（即 63 个 `PATCH_v*.md`，不含本索引文件），按版本号升序列出。
+> 本索引覆盖仓库根目录全部 **64 份**补丁规格书（即 64 个 `PATCH_v*.md`，不含本索引文件），按版本号升序列出。
 > **代码提交**列给的是该补丁主体代码落地的 commit（多个提交以 `+` 连接）；
 > 早期版本若代码与文档同批提交，取文档入库提交。逐补丁的完整实现细节、验收断言与回滚边界见各自文档正文。
 >
-> 当前基线：`bdaebbb`（main，第一轮整理闭环）+ 本轮 v4.59 结构重构 + v4.60 表现力增强。全量回归口径见 [`AGENTS.md`](AGENTS.md)：
-> **1672 条** pytest 用例（90 个测试文件），其中 `slow` **42 条**。
+> 当前基线：`bdaebbb`（main，第一轮整理闭环）+ v4.59 结构重构 + v4.60 表现力增强 + v4.61~v4.63 音效库真实素材化与官方扩展包分发。全量回归口径见 [`AGENTS.md`](AGENTS.md)：
+> **1731 条** pytest 用例（92 个测试文件），其中 `slow` **42 条**。
 
 | 版本 | 补丁文档 | 代码提交 | 核心能力 | 对应测试 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -72,6 +72,9 @@
 | **v4.58** | [PATCH_v4.58_VISION_IDENTITY_GUARD.md](PATCH_v4.58_VISION_IDENTITY_GUARD.md) | `34e0704 + 4bed89e` | Stage 3 识图外貌一票否决 + 性别/出场核查 + 格级快捷纠偏 | `test_patch_v458_vision_identity_guard.py` |
 | **v4.59** | [PATCH_v4.59_MODULARIZATION.md](PATCH_v4.59_MODULARIZATION.md) | `git log --grep="PATCH v4.59"` | **纯结构重构**：`server.py` 6355→2450（请求体/视图/69 端点分 6 个 APIRouter）、`s4_scriptwriter.py` 6421→3065、`s7_renderer.py` 4004→1974、`EpisodeStudioView.tsx` 8930→1329；新增 `core/io_utils.py` 统一原子写盘；无功能变更 | `既有全量套件 1595 条（门面重导出，import 路径零改动）` |
 | **v4.60** | [PATCH_v4.60_VIDEO_CAPABILITY_UPGRADES.md](PATCH_v4.60_VIDEO_CAPABILITY_UPGRADES.md) | `git log --grep="PATCH v4.60"` | **第三轮表现力升级**：本地 ONNX 面部焦点兜底（S3）+ FFmpeg `xfade` 幕间转场 + OpenCV 亚像素运镜 / 2.5D 景深视差 + `pysubs2` 逐字 `\kf` 动态字幕（libass 烧录 / PNG 降级）；14 个新配置默认全关，软依赖缺失静默降级；**补录**：`pysubs2` 1.x API 适配（`Color`/`SSAEvent`/`to_string("ass")`，防静默降级）+ `ffmpeg_bin` 配置透出（切 ffmpeg-full 启用 libass 烧录）+ **真机 ffmpeg 抓出并修复转场链两个语法坑**（滤镜名粘连 / 逗号链内多输入滤镜）+ 新增 `validate_transition_chain` 渲染前自检与硬切降级；**第三批复核修复**：主入口 `render_timeline` 的 `motion_frame_dirs` int 键切片崩溃（`AttributeError`）+ `render_episode` 的 `ffmpeg_bin` 默认值覆盖 `config.render.ffmpeg_bin` + 自检器对 `concat=n=1` 的误报 | `test_patch_v460_video_upgrades.py（45）/ ..._vision_detector.py（16）/ ..._ass_subtitles.py（11）/ ..._real_ffmpeg.py（8，含 4 条真机 ffmpeg+ffprobe 时长核对）` |
+| **v4.61** | （无独立规格书，沿革见 [v4.63](PATCH_v4.63_SFX_PACK_DISTRIBUTION.md) 第二节） | `10960df` | **音效库真实素材化（第一批）**：ElevenLabs Sound Effects 批量生成脚本（零硬编码密钥 / `--dry-run` / `--sync-manifest` / 指数退避）+ 四要素 Prompt 词典；26 条内置换真实素材、18 条扩展进 `custom/`，曲库 40 → 60 条 | `test_generate_elevenlabs_sfx.py（28，mock HTTP 与 ffmpeg）` |
+| **v4.62** | （无独立规格书，沿革见 [v4.63](PATCH_v4.63_SFX_PACK_DISTRIBUTION.md) 第二节） | `c00dab0` | **音效库重建与清理（第二批）**：13 条内置按新 Prompt 重建（876 credits，实测 800~2400ms、0 告警）+ 5 条废用音效清理（2 条自定义移除、3 条内置走停用机制，`SFX_CUE_CATALOG` 40 条不动）+ 目录语义解耦（`sfx_group_of`/`sfx_fallback_key` 回落静态目录、新增 `is_known_sfx_key`） | `test_generate_elevenlabs_sfx.py / test_patch_v438_sfx_library.py / v442 / v446` |
+| **v4.63** | [PATCH_v4.63_SFX_PACK_DISTRIBUTION.md](PATCH_v4.63_SFX_PACK_DISTRIBUTION.md) | `git log --grep="PATCH v4.63"` | **官方扩展音包纳入版本分发**：44 条 ElevenLabs 扩充音效迁入 `assets/sfx/pack_elevenlabs/`（随仓库分发，`custom/` 与 `custom_sfx.json` 继续忽略）+ `pack_manifest.json`（`default_hidden` 随仓库生效、本机 `unhidden` 可压回）+ 素材查找三级链 `custom/ > sfx/ > pack/` + `source_type` 新增 `elevenlabs`（不再误报 `freesound_cc0`）+ `--dest pack` 与 `--dest builtin` 自动摘除过期 CC0 溯源 | `test_patch_v463_sfx_pack.py（23）` |
 
 ---
 

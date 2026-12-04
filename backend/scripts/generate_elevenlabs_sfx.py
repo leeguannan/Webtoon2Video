@@ -120,6 +120,12 @@ DURATION_RANGES: dict[str, tuple[float, float]] = {
 
 #: 溯源清单文件名（与 SOURCES_CC0.json 并列，不污染 CC0 清单）。
 SOURCES_ELEVENLABS_FILENAME = "SOURCES_ELEVENLABS.json"
+#: CC0 溯源清单文件名（内置音效被 ElevenLabs 覆盖后要从这里摘掉）。
+SOURCES_CC0_FILENAME = "SOURCES_CC0.json"
+#: Patch v4.63：官方扩展音包子目录名（随仓库分发，与用户上传的 custom/ 分开）。
+SFX_PACK_DIRNAME = "pack_elevenlabs"
+#: Patch v4.63：官方扩展音包清单文件名。
+SFX_PACK_MANIFEST_FILENAME = "pack_manifest.json"
 #: 内置音效覆盖前的备份目录。
 BACKUP_DIRNAME = ".backup"
 
@@ -473,6 +479,87 @@ def save_manifest(path: Path, manifest: Mapping[str, Mapping[str, Any]]) -> None
     tmp.replace(path)
 
 
+def _dest_dir(assets_root: Path, dest: str) -> Path:
+    """按入库位置解析目标目录（Patch v4.63 新增 ``pack``）。"""
+    sfx_dir = assets_root / "sfx"
+    if dest == "custom":
+        return sfx_dir / "custom"
+    if dest == "pack":
+        return sfx_dir / SFX_PACK_DIRNAME
+    return sfx_dir
+
+
+def _pack_manifest_path(assets_root: Path) -> Path:
+    """官方扩展音包清单的绝对路径。"""
+    return assets_root / "sfx" / SFX_PACK_DIRNAME / SFX_PACK_MANIFEST_FILENAME
+
+
+def _load_pack_manifest(path: Path) -> dict[str, Any]:
+    """读扩展包清单（缺失 / 损坏时给一份空骨架）。"""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    items = [item for item in (raw.get("items") or []) if isinstance(item, Mapping)]
+    return {
+        "version": int(raw.get("version") or 1),
+        "source_type": str(raw.get("source_type") or CUSTOM_SOURCE_TYPE),
+        "default_hidden": [str(x) for x in (raw.get("default_hidden") or [])],
+        "items": items,
+    }
+
+
+def register_pack_item(spec: SfxSpec, assets_root: Path) -> None:
+    """把一条扩展音效登记进官方扩展包清单（Patch v4.63）。"""
+    path = _pack_manifest_path(assets_root)
+    manifest = _load_pack_manifest(path)
+    items = [item for item in manifest["items"] if item.get("key") != spec.key]
+    items.append(
+        {
+            "key": spec.key,
+            "label": spec.label,
+            "category": spec.category,
+            "group": spec.group,
+            "fallback_key": "",
+            "envelope_profile": spec.envelope_profile,
+        }
+    )
+    manifest["items"] = items
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def prune_cc0_source(sfx_key: str, assets_root: Path) -> bool:
+    """从 CC0 溯源清单里摘掉一个已被 ElevenLabs 覆盖的键（Patch v4.63）。
+
+    内置素材被重新生成为 ElevenLabs 音效后，旧的 Freesound CC0 溯源记录就是
+    过期元数据；留着会让曲库接口把来源误报成 ``freesound_cc0``。
+    返回是否真的删掉了一条。
+    """
+    path = assets_root / "sfx" / SOURCES_CC0_FILENAME
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict) or sfx_key not in raw:
+        return False
+    raw.pop(sfx_key, None)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(
+        json.dumps(raw, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+    return True
+
+
 def register_custom_sfx(spec: SfxSpec, assets_root: Path) -> None:
     """把自定义音效注册进动态音效库（key/label/category/group/envelope_profile/source_type）。"""
     config = load_custom_sfx_config(assets_root)
@@ -504,10 +591,7 @@ def install_audio(
 ) -> dict[str, Any]:
     """洗音 → 体检 → 入库，返回一条结果记录。"""
     sfx_dir = assets_root / "sfx"
-    if dest == "custom":
-        target_dir = sfx_dir / "custom"
-    else:
-        target_dir = sfx_dir
+    target_dir = _dest_dir(assets_root, dest)
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{spec.key}.wav"
 
@@ -556,6 +640,13 @@ def install_audio(
 
     if dest == "custom":
         register_custom_sfx(spec, assets_root)
+    elif dest == "pack":
+        # Patch v4.63：官方扩展音包 —— 只写清单，不碰本机 custom 注册表。
+        register_pack_item(spec, assets_root)
+
+    if dest == "builtin":
+        # Patch v4.63：内置素材被 ElevenLabs 覆盖后，旧的 CC0 溯源已过期。
+        prune_cc0_source(spec.key, assets_root)
 
     return {
         "key": spec.key,
@@ -629,8 +720,7 @@ def sync_manifest(
 
     用于「素材早就入库、清单没写上」或「只想刷新体检结果」的场景。
     """
-    sfx_dir = assets_root / "sfx"
-    target_dir = sfx_dir / "custom" if dest == "custom" else sfx_dir
+    target_dir = _dest_dir(assets_root, dest)
     manifest = load_manifest(manifest_path)
     rows: list[dict[str, Any]] = []
     for spec in specs:
@@ -764,9 +854,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dest",
-        choices=("builtin", "custom"),
+        choices=("builtin", "pack", "custom"),
         default="builtin",
-        help="入库位置：builtin=assets/sfx/<key>.wav；custom=assets/sfx/custom/<key>.wav 并注册进动态库",
+        help=(
+            "入库位置：builtin=assets/sfx/<key>.wav（覆盖内置素材，"
+            "并自动摘掉过期的 CC0 溯源）；"
+            "pack=assets/sfx/pack_elevenlabs/<key>.wav（官方扩展音包，随仓库分发）；"
+            "custom=assets/sfx/custom/<key>.wav（只进本机动态库，不入 git）"
+        ),
     )
     parser.add_argument("--dry-run", action="store_true", help="只打印余额与计费估算，不调用生成")
     parser.add_argument(

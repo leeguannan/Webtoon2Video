@@ -42,7 +42,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from core.normalize import get_effective_sfx_catalog, sfx_fallback_key
+from core.normalize import (
+    get_effective_sfx_catalog,
+    is_known_sfx_key,
+    sfx_fallback_key,
+)
 from core.schemas import (
     MANUAL_LOCK_FIELDS,
     MINIMAX_SOUND_EFFECTS,
@@ -1261,9 +1265,11 @@ def apply_calibration_decisions(
                     anchor = str(item.get("anchor") or "").strip()
                     if not key or not anchor:
                         continue
-                    if key not in catalog_keys:
+                    if not is_known_sfx_key(key, assets_dir=assets_dir):
                         fallback = sfx_fallback_key(key, assets_dir=assets_dir)
-                        if not fallback or fallback not in catalog_keys:
+                        if not fallback or not is_known_sfx_key(
+                            fallback, assets_dir=assets_dir
+                        ):
                             continue
                         key = fallback
                     # Patch v4.47b：tts_text 缺省时回退字幕原文作为落点基准，

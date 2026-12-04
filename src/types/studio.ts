@@ -265,10 +265,16 @@ export interface SfxLibraryItem {
   group?: SfxGroupCategory;
   /** Patch v4.42：生效素材的实测时长（毫秒；探测不到为 null）。 */
   duration_ms?: number | null;
-  /** Patch v4.42/4.43：素材来源（freesound_cc0 = 采编工具下载；builtin_cc0 = 仓库内置；custom_upload = 用户上传覆盖；custom = 已登记但尚未上传音频的自定义条目）。 */
-  source_type?: 'freesound_cc0' | 'builtin_cc0' | 'custom_upload' | 'custom';
+  /** Patch v4.42/4.43/4.63：素材来源（freesound_cc0 = 采编工具下载；builtin_cc0 = 仓库内置；custom_upload = 用户上传覆盖；custom = 已登记但尚未上传音频的自定义条目；elevenlabs = 官方扩展音包或 ElevenLabs 覆写内置素材）。 */
+  source_type?: 'freesound_cc0' | 'builtin_cc0' | 'custom_upload' | 'custom' | 'elevenlabs';
   /** Patch v4.42：CC0 溯源明细（未命中溯源清单时为 null）。 */
   cc0_source?: SfxCc0SourceMeta | null;
+  /** Patch v4.63：ElevenLabs 生成参数溯源（非 ElevenLabs 素材为 null）。 */
+  elevenlabs_source?: SfxElevenLabsSourceMeta | null;
+  /** Patch v4.63：是否来自官方扩展音包（随仓库分发的 pack_elevenlabs/）。 */
+  in_pack?: boolean;
+  /** Patch v4.63：扩展包内的实际文件名（空串 = 不在扩展包）。 */
+  pack_audio?: string;
   /** Patch v4.43：是否内置音效键（false = 用户自定义的新音效）。 */
   is_builtin?: boolean;
   /** Patch v4.43：用户是否上传过自定义音频（true = 覆盖了仓库默认素材）。 */
@@ -321,6 +327,24 @@ export interface SfxLibraryResponse {
   hidden_builtin_keys?: string[];
   /** Patch v4.43：用户自定义的音效键。 */
   custom_keys?: string[];
+  /** Patch v4.63：官方扩展音包（pack_elevenlabs）里的音效键。 */
+  pack_keys?: string[];
+  /** Patch v4.63：扩展包随仓库生效的默认停用键。 */
+  pack_default_hidden?: string[];
+  /** Patch v4.63：用户显式「还原启用」的键（压过 pack_default_hidden）。 */
+  unhidden_keys?: string[];
+}
+
+/** Patch v4.63：ElevenLabs 音效的生成参数溯源。 */
+export interface SfxElevenLabsSourceMeta {
+  /** 入库位置：builtin / pack / custom。 */
+  dest?: string;
+  model_id?: string;
+  prompt?: string;
+  prompt_influence?: number | null;
+  duration_seconds?: number | null;
+  loop?: boolean;
+  generated_at?: string;
 }
 
 /** 百炼官方音色的一条配音规格（Patch v3.2 Patch 13）。 */
