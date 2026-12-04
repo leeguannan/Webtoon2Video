@@ -74,15 +74,16 @@ BUILTIN40_KEYS: tuple[str, ...] = (
 )
 
 # ---------------------------------------------------------------------------
-# gap26：内置 40 条的**子集**，优先补齐的 26 个槽位。
-# 16 条 v4.46 新增但盘面暂无真实音频 + 10 条合成占位音。
+# gap26：内置 40 条的**子集**，优先补齐的槽位。
+# 原 26 个槽位中 ``record_scratch`` / ``sword_draw`` / ``gasp`` 已由用户侧
+# 停用（写进 custom_sfx.json 的 hidden 数组），不再纳入本预置，
+# 因此当前为 23 条。内置 40 条的目录定义保持不变（见 BUILTIN40_KEYS）。
 # ---------------------------------------------------------------------------
 
 GAP26_KEYS: tuple[str, ...] = (
     "flashback_chime",
     "tension_riser",
     "deep_impact",
-    "record_scratch",
     "sparkle_ding",
     "heartbeat_fast",
     "heel_footstep",
@@ -91,13 +92,11 @@ GAP26_KEYS: tuple[str, ...] = (
     "door_lock",
     "paper_rustle",
     "rain_window",
-    "sword_draw",
     "heavy_thud",
     "crowd_gasp",
     "wind_howl",
     "crash",
     "door_slam",
-    "gasp",
     "heart_thump",
     "phone_call",
     "phone_msg",
@@ -108,7 +107,8 @@ GAP26_KEYS: tuple[str, ...] = (
 )
 
 # ---------------------------------------------------------------------------
-# extra：18 条自定义新音效（source="custom"），与内置 key 无重叠。
+# extra：16 条自定义新音效（source="custom"），与内置 key 无重叠。
+# （原 18 条中的 sigh_breath / chuckle_soft 已按用户要求彻底移除。）
 # ---------------------------------------------------------------------------
 
 EXTRA_KEYS: tuple[str, ...] = (
@@ -122,8 +122,6 @@ EXTRA_KEYS: tuple[str, ...] = (
     "chair_scrape",
     "school_bell",
     "hospital_beep",
-    "sigh_breath",
-    "chuckle_soft",
     "camera_flash",
     "metal_chain",
     "glass_clink",
@@ -177,29 +175,29 @@ SPECS: dict[str, SfxSpec] = {
         key="footstep", label="脚步", category="脚步", group="动作",
         envelope_profile="transition",
         prompt=(
-            "A series of single shoe steps on a hard floor, scuffed leather sole striking then "
-            "releasing with a faint dusty tail, tight indoor room, close-mic studio foley, one-shot"
+            "Two crisp leather dress shoe footsteps walking steadily across a dry wooden hallway "
+            "floor, clear heel-toe tap with subtle wood board resonance, close-mic studio foley, "
+            "dry indoor room"
         ),
-        duration_seconds=1.6, prompt_influence=0.45,
+        duration_seconds=1.4, prompt_influence=0.50,
     ),
     "slap": SfxSpec(
         key="slap", label="耳光", category="击打", group="动作",
         envelope_profile="transient",
         prompt=(
-            "A bare hand striking a cheek, sharp fleshy slap with a brief wet contact and a "
-            "quick head turn, dry close-mic studio foley, single clean one-shot, tight indoor room"
+            "One sharp dramatic open-palm face slap, crisp snapping skin impact with tight punchy "
+            "mid-range crack and fast dry decay, close-mic anime drama foley, dry indoor room"
         ),
-        duration_seconds=1.1, prompt_influence=0.55,
+        duration_seconds=0.9, prompt_influence=0.60,
     ),
     "punch": SfxSpec(
         key="punch", label="拳击", category="击打", group="动作",
         envelope_profile="transient",
         prompt=(
-            "A gloved fist hitting a padded body, dense mid-frequency thump with a leather "
-            "crease and a short body bounce, close-mic studio foley, single clean one-shot, "
-            "dry indoor room"
+            "One heavy bare-knuckle punch landing squarely, tight sub-bass body thud layered with "
+            "a crisp flesh impact snap, dry close-mic studio foley, fast clean decay"
         ),
-        duration_seconds=1.2, prompt_influence=0.55,
+        duration_seconds=1.0, prompt_influence=0.60,
     ),
     "sword_clash": SfxSpec(
         key="sword_clash", label="刀剑交击", category="击打", group="动作",
@@ -223,10 +221,10 @@ SPECS: dict[str, SfxSpec] = {
         key="crash", label="撞击", category="爆炸", group="环境",
         envelope_profile="transient",
         prompt=(
-            "A heavy debris crash of metal and wood collapsing, sharp impact burst then "
-            "scattered pieces tumbling and settling, wide exterior space, single clean one-shot"
+            "A sudden heavy collision impact, solid wooden furniture and metallic clutter smashing "
+            "together in one explosive burst followed by brief settling clatter, tight indoor room"
         ),
-        duration_seconds=1.3, prompt_influence=0.55,
+        duration_seconds=1.3, prompt_influence=0.60,
     ),
     "glass_shatter": SfxSpec(
         key="glass_shatter", label="玻璃碎裂", category="碎裂", group="环境",
@@ -241,20 +239,19 @@ SPECS: dict[str, SfxSpec] = {
         key="thunder", label="雷声", category="爆炸", group="环境",
         envelope_profile="loop_cue",
         prompt=(
-            "Rolling distant thunder across an open sky, low sub-bass rumble building then "
-            "breaking into a crack and a long rolling decay, wide exterior ambience, "
-            "loopable ambience"
+            "A dramatic close lightning crack followed immediately by a deep rolling thunder "
+            "rumble echoing across storm clouds, clear high transient snap into heavy bass tail"
         ),
-        duration_seconds=2.4, prompt_influence=0.40,
+        duration_seconds=2.5, prompt_influence=0.50,
     ),
     "cloth_rustle": SfxSpec(
         key="cloth_rustle", label="衣料摩擦", category="摩擦", group="动作",
         envelope_profile="transition",
         prompt=(
-            "Coarse fabric shifting across skin, soft woven cloth rubbing and sliding with a "
-            "faint cotton brush, tight indoor room, close-mic studio foley, one-shot"
+            "Quick crisp movement of a cotton jacket sleeve and shirt fabric brushing sharply as "
+            "someone turns suddenly, clean dry textile rustle, close-mic studio foley"
         ),
-        duration_seconds=1.6, prompt_influence=0.45,
+        duration_seconds=1.2, prompt_influence=0.55,
     ),
     "whoosh": SfxSpec(
         key="whoosh", label="破空", category="摩擦", group="转场",
@@ -269,19 +266,19 @@ SPECS: dict[str, SfxSpec] = {
         key="applause", label="掌声", category="人群", group="转场",
         envelope_profile="loop_cue",
         prompt=(
-            "A small crowd clapping in unison, many soft palm impacts overlapping and swelling "
-            "into a continuous shimmer of applause, wide hall ambience, loopable ambience"
+            "A polite small indoor audience clapping hands steadily, clear individual hand claps "
+            "audible inside warm room acoustics, even medium tempo applause"
         ),
-        duration_seconds=2.4, prompt_influence=0.45,
+        duration_seconds=2.4, prompt_influence=0.50,
     ),
     "clock_tick": SfxSpec(
         key="clock_tick", label="钟表滴答", category="钟表", group="环境",
         envelope_profile="loop_cue",
         prompt=(
-            "A mechanical wall clock ticking, tiny wooden escapement clicks marking every second "
-            "with a faint winding resonance, quiet interior room, loopable ambience"
+            "A clear vintage mechanical clock ticking steadily in a quiet room, crisp alternating "
+            "tick and tock metallic escapement clicks at one second intervals, dry close-mic"
         ),
-        duration_seconds=2.0, prompt_influence=0.40, loop=True,
+        duration_seconds=2.0, prompt_influence=0.55,
     ),
     "page_turn": SfxSpec(
         key="page_turn", label="翻页", category="纸页", group="环境",
@@ -296,10 +293,10 @@ SPECS: dict[str, SfxSpec] = {
         key="camera_shutter", label="快门", category="相机", group="道具",
         envelope_profile="transient",
         prompt=(
-            "A camera shutter firing, compact mechanical blades snapping open then closing with "
-            "a crisp metallic tick, close-mic studio foley, single clean one-shot"
+            "A classic DSLR mechanical camera shutter click, crisp two-stage metallic mirror slap "
+            "and shutter release snap, dry close-mic studio foley, single clean shot"
         ),
-        duration_seconds=0.9, prompt_influence=0.45,
+        duration_seconds=0.8, prompt_influence=0.60,
     ),
     "car_horn": SfxSpec(
         key="car_horn", label="鸣笛", category="交通", group="道具",
@@ -323,28 +320,28 @@ SPECS: dict[str, SfxSpec] = {
         key="phone_ringing", label="电话铃响", category="通讯", group="道具",
         envelope_profile="loop_cue",
         prompt=(
-            "An old mobile phone ringing on a hard surface, repetitive electronic ringtone "
-            "warbling with a hollow plastic resonance, tight indoor room, loopable ambience"
+            "A clear classic digital telephone ringtone ringing twice, bright dual-tone electronic "
+            "bell trill repeating cleanly in a quiet indoor office"
         ),
-        duration_seconds=2.4, prompt_influence=0.45,
+        duration_seconds=2.4, prompt_influence=0.55,
     ),
     "phone_vibrating": SfxSpec(
         key="phone_vibrating", label="手机震动", category="通讯", group="道具",
         envelope_profile="loop_cue",
         prompt=(
-            "A smartphone vibrating on a wooden desk, low buzzing motor pulsing in short bursts "
-            "while the body slides slightly, close-mic studio foley, loopable ambience"
+            "A smartphone vibrating twice on a wooden desk, distinct rhythmic low-frequency haptic "
+            "buzz bursts resonating briefly against solid wood, close-mic indoor"
         ),
-        duration_seconds=2.0, prompt_influence=0.40, loop=True,
+        duration_seconds=2.0, prompt_influence=0.55,
     ),
     "phone_call": SfxSpec(
         key="phone_call", label="通话接通", category="通讯", group="道具",
         envelope_profile="loop_cue",
         prompt=(
-            "A phone call connecting, brief dial tone then a clean click and a hollow line tone "
-            "opening up, tight indoor room, one-shot"
+            "Picking up a phone call on a smartphone, a soft short button tap followed by a crisp "
+            "electronic connect chime beep and clean receiver click"
         ),
-        duration_seconds=2.0, prompt_influence=0.40,
+        duration_seconds=1.4, prompt_influence=0.55,
     ),
     "phone_unavailable": SfxSpec(
         key="phone_unavailable", label="忙音", category="通讯", group="道具",
@@ -458,11 +455,11 @@ SPECS: dict[str, SfxSpec] = {
         key="rain_window", label="雨打窗户", category="天气", group="环境",
         envelope_profile="loop_cue",
         prompt=(
-            "Rain pattering against a window pane, dense droplets ticking on glass with a soft "
-            "flowing sheet of water and distant gutter drips, quiet indoor window perspective, "
-            "loopable ambience"
+            "Steady gentle rain tapping lightly against a glass windowpane from inside a cozy "
+            "quiet room, crisp clear individual raindrop ticks on glass with soft muffled rain "
+            "outside"
         ),
-        duration_seconds=2.6, prompt_influence=0.35, loop=True,
+        duration_seconds=2.6, prompt_influence=0.50,
     ),
     "sword_draw": SfxSpec(
         key="sword_draw", label="利刃出鞘", category="击打", group="动作",
@@ -500,7 +497,7 @@ SPECS: dict[str, SfxSpec] = {
         ),
         duration_seconds=2.6, prompt_influence=0.35, loop=True,
     ),
-    # ---------------- 自定义新增 18 条（source="custom"）----------------
+    # ---------------- 自定义新增 16 条（source="custom"）----------------
     "knock_door": SfxSpec(
         key="knock_door", label="敲门", category="门", group="动作",
         envelope_profile="transient",
@@ -590,24 +587,6 @@ SPECS: dict[str, SfxSpec] = {
             "heartbeat in a quiet hospital ward, close indoor room, loopable ambience"
         ),
         duration_seconds=2.2, prompt_influence=0.40, loop=True, source="custom",
-    ),
-    "sigh_breath": SfxSpec(
-        key="sigh_breath", label="叹气", category="生理", group="动作",
-        envelope_profile="transient",
-        prompt=(
-            "A soft weary sigh from a human throat, breathy exhale sliding down into a quiet "
-            "release of air, tight close-mic studio foley, single clean one-shot"
-        ),
-        duration_seconds=1.2, prompt_influence=0.45, source="custom",
-    ),
-    "chuckle_soft": SfxSpec(
-        key="chuckle_soft", label="轻笑", category="生理", group="动作",
-        envelope_profile="transient",
-        prompt=(
-            "A low soft chuckle, brief breathy voiced laugh with a gentle vocal flutter fading "
-            "into a short smile, close-mic studio foley, one-shot"
-        ),
-        duration_seconds=1.1, prompt_influence=0.45, source="custom",
     ),
     "camera_flash": SfxSpec(
         key="camera_flash", label="相机闪光", category="相机", group="道具",

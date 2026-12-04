@@ -467,7 +467,6 @@ def test_preset_gap26_covers_required_keys() -> None:
         "flashback_chime",
         "tension_riser",
         "deep_impact",
-        "record_scratch",
         "sparkle_ding",
         "heartbeat_fast",
         "heel_footstep",
@@ -476,14 +475,12 @@ def test_preset_gap26_covers_required_keys() -> None:
         "door_lock",
         "paper_rustle",
         "rain_window",
-        "sword_draw",
         "heavy_thud",
         "crowd_gasp",
         "wind_howl",
         # SOURCES_CC0.json 里来源为空的合成占位音
         "crash",
         "door_slam",
-        "gasp",
         "heart_thump",
         "phone_call",
         "phone_msg",
@@ -493,7 +490,9 @@ def test_preset_gap26_covers_required_keys() -> None:
         "whoosh",
     }
     assert expected <= keys
-    assert len(specs) == 26
+    assert len(specs) == 23
+    # 用户侧已停用的 3 条内置音效不再纳入补齐预置
+    assert not (keys & {"gasp", "record_scratch", "sword_draw"})
 
 
 def test_preset_builtin40_matches_internal_catalog() -> None:
@@ -510,6 +509,26 @@ def test_preset_extra_has_catalogue_and_labels() -> None:
         assert spec.group in {"动作", "环境", "转场", "道具"}
         assert spec.category
         assert spec.envelope_profile in {"transient", "transition", "loop_cue"}
+
+
+def test_retired_custom_sfx_removed_from_dictionary() -> None:
+    """sigh_breath / chuckle_soft 已彻底移除（自定义槽位清理）。"""
+    extra_keys = {spec.key for spec in gen.build_preset("extra")}
+    assert not (extra_keys & {"sigh_breath", "chuckle_soft"})
+    assert "sigh_breath" not in gen.SPECS
+    assert "chuckle_soft" not in gen.SPECS
+
+
+def test_retired_builtin_sfx_not_in_gap_and_extra() -> None:
+    """gasp / record_scratch / sword_draw 仍属内置目录契约，但不得再进补齐/扩展预置。"""
+    gap = {spec.key for spec in gen.build_preset("gap26")}
+    extra = {spec.key for spec in gen.build_preset("extra")}
+    retired = {"gasp", "record_scratch", "sword_draw"}
+    assert not (gap & retired)
+    assert not (extra & retired)
+    # 内置目录定义保持完整（历史回归依赖 SFX_CUE_CATALOG 40 条）
+    builtin = {spec.key for spec in gen.build_preset("builtin40")}
+    assert retired <= builtin
 
 
 def test_prompts_follow_four_element_guideline() -> None:
@@ -533,5 +552,5 @@ def test_spec_keys_are_unique_across_presets() -> None:
     extra = {spec.key for spec in gen.build_preset("extra")}
     assert gap <= builtin
     assert not (extra & builtin)
-    assert len(gap) == 26
+    assert len(gap) == 23
     assert len(builtin) == 40

@@ -50,6 +50,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import shutil
@@ -131,10 +132,19 @@ CUSTOM_SOURCE_TYPE = "elevenlabs"
 class ElevenLabsError(RuntimeError):
     """ElevenLabs API 调用失败（含 HTTP 状态码，便于上层判断是否降级）。"""
 
-    def __init__(self, message: str, *, status: int | None = None, body: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        body: str = "",
+        retryable: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.body = body
+        #: 网络层抖动（连接被重置 / 读超时）标记为可重试。
+        self.retryable = retryable
 
 
 # --------------------------------------------------------------------------
@@ -230,7 +240,11 @@ def http_request(
         headers_map = dict(exc.headers.items()) if exc.headers else {}
         return int(exc.code), body, headers_map
     except urllib.error.URLError as exc:
-        raise ElevenLabsError(f"网络请求失败：{exc.reason}") from exc
+        raise ElevenLabsError(f"网络请求失败：{exc.reason}", retryable=True) from exc
+    except (http.client.HTTPException, ConnectionError, TimeoutError, OSError) as exc:
+        # 连接被对端重置（http.client.RemoteDisconnected）、读超时等网络层抖动：
+        # 归类为可重试，避免整批音效生成被一条瞬时故障打断。
+        raise ElevenLabsError(f"网络请求失败：{exc}", retryable=True) from exc
 
 
 def fetch_subscription(api_key: str, *, timeout: float = 30.0) -> dict[str, Any] | None:
@@ -343,14 +357,26 @@ def generate_sound(
 
     while True:
         attempts += 1
-        status, body, _ = http_request(
-            "POST",
-            f"{API_BASE}{SOUND_GENERATION_PATH}",
-            api_key=api_key,
-            payload=payload,
-            params={"output_format": output_format},
-            timeout=timeout,
-        )
+        try:
+            status, body, _ = http_request(
+                "POST",
+                f"{API_BASE}{SOUND_GENERATION_PATH}",
+                api_key=api_key,
+                payload=payload,
+                params={"output_format": output_format},
+                timeout=timeout,
+            )
+        except ElevenLabsError as exc:
+            # 网络层抖动（连接重置 / 超时）按指数退避重试，不丢弃整条音效。
+            if not exc.retryable or attempts > max_retries:
+                raise ElevenLabsError(
+                    f"生成 {spec.key} 失败：{exc}" + (f"（已重试 {attempts - 1} 次）" if exc.retryable else ""),
+                    status=exc.status,
+                    body=exc.body,
+                    retryable=exc.retryable,
+                ) from exc
+            sleep(backoff_s * (2 ** (attempts - 1)))
+            continue
         if status == 200:
             meta = {
                 "model_id": used_model,
@@ -629,7 +655,7 @@ def sync_manifest(
             _manifest_meta_for_sync(spec, manifest.get(spec.key) or {}),
             result,
             dest=dest,
-            stamp=False,
+            stamp=spec.key not in manifest,
         )
         rows.append({"key": spec.key, "status": "ok", "path": str(target), **result})
     save_manifest(manifest_path, manifest)

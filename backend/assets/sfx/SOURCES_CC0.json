@@ -167,14 +167,6 @@
     "sound_id": "188851",
     "warnings": []
   },
-  "gasp": {
-    "duration_ms": 700,
-    "lufs": -16.05,
-    "mean_volume_db": -21.7,
-    "normalized": true,
-    "normalized_at": "2026-11-30T09:38:57",
-    "warnings": []
-  },
   "glass_shatter": {
     "author": "abstraktgene...",
     "duration_ms": 630,

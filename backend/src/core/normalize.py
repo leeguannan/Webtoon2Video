@@ -213,11 +213,19 @@ def sfx_group_of(sfx_key: str, *, assets_dir: str | Path | None = None) -> str:
     Patch v4.42：音效资源管理器顶部的分段按钮用这一层做粗筛；
     找不到键时返回空串（前端按「未归类」处理，不丢条目）。
 
-    Patch v4.43：改查**动态生效曲库**（内置 24 条 + 用户自定义条目），
+    Patch v4.43：改查**动态生效曲库**（内置 40 条 + 用户自定义条目），
     传入 ``assets_dir`` 可指定另一个资产根目录。
+
+    Patch v4.61：生效曲库里找不到时**回落到静态目录**。
+    「分组」是曲库契约的一部分，不该跟着用户在本机的停用清单漂移：
+    否则停用一个内置音效会让按目录语义工作的既有链路（分组筛选、
+    静态契约测试）跟着失真。
     """
     key = str(sfx_key or "").strip().lower()
     for entry in get_effective_sfx_catalog(assets_dir=assets_dir):
+        if entry["key"] == key:
+            return entry.get("group") or ""
+    for entry in SFX_CUE_CATALOG:
         if entry["key"] == key:
             return entry.get("group") or ""
     return ""
@@ -229,12 +237,16 @@ def sfx_fallback_key(sfx_key: str, *, assets_dir: str | Path | None = None) -> s
     Patch v4.38：Stage 7 找不到 ``sfx/<key>.*`` 真实素材时，用它回源复用通用音效。
 
     Patch v4.43：改查**动态生效曲库**，自定义音效也能配自己的兜底。
+
+    Patch v4.61：生效曲库里找不到时**回落到静态兜底表**。
+    兜底关系写在静态目录里（:data:`SFX_CUE_FALLBACKS`），属于契约而非
+    「当前是否可选」——停用一个音效不该改写它的兜底链。
     """
     key = str(sfx_key or "").strip().lower()
     for entry in get_effective_sfx_catalog(assets_dir=assets_dir):
         if entry["key"] == key:
             return entry.get("fallback_key") or ""
-    return ""
+    return SFX_CUE_FALLBACKS.get(key, "")
 
 
 # --------------------------------------------------------------------------
@@ -445,11 +457,39 @@ def get_effective_sfx_keys(
 
 
 def is_valid_sfx_key(sfx_key: str, assets_dir: str | Path | None = None) -> bool:
-    """判断一个音效键在**当前生效曲库**里是否合法。"""
+    """判断一个音效键在**当前生效曲库**里是否合法。
+
+    Patch v4.61：这是「**能不能选用**」的判定 —— 本机停用（``hidden``）的
+    内置音效在这里返回 ``False``，因此不会出现在音效库 UI、S4 推荐目录与
+    建议栏里。
+    """
     key = str(sfx_key or "").strip().lower()
     if not key:
         return False
     return key in get_effective_sfx_keys(assets_dir=assets_dir)
+
+
+def is_known_sfx_key(sfx_key: str, assets_dir: str | Path | None = None) -> bool:
+    """判断一个音效键是否**目录里存在**（静态内置目录 ∪ 生效的自定义条目）。
+
+    与 :func:`is_valid_sfx_key` 的区别：**不看本机停用清单**。
+
+    Patch v4.61：内置 40 条是**曲库契约**（分组、兜底、白名单都写死在
+    :data:`SFX_CUE_CATALOG` 里），本机停用某一条只该影响「可见 / 可选用」，
+    不该让剧本归一化把既有 ``sfx_cue`` 静默抹掉——否则同一份代码在不同
+    机器（有无停用清单）上归一化结果会漂移，既有契约测试也会跟着失真。
+    自定义条目则相反：被停用即视为用户已删除，直接不算「已知」。
+    """
+    key = str(sfx_key or "").strip().lower()
+    if not key:
+        return False
+    if key in SFX_CUE_KEYS:
+        return True
+    return any(
+        entry["key"] == key
+        for entry in get_effective_sfx_catalog(assets_dir=assets_dir)
+        if entry["key"] not in SFX_CUE_KEYS
+    )
 
 
 
@@ -1619,7 +1659,10 @@ def normalize_script_payload(
         sfx_cue_raw = item.get("sfx_cue")
         sfx_cue = coerce_str(sfx_cue_raw).lower() if sfx_cue_raw is not None else ""
         sfx_cue = SFX_CUE_ALIASES.get(sfx_cue, sfx_cue)
-        if not is_valid_sfx_key(sfx_cue):
+        # Patch v4.61：白名单判定用「目录里存在」（静态内置目录 ∪ 生效自定义），
+        # 不受本机停用清单影响——停用只该管住「能不能选用」，不该让既有剧本里
+        # 已经写好的 sfx_cue 被静默抹掉（否则归一化结果随本机配置漂移）。
+        if not is_known_sfx_key(sfx_cue):
             sfx_cue = None
         # Patch v4.40：音效在本句内的落点（start / mid / end），非法值回落到 start。
         sfx_position = coerce_str(item.get("sfx_position")).strip().lower()
