@@ -26,13 +26,13 @@
 
 ## 测试跑法（最重要）
 
-后端共 **1672** 条 pytest 用例（90 个测试文件，实测 2026-12-04），`pytest-xdist` 已装在 `backend/.venv`。
+后端共 **1675** 条 pytest 用例（90 个测试文件，实测 2026-12-04），`pytest-xdist` 已装在 `backend/.venv`。
 **开发期默认只跑快档，交付前再跑一次全量。**
 
 ```bash
 cd backend
 
-# 1) 快速回归（日常小改动）：纯单测 + API，跳过重型 ffmpeg，约 16 秒
+# 1) 快速回归（日常小改动）：纯单测 + API，跳过重型 ffmpeg，约 17 秒
 .venv/bin/python -m pytest -n auto -m "not slow"
 
 # 2) 定向验证（改了某个模块就跑它），例：
@@ -48,7 +48,7 @@ cd backend
   视频编码 `libx264` 为 0 次——这些调用测的正是「裁剪后真实时长」，砍掉会丢断言，故保留。
 - `--dist loadfile` 让同一文件的用例固定在一个 worker，module 级 fixture 不重复执行，
   全量档比默认 `--dist load` 快约 1/3。
-- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 1672 条。
+- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 1675 条。
 
 前端检查：
 
@@ -63,13 +63,13 @@ npm run build           # 构建
 cd backend && /opt/homebrew/bin/ruff check src tests
 ```
 
-### 耗时对比（Apple M3 / 8 核，2026-12-04 实测 1672 条）
+### 耗时对比（Apple M3 / 8 核，2026-12-04 实测 1675 条）
 
 | 场景 | 用例数 | 耗时 |
 | :--- | :--- | :--- |
-| 全量串行 `pytest` | 1672 | 1m35s |
-| 快档 `pytest -n auto -m "not slow"` | 1630 | 16s |
-| 全量并发 `pytest -n auto --dist loadfile` | 1672 | 36s |
+| 全量串行 `pytest` | 1675 | 1m37s |
+| 快档 `pytest -n auto -m "not slow"` | 1633 | 17s |
+| 全量并发 `pytest -n auto --dist loadfile` | 1675 | 36s |
 
 > 历史基准（v4.4x 时期、880 条时代）：全量串行 5m59s → 58s，全量并发 46s，
 > `--dist loadfile` 再快 1/3 到 30s。用例数翻倍后绝对值上升，但相对收益一致。

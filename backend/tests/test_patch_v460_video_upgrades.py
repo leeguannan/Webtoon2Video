@@ -1090,3 +1090,170 @@ def test_render_segment_uses_baked_motion_frame_sequence(tmp_path, monkeypatch) 
     )
     args = captured["args"]
     assert str(frames_dir / "frame_%06d.jpg") in args
+
+
+# --------------------------------------------------------------------------
+# 九、v4.60 复核修复：主入口实跑（render_timeline / render_episode）
+# --------------------------------------------------------------------------
+def _episode_workspace(root: Path):
+    """造一话最小可渲染工作区（Stage 6 产物形态：时间轴 + 字幕 PNG + 面板）。"""
+    from core.schemas import save_model
+
+    episode_dir = root / "episodes" / "ep_001"
+    plan_dir = episode_dir / "06_plan"
+    (plan_dir / "subtitles").mkdir(parents=True, exist_ok=True)
+    (episode_dir / "02_panels").mkdir(parents=True, exist_ok=True)
+
+    _write_pattern_png(episode_dir / "02_panels" / "panel_000.png", (900, 1400))
+    _write_png(plan_dir / "subtitles" / "0001.png", (400, 120), color=(250, 250, 250))
+
+    scene = TimelineScene(
+        scene_index=0,
+        beat_id="b0",
+        panel_id="p_000",
+        image_path="02_panels/panel_000.png",
+        start_ms=0,
+        end_ms=1000,
+        duration_ms=1000,
+        motion=CameraMotion.ZOOM_IN,
+    )
+    timeline = RenderTimeline(
+        episode_id="ep_001",
+        aspect_ratio="9:16",
+        width=1080,
+        height=1920,
+        fps=30,
+        total_duration_ms=1000,
+        scenes=[scene],
+        audios=[],
+        subtitles=[_subtitle_line()],
+        sfx_events=[],
+    )
+    save_model(timeline, plan_dir / "timeline.json")
+    return episode_dir, timeline
+
+
+def _install_offline_render_mocks(monkeypatch, captured: dict) -> None:
+    """把外部 ffmpeg 调用替换成假实现，只留「渲染主流程」真跑。
+
+    * ``run_ffmpeg``：记录参数（含 ffmpeg_bin）并写出假 mp4；
+    * ``_prepare_audio`` / ``_mix_and_master_audio``：备音与母带（真跑要拉 ffmpeg）；
+    * ``_prepare_background``：背景预渲染（真跑要拉 ffmpeg，且产物得是真 PNG
+      才能被 OpenCV 亚像素引擎读取）。
+    """
+    import stages.s7_renderer as s7_renderer
+
+    def _fake_run_ffmpeg(args, *, ffmpeg_bin="ffmpeg", timeout_s=3600):
+        captured.setdefault("ffmpeg_bins", []).append(ffmpeg_bin)
+        captured.setdefault("args", []).append(list(args))
+        Path(args[-1]).write_bytes(b"fake-mp4")
+        return ""
+
+    def _fake_prepare_audio(*args, **kwargs):
+        work_dir = Path(kwargs["work_dir"])
+        work_dir.mkdir(parents=True, exist_ok=True)
+        voice = work_dir / "voice.wav"
+        voice.write_bytes(b"fake-wav")
+        return voice, None, None
+
+    def _fake_mix_master(*args, **kwargs):
+        work_dir = Path(kwargs["work_dir"])
+        work_dir.mkdir(parents=True, exist_ok=True)
+        master = work_dir / "master.wav"
+        master.write_bytes(b"fake-wav")
+        return master
+
+    def _fake_prepare_background(image_path, out_path, **kwargs):
+        _write_png(Path(out_path), (1080, 1920), color=(28, 28, 36))
+        return Path(out_path)
+
+    monkeypatch.setattr(s7_renderer, "run_ffmpeg", _fake_run_ffmpeg)
+    monkeypatch.setattr(s7_renderer, "_prepare_audio", _fake_prepare_audio)
+    monkeypatch.setattr(s7_renderer, "_mix_and_master_audio", _fake_mix_master)
+    monkeypatch.setattr(s7_renderer, "_prepare_background", _fake_prepare_background)
+
+
+def test_render_timeline_with_subpixel_motion_does_not_crash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """复核修复 #1：开启亚像素运镜后，render_timeline 主入口不得抛 AttributeError。
+
+    回归背景：``motion_frame_dirs`` 的键是 **int（scene_index）**，旧代码在
+    ``_encode_segments`` 里把它当 ``TimelineScene`` 对象解包（``scene.scene_index``），
+    只要本话有 1 个场景被烘焙就必现 ``AttributeError: 'int' object has no
+    attribute 'scene_index'``。原单测直接调 ``_render_segment``，绕过了这段切片逻辑。
+    """
+    import stages.s7_renderer as s7_renderer
+
+    captured: dict = {}
+    _install_offline_render_mocks(monkeypatch, captured)
+
+    segment_kwargs: list[dict] = []
+    original_render_segment = s7_renderer._render_segment
+
+    def _spy_render_segment(**kwargs):
+        segment_kwargs.append(kwargs)
+        return original_render_segment(**kwargs)
+
+    monkeypatch.setattr(s7_renderer, "_render_segment", _spy_render_segment)
+
+    episode_dir, timeline = _episode_workspace(tmp_path)
+    out_path = tmp_path / "out" / "ep_001.mp4"
+    s7_renderer.render_timeline(
+        timeline,
+        episode_dir=episode_dir,
+        out_path=out_path,
+        ffmpeg_bin="ffmpeg",
+        work_dir=tmp_path / "work",
+        video_encoder="libx264",
+        enable_subpixel_motion=True,
+    )
+
+    assert out_path.is_file()
+    # 1) 切片传下去的是 int 键（不是 TimelineScene 对象）。
+    assert segment_kwargs, "分段渲染应该被调用"
+    motion_dirs = segment_kwargs[0]["motion_frame_dirs"]
+    assert list(motion_dirs) == [0]
+    assert all(isinstance(key, int) for key in motion_dirs)
+    # 2) 前景输入真的换成了烘焙出来的帧序列。
+    joined = " ".join(" ".join(args) for args in captured["args"])
+    assert "frame_%06d.jpg" in joined
+
+
+def test_render_episode_prefers_config_ffmpeg_bin_then_explicit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """复核修复 #2：``render_episode`` 的 ffmpeg 解析优先级。
+
+    显式参数 > 作品配置（``config.render.ffmpeg_bin``）> 默认 "ffmpeg"。
+    旧签名的默认值是非空字符串 ``"ffmpeg"``，``"ffmpeg" or settings...`` 恒取
+    ``"ffmpeg"``，导致「只传 config、漏传 ffmpeg_bin」的调用方静默忽略配置里的
+    ffmpeg 路径（例如配了 ffmpeg-full 想启用 libass 烧录，却悄悄走回系统 ffmpeg）。
+    """
+    from core.config import AppConfig
+
+    import stages.s7_renderer as s7_renderer
+
+    cfg = AppConfig()
+    cfg.render = cfg.render.model_copy(update={"ffmpeg_bin": "/custom/ffmpeg-full"})
+
+    # --- 省略 ffmpeg_bin → 用配置里的路径 ---
+    captured: dict = {}
+    _install_offline_render_mocks(monkeypatch, captured)
+    root_a = tmp_path / "a"
+    root_a.mkdir()
+    _episode_workspace(root_a)
+    s7_renderer.render_episode(root_a, 1, config=cfg)
+    assert captured["ffmpeg_bins"], "render_episode 应该真的调用了 ffmpeg"
+    assert set(captured["ffmpeg_bins"]) == {"/custom/ffmpeg-full"}
+
+    # --- 显式传 ffmpeg_bin → 显式参数优先 ---
+    captured_b: dict = {}
+    _install_offline_render_mocks(monkeypatch, captured_b)
+    root_b = tmp_path / "b"
+    root_b.mkdir()
+    _episode_workspace(root_b)
+    s7_renderer.render_episode(root_b, 1, config=cfg, ffmpeg_bin="/explicit/ffmpeg")
+    assert captured_b["ffmpeg_bins"]
+    assert set(captured_b["ffmpeg_bins"]) == {"/explicit/ffmpeg"}
+

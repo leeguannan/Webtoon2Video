@@ -383,4 +383,106 @@ $ npx tsc --noEmit && npm run build
 **提交状态**：待用户显式下令（本批涉及 8 个文件：后端 4 源文件 + 1 测试文件 + 文档 3 处，
 外加第一批已提交的 `1d9bcaf`）。
 
+## 九、复核修复（第三批）：两处只在主入口触发的隐患
+
+第二批合入后做了一次**主入口路径复核**（不再只测底层函数），抓到两处隐患，
+外加一处同源误报。三处都只在「走真实上层入口」时才会暴露。
+
+### 隐患 1｜开启亚像素运镜后 `render_timeline` 必现 `AttributeError`
+
+**位置**：`backend/src/stages/s7_renderer.py` → `_encode_segments` 组装 `segment_kwargs`。
+
+**根因**：`motion_frame_dirs` 的键**本来就是 int（`scene_index`）**——
+`_bake_subpixel_motion_frames` 返回 `dict[int, Path]`，`_render_segment` 也按
+`int(scene.scene_index)` 取键。但切片那段代码把键当 `TimelineScene` 对象解包：
+
+```python
+# 旧（必崩）
+"motion_frame_dirs": {
+    int(scene.scene_index): path
+    for scene, path in motion_frame_dirs.items()   # ← scene 其实是 int
+    if int(scene.scene_index) in seg_scene_indices
+},
+```
+
+只要开启 `enable_subpixel_motion` 且本话**至少有 1 个场景被烘焙**，
+`scene.scene_index` 就会抛 `AttributeError: 'int' object has no attribute 'scene_index'`。
+
+**为什么上一轮没抓到**：原单测 `test_render_segment_uses_baked_motion_frame_sequence`
+直接调底层的 `_render_segment(..., motion_frame_dirs={0: frames_dir})`，
+**绕过了 `render_timeline` 里这段切片逻辑**——单测全绿、真机必崩的典型样本。
+
+**修复**：按 int 键切片（owner 就是这段切片代码，烘焙与取键逻辑一个字没动）：
+
+```python
+"motion_frame_dirs": {
+    int(scene_idx): path
+    for scene_idx, path in motion_frame_dirs.items()
+    if int(scene_idx) in seg_scene_indices
+},
+```
+
+### 隐患 2｜`render_episode` 的默认参数会覆盖 `config.render.ffmpeg_bin`
+
+**位置**：`backend/src/stages/s7_renderer.py` → `render_episode` 签名与 ffmpeg 解析。
+
+**根因**：`ffmpeg_bin` 的默认值是非空字符串 `"ffmpeg"`，于是
+
+```python
+resolved_ffmpeg = str(ffmpeg_bin or settings.render.ffmpeg_bin)
+```
+
+里的 `or` **恒取左值**——任何「传了 `config` 但省略 `ffmpeg_bin`」的调用，
+都会静默忽略配置里的 ffmpeg 路径（例如用户配了 `ffmpeg-full` 想启用 libass 烧录，
+却悄悄走回系统 ffmpeg，界面配置形同虚设）。
+
+**修复**：默认值改成 `None`，解析改成三段优先级：
+
+```python
+ffmpeg_bin: str | None = None,          # 签名
+resolved_ffmpeg = str(ffmpeg_bin or settings.render.ffmpeg_bin or "ffmpeg")
+```
+
+显式传参 > 作品配置 > 默认 `"ffmpeg"`。
+（生产调用方 `web/job_runner.py` / `cli.py` 本来就显式传 `config.render.ffmpeg_bin`，
+所以历史行为零变化；这条修复补的是「第三方/新调用方只传 config」这条路。）
+
+### 附带修复｜转场链自检器对 `concat=n=1` 的误报
+
+写第三批测试时，单场景话次打印出：
+
+```text
+[s7] 转场链语法自检未通过，降级为硬切拼接：片段 0 的滤镜 'concat' 至少需要 2 个输入，却只收到 1 个：[s0]concat=n=1:v=1:a=0[vcat]
+```
+
+真机验证 `concat=n=1` **完全合法**（`ffmpeg -filter_complex "[0:v]null[a];[a]concat=n=1:v=1:a=0[out]"` → exit 0）：
+自检器把 `concat` 的输入下限写死成 2，单场景话次会白白打印降级告警并走无效分支。
+
+**修复**：`concat` 的实际输入数由 `n=` 决定，改为动态计算——
+`backend/src/stages/s7_parts/s7_filters.py` 新增 `_TRANSITION_DYNAMIC_INPUT_COUNT = {"concat": "n"}`，
+自检时按 `n=` 取值判定（`n=1` → 1 个输入合法；`n=3` 却只喂 2 个输入仍会被拦下）。
+
+### 新增测试（3 条）
+
+| 用例 | 文件 | 覆盖点 |
+| :--- | :--- | :--- |
+| `test_render_timeline_with_subpixel_motion_does_not_crash` | `backend/tests/test_patch_v460_video_upgrades.py` | 真跑 `render_timeline`（`enable_subpixel_motion=True` + `zoom_in` 场景）→ 断言不抛 `AttributeError`、`motion_frame_dirs` 传给分段时是 **int 键**、ffmpeg 参数里出现 `frame_%06d.jpg` |
+| `test_render_episode_prefers_config_ffmpeg_bin_then_explicit` | 同上 | 真跑 `render_episode`：省略 `ffmpeg_bin` → 下游收到 `/custom/ffmpeg-full`；显式传入 → 以 `/explicit/ffmpeg` 优先 |
+| `test_validate_transition_chain_accepts_single_scene_concat` | `backend/tests/test_patch_v460_real_ffmpeg.py` | `concat=n=1` 不误报；`n=3` 只喂 2 个输入仍被拦下 |
+
+前两条**只 mock 外部 ffmpeg / 音频合成调用**
+（`run_ffmpeg`、`_prepare_audio`、`_mix_and_master_audio`、`_prepare_background`），
+`render_timeline` / `render_episode` 主入口**全部真跑**，
+因此「主入口才触发」的缺陷能被这类测试真正拦住。
+
+**RED 证据**（修复前临时回退两处改动）：
+
+```text
+FAILED tests/test_patch_v460_video_upgrades.py::test_render_timeline_with_subpixel_motion_does_not_crash
+FAILED tests/test_patch_v460_video_upgrades.py::test_render_episode_prefers_config_ffmpeg_bin_then_explicit
+E   AssertionError: assert {'ffmpeg'} == {'/custom/ffmpeg-full'}
+```
+
+修复后同两条用例转绿。
+
 

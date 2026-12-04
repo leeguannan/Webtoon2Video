@@ -113,6 +113,12 @@ _TRANSITION_FILTER_INPUTS: dict[str, tuple[int, int | None]] = {
     "concat": (2, None),
 }
 
+#: ``concat`` 的**实际输入数由 ``n=`` 决定**（``n=1`` 只接 1 个输入，FFmpeg 接受），
+#: 所以不能套用固定的「至少 2 个输入」规则——否则单场景话次会被误判成非法链，
+#: 白白打印降级告警并走一遍「降级为硬切」的无效分支。
+#: 这里登记「滤镜名 → 决定输入数的参数名」，自检时按参数值动态计算。
+_TRANSITION_DYNAMIC_INPUT_COUNT: dict[str, str] = {"concat": "n"}
+
 
 #: ``amix`` 单次混合的最大输入数（超过就分组再混，避免滤镜 pad 上限）。
 _MIX_GROUP_SIZE = 16
@@ -599,8 +605,16 @@ def validate_transition_chain(chains: Sequence[str]) -> list[str]:
                 first_filter = False
                 continue
             low, high = _TRANSITION_FILTER_INPUTS[name]
+            # 参数部分（``concat=n=1:v=1:a=0`` → ``n=1:v=1:a=0``）。
+            value = filter_text.split("=", 1)[1] if "=" in filter_text else ""
             if first_filter:
                 # 片段的第一个滤镜直接吃前导的输入 label。
+                dynamic_key = _TRANSITION_DYNAMIC_INPUT_COUNT.get(name)
+                if dynamic_key:
+                    dynamic = re.search(r"(?:^|:)%s=(\d+)" % dynamic_key, value)
+                    if dynamic:
+                        # concat 的输入数 = n（n=1 → 1 个输入；n=3 → 3 个）。
+                        low = int(dynamic.group(1))
                 if len(labels) < low:
                     problems.append(
                         f"片段 {index} 的滤镜 '{name}' 至少需要 {low} 个输入，"
@@ -621,7 +635,6 @@ def validate_transition_chain(chains: Sequence[str]) -> list[str]:
                 )
             # 粘连检测：参数值里出现「已知滤镜名=」说明两个滤镜名被粘在了一起
             # （例如 ``format=yuv420pxfade=transition=...``）。
-            value = filter_text.split("=", 1)[1] if "=" in filter_text else ""
             if value:
                 sticky = re.search(
                     r"(%s)=" % "|".join(sorted(_TRANSITION_FILTER_INPUTS)), value

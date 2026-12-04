@@ -1732,10 +1732,15 @@ def render_timeline(
                 # Patch v4.52：草稿档版式几何与编码参数。
                 "fast_draft": fast_draft,
                 # Patch v4.60：亚像素帧序列（按 scene_index 索引）+ 动态字幕烧录。
+                #
+                # 注意：``motion_frame_dirs`` 的键是 **int（scene_index）**——
+                # ``_bake_subpixel_motion_frames`` 返回 ``dict[int, Path]``，
+                # ``_render_segment`` 也按 ``int(scene.scene_index)`` 取键。
+                # 这里按 int 键切片，千万别把键当成 TimelineScene 对象解包。
                 "motion_frame_dirs": {
-                    int(scene.scene_index): path
-                    for scene, path in motion_frame_dirs.items()
-                    if int(scene.scene_index) in seg_scene_indices
+                    int(scene_idx): path
+                    for scene_idx, path in motion_frame_dirs.items()
+                    if int(scene_idx) in seg_scene_indices
                 },
                 "enable_dynamic_subtitles": enable_dynamic_subtitles,
                 "subtitle_ass_path": subtitle_ass_path,
@@ -1960,7 +1965,11 @@ def render_episode(
     *,
     episode_id: str | None = None,
     bgm_path: str | Path | None = None,
-    ffmpeg_bin: str = "ffmpeg",
+    # Patch v4.60：默认 **None** 而不是 "ffmpeg"——
+    # 非空默认值会让 `ffmpeg_bin or settings.render.ffmpeg_bin` 恒取默认值，
+    # 导致「只传 config、漏传 ffmpeg_bin」的调用方静默忽略配置里的 ffmpeg 路径
+    # （例如用户配了 ffmpeg-full 想启用 libass 烧录，却悄悄走回系统 ffmpeg）。
+    ffmpeg_bin: str | None = None,
     config: AppConfig | None = None,
     title: str | None = None,
     quality: RenderQuality = "final",
@@ -1989,7 +1998,9 @@ def render_episode(
         raise RenderError(f"时间轴解析失败：{timeline_path}（{exc}）") from exc
 
     settings = config or AppConfig()
-    resolved_ffmpeg = str(ffmpeg_bin or settings.render.ffmpeg_bin)
+    # 显式传参优先 → 作品配置里的 ffmpeg 路径 → 默认 "ffmpeg"。
+    # （`ffmpeg_bin` 默认值是 None，所以这里才轮得到 `settings.render.ffmpeg_bin`。）
+    resolved_ffmpeg = str(ffmpeg_bin or settings.render.ffmpeg_bin or "ffmpeg")
 
     resolved_episode_id = str(episode_id or timeline.episode_id or f"ep_{int(episode_no):03d}")
 

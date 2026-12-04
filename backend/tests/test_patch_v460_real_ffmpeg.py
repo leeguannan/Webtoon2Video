@@ -252,3 +252,20 @@ def test_validate_transition_chain_catches_too_many_inputs() -> None:
     problems = validate_transition_chain(broken)
     assert problems, "输入数超限必须被拦下"
     assert any("只接受" in item for item in problems)
+
+
+def test_validate_transition_chain_accepts_single_scene_concat() -> None:
+    """单场景话次 → ``concat=n=1``（1 个输入）**合法**，不得误报降级。
+
+    FFmpeg 实测接受 ``concat=n=1``（exit 0）；自检器若把 concat 的输入下限
+    写死成 2，单场景话次就会白白打印「降级为硬切」告警并走无效分支。
+    """
+    single = ["[s0]concat=n=1:v=1:a=0[vcat]"]
+    assert validate_transition_chain(single) == []
+
+    # 反过来：n=3 却只喂 2 个输入，仍然必须被拦下。
+    broken = ["[s0][s1]concat=n=3:v=1:a=0[vcat]"]
+    problems = validate_transition_chain(broken)
+    assert problems
+    assert any("至少需要 3 个输入" in item for item in problems)
+
