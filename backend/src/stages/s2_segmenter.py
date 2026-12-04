@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sys
@@ -32,6 +31,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from core.io_utils import write_json_atomic
 from core.manifest import STAGE_DIR_NAMES
 from core.schemas import PanelMeta
 from core.style_profiles import StyleProfileSpec
@@ -160,7 +160,9 @@ THIN_STRIP_TEXT_BRIGHT_RATIO = 0.02
 #: 并继承其中的 is_transition_blank 标记。
 PANELS_MANIFEST_FILENAME = "panels.json"
 #: 参与面板清理的图片后缀（Patch 6 清缓存用）。
-_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
+#: PATCH v4.59：历史上本文件在两处各定义了一次（后者覆盖前者、且后者多一个 ``.gif``），
+#: 合并为唯一一份，取值等价于原先实际生效的那一份。
+_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"})
 
 
 class SegmenterError(RuntimeError):
@@ -329,9 +331,6 @@ def list_slice_paths(raw_dir: str | Path) -> list[Path]:
     if not paths:
         raise SegmenterError(f"原始切片目录没有图片：{folder}")
     return paths
-
-
-_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 
 
 # --------------------------------------------------------------------------
@@ -731,9 +730,7 @@ def segment_episode(
             for meta in metas
         ],
     }
-    (target_dir / PANELS_MANIFEST_FILENAME).write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json_atomic(target_dir / PANELS_MANIFEST_FILENAME, manifest)
     return metas
 
 

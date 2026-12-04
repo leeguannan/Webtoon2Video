@@ -512,7 +512,16 @@ def test_frontend_artifacts_present() -> None:
     assert "clear-throat" in tags
     assert "lip-smacking" in tags
 
-    studio = (REPO_ROOT / "src" / "components" / "EpisodeStudioView.tsx").read_text(encoding="utf-8")
+    # PATCH v4.59：审核台已拆分为容器 + src/components/studio/ 子模块，断言按拼接源码核查。
+    components = REPO_ROOT / "src" / "components"
+    studio = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in [
+            components / "EpisodeStudioView.tsx",
+            *sorted((components / "studio").glob("*.ts*")),
+        ]
+        if path.is_file()
+    )
     assert "TtsTagPicker" in studio
     assert "查看原漫" in studio
     assert "noopener noreferrer" in studio

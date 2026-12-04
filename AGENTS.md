@@ -4,6 +4,26 @@
 后端 `backend/`（Python，src-layout，导入根 `backend/src`）。
 总规范见 `WEBTOON2VIDEO_DEV_SPEC.md`，后端细节见 `backend/README.md`。
 
+## 代码组织（v4.59 结构重构后）
+
+原来的四个巨石文件已按职责拆分，**改代码先找对文件，别在门面里改**：
+
+| 关注点 | 去哪改 |
+| :--- | :--- |
+| HTTP 端点（按业务域） | `backend/src/web/routes/*.py`（series / storyboard / script / tts_media / memory / jobs_export） |
+| 请求体定义 | `backend/src/web/schemas.py` |
+| 作品/话次列表怎么拼 | `backend/src/web/workspace_views.py`（`WorkspaceView`） |
+| Stage 4 镜头组范围 / 节奏 / 动效 / 记忆同步 | `backend/src/stages/s4_parts/*.py` |
+| Stage 7 滤镜 / 音频混音 / 段缓存 | `backend/src/stages/s7_parts/*.py` |
+| 审核台子组件与状态 | `src/components/studio/`（`useStudioController.tsx` 是状态中枢） |
+| Raw → Frontend 数据归一 | `src/api/adapters.ts` |
+| 原子写盘 | `backend/src/core/io_utils.py`（`write_text_atomic` / `write_json_atomic`） |
+
+铁律：`web/server.py`、`stages/s4_scriptwriter.py`、`stages/s7_renderer.py` 现在是**门面**——
+它们以 `X as X` 重导出搬走的符号，`from web.server import ...` / `monkeypatch.setattr(s7_renderer, ...)`
+等旧用法必须继续有效。往子模块搬东西时，**不要**在子模块里做「模块级别名快照」去引用门面符号，
+否则 `monkeypatch` 会失效（正确做法：调用时再取属性，或走 `_renderer_proxy` 式的转发）。
+
 ## 测试跑法（最重要）
 
 后端共 **1595** 条 pytest 用例（86 个测试文件，实测 2026-12-03），`pytest-xdist` 已装在 `backend/.venv`。

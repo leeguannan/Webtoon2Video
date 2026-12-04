@@ -81,19 +81,31 @@ import {
   type RenderNotifyPrefs,
 } from './utils/notifications';
 import { formatBytes } from './utils/format';
+import {
+  API_BASE,
+  ApiError,
+  EPISODE_STATUSES,
+  FALLBACK_CONFIG,
+  STAGE_ORDER,
+  STAGE_STATUSES,
+  VIDEO_ENCODER_VALUES,
+  apiFetch,
+  sameJson,
+  seriesIdOf,
+  toEpisodeStatus,
+  toPronunciationRule,
+  toSeriesItem,
+  toStageId,
+  toStageStatus,
+  toStudioConfig,
+  type RawConfig,
+  type RawEpisode,
+  type RawRule,
+  type RawSeries,
+  type RawStoryBible,
+} from './api/adapters';
 
 type NavView = 'catalog' | 'studio' | 'memory' | 'config' | 'sfx';
-
-const STAGE_ORDER: StageId[] = [
-  's0_catalog',
-  's1_crawler',
-  's2_segmenter',
-  's3_vision',
-  's4_scriptwriter',
-  's5_tts',
-  's6_timeline',
-  's7_renderer',
-];
 
 /** 任务模式的中文名（Patch v4.36：三档模式）。 */
 const RUN_MODE_LABELS: Record<RunMode, string> = {
@@ -102,150 +114,10 @@ const RUN_MODE_LABELS: Record<RunMode, string> = {
   full_video: '全流程',
 };
 
-const EPISODE_STATUSES: EpisodeItem['status'][] = [
-  'idle',
-  'queued',
-  'running',
-  'done',
-  'failed',
-];
-
-const STAGE_STATUSES: StageStatus[] = ['pending', 'running', 'done', 'failed'];
-
-const API_BASE = '/api';
-
 /** 后端未就绪时的兜底配置（仅用于渲染，不回写后端）。 */
-const FALLBACK_CONFIG: StudioConfig = {
-  bailianBaseUrl: '',
-  visionModel: '',
-  /** Patch v4.22：后端未就绪时的识图模型下拉兜底。 */
-  visionModelOptions: [
-    'qwen3.7-plus',
-    'qwen-vl-max',
-    'qwen3-vl-plus',
-    'deepseek-v4.1-flash-1017',
-  ],
-  scriptModel: '',
-  storyModel: '',
-  /** Patch v4.47：AI 校正模型（空串 = 沿用脚本模型）。 */
-  calibratorModel: '',
-  /** Patch v4.47：后端未就绪时的校正模型候选兜底。 */
-  calibratorModelOptions: [
-    'qwen4-max',
-    'qwen3.8-max',
-    'qwen3.7-plus',
-    'qwen-plus',
-    'deepseek-v4.1-flash-1017',
-  ],
-  /** Patch v4.47c：S4 出稿后默认不自动校正，先人工改稿再手动触发。 */
-  autoCalibrateAfterS4: false,
-  ttsModel: '',
-  ttsVoice: 'Cherry',
-  maxImageLongEdge: 1280,
-  aspectRatio: '9:16',
-  bgmDuckingDb: -18,
-  /** Patch v4.51：后端未就绪时的视频编码器兜底（与后端默认值一致）。 */
-  videoEncoder: 'auto',
-  /** Patch v4.51：后端未就绪时的分段缓存兜底（与后端默认值一致）。 */
-  enableSegmentCache: true,
-  /** Patch v4.51 收尾：后端未就绪时的章节并发兜底（与后端默认值一致）。 */
-  s4Chapters: 4,
-  /** Patch v4.57：后端未就绪时按默认开启记忆确认门禁。 */
-  requireMemoryConfirmation: true,
-};
-
 /* ------------------------------------------------------------------ *
  * 后端 REST 契约（backend/src/web/server.py）
  * ------------------------------------------------------------------ */
-
-type RawStoryBible = {
-  series_id: string;
-  narration_style: string;
-  characters: CharacterProfile[];
-  plot_threads: PlotThread[];
-  arc_summaries: ArcSummary[];
-  recent_digests: EpisodeDigest[];
-  snapshots_ep_nos: number[];
-};
-
-type RawEpisode = {
-  episode_no: number;
-  episode_id: string;
-  title?: string;
-  publish_date?: string;
-  viewer_url?: string;
-  is_locked?: boolean;
-  selected?: boolean;
-  current_stage?: string;
-  status?: string;
-  video_duration_ms?: number;
-  stages?: EpisodeItem['stages'];
-  panels?: EpisodeItem['panels'];
-  beats?: EpisodeItem['beats'];
-  logs?: string[];
-  archived?: boolean;
-  disk_bytes?: number;
-  reclaimable_bytes?: number;
-  /** Patch v4.52：出片画质状态（正式高清 / 审片草稿）。 */
-  render_status?: EpisodeRenderStatus;
-  /** Patch v4.57：单话记忆确认状态 / 体检摘要 / 闸门阻断话次。 */
-  memory_status?: EpisodeItem['memory_status'];
-  memory_audit_summary?: EpisodeItem['memory_audit_summary'];
-  blocked_by_episode_no?: number | null;
-};
-
-type RawSeries = {
-  series_id: string;
-  series_title: string;
-  list_url?: string;
-  narration_voice_override?: string | null;
-  story_bible: RawStoryBible;
-  episodes: RawEpisode[];
-};
-
-type RawConfig = {
-  bailianBaseUrl: string;
-  visionModel: string;
-  /** Patch v4.22：识图模型候选清单。 */
-  visionModelOptions?: string[];
-  scriptModel: string;
-  /** Patch v3.3 Patch 15：Stage 4A 说书体模型与候选清单。 */
-  storyModel?: string;
-  storyModelOptions?: string[];
-  scriptModelOptions?: string[];
-  /** Patch v4.47：AI 校正模型（空串 = 沿用脚本模型）与候选清单。 */
-  calibratorModel?: string;
-  calibratorModelOptions?: string[];
-  /** Patch v4.47c：S4 出稿后自动运行 AI 校正（后端默认 false）。 */
-  autoCalibrateAfterS4?: boolean;
-  ttsModel: string;
-  ttsVoice: string;
-  /** Patch v3.4 Patch 16：TTS 模型候选 + 两套供应商的音色清单（供下拉与试听）。 */
-  ttsModelOptions?: string[];
-  ttsVoiceOptions?: VoiceOption[];
-  minimaxVoiceOptions?: VoiceOption[];
-  maxImageLongEdge: number;
-  aspectRatio: string;
-  bgmDuckingDb: number;
-  timeoutS?: number;
-  maxRetries?: number;
-  /** Patch v4.51：Stage 7 视频编码器（后端 render.video_encoder，camelCase 下发）。 */
-  videoEncoder?: VideoEncoder;
-  /** Patch v4.51：Stage 7 分段级内容寻址缓存（后端 render.enable_segment_cache）。 */
-  enableSegmentCache?: boolean;
-  /** Patch v4.51 收尾：Stage 4B 章节并发（后端 concurrency.s4_chapters）。 */
-  s4Chapters?: number;
-  /** Patch v4.57：跨话推进前需人工确认上一话记忆（后端默认 true）。 */
-  requireMemoryConfirmation?: boolean;
-};
-
-type RawRule = {
-  id: string;
-  series_id?: string | null;
-  source: string;
-  replacement: string;
-  note?: string;
-};
 
 /**
  * Patch v4.57：带 HTTP 状态码与结构化 detail 的接口错误。
@@ -253,53 +125,6 @@ type RawRule = {
  * 普通调用仍读 ``err.message``（保持旧契约）；记忆闸门 409 / 体检 422 这类
  * 需要程序化分支的场景，可判 ``err.status`` 与 ``err.detail``。
  */
-class ApiError extends Error {
-  readonly status: number;
-  readonly detail: unknown;
-
-  constructor(status: number, message: string, detail: unknown) {
-    super(message);
-    this.name = 'ApiError';
-    this.status = status;
-    this.detail = detail;
-  }
-}
-
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-  });
-  if (!res.ok) {
-    let detail = `${res.status} ${res.statusText}`;
-    let structured: unknown = null;
-    try {
-      const data = await res.json();
-      if (typeof data?.detail === 'string') {
-        detail = data.detail;
-      } else if (Array.isArray(data?.detail) && data.detail.length > 0) {
-        // FastAPI 422 校验错误是对象数组，压成一行人话。
-        detail = data.detail
-          .map((item: { loc?: unknown[]; msg?: string }) => {
-            const field = Array.isArray(item?.loc) ? item.loc.slice(-1)[0] : '';
-            return field ? `${field}: ${item?.msg ?? ''}` : String(item?.msg ?? '');
-          })
-          .join('；');
-      } else if (data?.detail && typeof data.detail === 'object') {
-        // Patch v4.57：结构化 detail（如 409 MEMORY_CONFIRMATION_REQUIRED）。
-        structured = data.detail;
-        const maybeMessage = (data.detail as { message?: unknown }).message;
-        if (typeof maybeMessage === 'string' && maybeMessage) detail = maybeMessage;
-      }
-    } catch {
-      /* 响应体不是 JSON 时保留状态码 */
-    }
-    throw new ApiError(res.status, detail, structured);
-  }
-  if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
-}
-
 async function downloadFromApi(path: string, fallbackName: string): Promise<void> {
   const res = await fetch(`${API_BASE}${path}`);
   if (!res.ok) {
@@ -330,159 +155,14 @@ async function downloadFromApi(path: string, fallbackName: string): Promise<void
  * 后端响应 → 前端类型
  * ------------------------------------------------------------------ */
 
-function toStageId(value: string | undefined): StageId {
-  return STAGE_ORDER.includes(value as StageId) ? (value as StageId) : 's0_catalog';
-}
-
-function toEpisodeStatus(value: string | undefined): EpisodeItem['status'] {
-  return EPISODE_STATUSES.includes(value as EpisodeItem['status'])
-    ? (value as EpisodeItem['status'])
-    : 'idle';
-}
-
-function toStageStatus(value: string | undefined): StageStatus {
-  return STAGE_STATUSES.includes(value as StageStatus)
-    ? (value as StageStatus)
-    : 'pending';
-}
-
-function sameJson(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
 /** 从 episode_id（`{series_id}_ep_001`）反推 series_id。 */
-function seriesIdOf(episodeId: string): string {
-  const idx = episodeId.lastIndexOf('_ep_');
-  return idx > 0 ? episodeId.slice(0, idx) : episodeId;
-}
-
 /**
  * 把后端 series_item 转成前端 SeriesItem。
  * `prev` 用于保持数组引用稳定，避免轮询时打断审核台里正在编辑的草稿。
  */
-function toSeriesItem(raw: RawSeries, prev?: SeriesItem): SeriesItem {
-  const prevEpisodes = prev?.episodes ?? [];
-  const episodes: EpisodeItem[] = (raw.episodes ?? []).map((item) => {
-    const next: EpisodeItem = {
-      episode_no: item.episode_no,
-      episode_id: item.episode_id,
-      title: item.title ?? '',
-      publish_date: item.publish_date ?? '',
-      viewer_url: item.viewer_url ?? '',
-      is_locked: !!item.is_locked,
-      selected: false,
-      current_stage: toStageId(item.current_stage),
-      status: toEpisodeStatus(item.status),
-      video_duration_ms: item.video_duration_ms ?? 0,
-      stages: item.stages ?? [],
-      panels: item.panels ?? [],
-      beats: item.beats ?? [],
-      logs: item.logs ?? [],
-      archived: item.archived ?? false,
-      disk_bytes: item.disk_bytes ?? 0,
-      reclaimable_bytes: item.reclaimable_bytes ?? 0,
-      // Patch v4.52：出片画质状态（没有就是老数据，前端按 Stage 7 口径回退）。
-      render_status: item.render_status,
-      // Patch v4.57：记忆确认状态 / 体检摘要 / 闸门阻断话次原样透传。
-      memory_status: item.memory_status,
-      memory_audit_summary: item.memory_audit_summary,
-      blocked_by_episode_no: item.blocked_by_episode_no,
-    };
-    const old = prevEpisodes.find((ep) => ep.episode_id === next.episode_id);
-    if (!old) return next;
-    return {
-      ...next,
-      stages: sameJson(old.stages, next.stages) ? old.stages : next.stages,
-      panels: sameJson(old.panels, next.panels) ? old.panels : next.panels,
-      beats: sameJson(old.beats, next.beats) ? old.beats : next.beats,
-    };
-  });
-
-  const bible: RawStoryBible = raw.story_bible ?? {
-    series_id: raw.series_id,
-    narration_style: '',
-    characters: [],
-    plot_threads: [],
-    arc_summaries: [],
-    recent_digests: [],
-    snapshots_ep_nos: [],
-  };
-
-  return {
-    series_id: raw.series_id,
-    series_title: raw.series_title || raw.series_id,
-    list_url: raw.list_url ?? '',
-    narration_voice_override: raw.narration_voice_override ?? undefined,
-    story_bible: {
-      series_id: bible.series_id ?? raw.series_id,
-      narration_style: bible.narration_style ?? '',
-      characters: bible.characters ?? [],
-      plot_threads: bible.plot_threads ?? [],
-      arc_summaries: bible.arc_summaries ?? [],
-      recent_digests: bible.recent_digests ?? [],
-      snapshots_ep_nos: bible.snapshots_ep_nos ?? [],
-    },
-    episodes,
-  };
-}
-
 /**
  * Patch v4.51：视频编码器白名单（后端回显非法值时回落到 auto）。
  */
-const VIDEO_ENCODER_VALUES: readonly VideoEncoder[] = [
-  'auto',
-  'libx264',
-  'h264_videotoolbox',
-  'h264_nvenc',
-];
-
-function toStudioConfig(raw: RawConfig): StudioConfig {
-  return {
-    bailianBaseUrl: raw.bailianBaseUrl,
-    visionModel: raw.visionModel,
-    visionModelOptions: raw.visionModelOptions,
-    scriptModel: raw.scriptModel,
-    storyModel: raw.storyModel ?? '',
-    storyModelOptions: raw.storyModelOptions,
-    scriptModelOptions: raw.scriptModelOptions,
-    calibratorModel: raw.calibratorModel ?? '',
-    calibratorModelOptions: raw.calibratorModelOptions,
-    // Patch v4.47c：后端未回显时按默认关闭处理。
-    autoCalibrateAfterS4: raw.autoCalibrateAfterS4 ?? false,
-    // Patch v4.57：后端未回显时按默认开启门禁处理。
-    requireMemoryConfirmation: raw.requireMemoryConfirmation ?? true,
-    ttsModel: raw.ttsModel,
-    ttsVoice: raw.ttsVoice,
-    ttsModelOptions: raw.ttsModelOptions,
-    ttsVoiceOptions: raw.ttsVoiceOptions,
-    minimaxVoiceOptions: raw.minimaxVoiceOptions,
-    maxImageLongEdge: raw.maxImageLongEdge,
-    aspectRatio: '9:16',
-    bgmDuckingDb: raw.bgmDuckingDb,
-    // Patch v4.51：后端未回显 / 回显非法值时按后端默认值处理（auto / 开启分段缓存）。
-    videoEncoder:
-      raw.videoEncoder && VIDEO_ENCODER_VALUES.includes(raw.videoEncoder)
-        ? raw.videoEncoder
-        : 'auto',
-    enableSegmentCache: raw.enableSegmentCache ?? true,
-    // Patch v4.51 收尾：章节并发（后端未回显 / 越界时按默认 4 处理）。
-    s4Chapters:
-      typeof raw.s4Chapters === 'number' && raw.s4Chapters >= 1 && raw.s4Chapters <= 16
-        ? Math.round(raw.s4Chapters)
-        : 4,
-  };
-}
-
-function toPronunciationRule(raw: RawRule): PronunciationRule {
-  return {
-    id: raw.id,
-    series_id: raw.series_id ?? undefined,
-    source: raw.source,
-    replacement: raw.replacement,
-    note: raw.note ?? '',
-  };
-}
-
 /* ------------------------------------------------------------------ */
 
 export default function App() {

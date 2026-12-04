@@ -348,8 +348,15 @@ async def test_calibration_rejects_other_body_rewrites() -> None:
 # ---------------------------------------------------------------------------
 def test_studio_view_wires_filter_into_table_rendering() -> None:
     """筛选命中集合必须真的接进渲染，否则筛选是「只变计数」的静默失效。"""
-    source = (REPO_ROOT / "src" / "components" / "EpisodeStudioView.tsx").read_text(
-        encoding="utf-8"
+    # PATCH v4.59：审核台已拆分为容器 + src/components/studio/ 子模块，断言按拼接源码核查。
+    components = REPO_ROOT / "src" / "components"
+    source = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in [
+            components / "EpisodeStudioView.tsx",
+            *sorted((components / "studio").glob("*.ts*")),
+        ]
+        if path.is_file()
     )
     assert "visibleSceneGroups" in source
     assert "scriptFilterState.matched.has(beat.beat_id)" in source

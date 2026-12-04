@@ -1,0 +1,486 @@
+"""PATCH v4.59 —— 作品与目录、配置与发音规则路由。
+
+从 ``web/server.py`` 的 ``create_app()`` 内搬迁而来，行为逐字等价；
+端点依赖一律经 ``request.app.state`` 取用（config / runner / view）。
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Request
+
+from typing import Any
+from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
+    BRANDING_SLOTS,
+    BrandingUpdateRequest,
+    BrandingUploadRequest,
+    ConfigUpdateRequest,
+    CoverPreviewRequest,
+    DEFAULT_TTS_VOICE,
+    HTTPException,
+    Path,
+    PronunciationRulesRequest,
+    Response,
+    SeriesCreateRequest,
+    SeriesTTSConfigRequest,
+    StyleProfileRequest,
+    ValidationError,
+    _BRANDING_SLOT_FIELDS,
+    _collect_rules,
+    _config_payload,
+    _persist_branding,
+    _resolve_catalog,
+    _series_branding_payload,
+    _series_style_profile_payload,
+    _series_tts_payload,
+    decode_base64_image,
+    list_style_profiles,
+    load_series_config,
+    recommended_voice_for_tts_model,
+    render_cover_image,
+    resolve_voice_for_tts_model,
+    save_branding_image,
+    suggest_style_profile_from_url_or_genre,
+    tempfile,
+    yaml,
+)
+
+router = APIRouter()
+
+
+@router.get("/api/series")
+async def list_series(request: Request) -> list[dict[str, Any]]:
+    view = request.app.state.view
+    items: list[dict[str, Any]] = []
+    for series_id in view.series_ids():
+        try:
+            items.append(view.series_item(series_id))
+        except HTTPException:
+            continue
+    return items
+
+
+@router.post("/api/series")
+async def create_series(request: Request, payload: SeriesCreateRequest) -> dict[str, Any]:
+    view = request.app.state.view
+    source = payload.url.strip()
+    if not source:
+        raise HTTPException(status_code=400, detail="请填写漫画目录 URL 或本地目录")
+    try:
+        catalog = await _resolve_catalog(source)
+    except Exception as exc:  # noqa: BLE001 - 抓取失败要回给前端
+        raise HTTPException(status_code=502, detail=f"目录抓取失败：{exc}") from exc
+    if payload.title:
+        catalog = catalog.model_copy(update={"series_title": payload.title})
+    view.registry.register(catalog, done_episodes=0)
+    view.registry.save_catalog(catalog)
+    # Patch v4.44：新建作品时一并落定风格预设（未知 id 直接忽略，
+    # 严格校验在 PUT /api/series/{sid}/style-profile）。
+    profile_id = str(payload.style_profile or "").strip()
+    known = {str(item["id"]) for item in list_style_profiles()}
+    if profile_id and profile_id in known:
+        series_dir = view.registry.series_dir(catalog.series_id)
+        series_dir.mkdir(parents=True, exist_ok=True)
+        config_path = series_dir / "series_config.yaml"
+        config_data: dict[str, Any] = {}
+        if config_path.is_file():
+            loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                config_data = loaded
+        config_data["style_profile"] = profile_id
+        config_path.write_text(
+            yaml.safe_dump(config_data, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+    return view.series_item(catalog.series_id)
+
+
+@router.get("/api/series/{series_id}")
+async def get_series(request: Request, series_id: str) -> dict[str, Any]:
+    view = request.app.state.view
+    return view.series_item(series_id)
+
+
+@router.get("/api/series/{series_id}/tts-config")
+async def get_series_tts_config(request: Request, series_id: str) -> dict[str, Any]:
+    """作品级配音设置 + 已识别角色清单。"""
+    view = request.app.state.view
+    return _series_tts_payload(request.app.state.config, view, series_id)
+
+
+@router.put("/api/series/{series_id}/tts-config")
+async def put_series_tts_config(
+    request: Request,
+    series_id: str, payload: SeriesTTSConfigRequest
+) -> dict[str, Any]:
+    """保存作品级配音设置（写 ``series_config.yaml``）。"""
+    view = request.app.state.view
+    series_dir = view.registry.series_dir(series_id)
+    series_dir.mkdir(parents=True, exist_ok=True)
+    path = series_dir / "series_config.yaml"
+    data: dict[str, Any] = {}
+    if path.is_file():
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    tts: dict[str, Any] = {}
+    if payload.narrator is not None:
+        tts["narrator"] = payload.narrator.model_dump()
+    if payload.default_male is not None:
+        tts["default_male"] = payload.default_male.model_dump()
+    if payload.default_female is not None:
+        tts["default_female"] = payload.default_female.model_dump()
+    if payload.character_voices is not None:
+        tts["character_voices"] = {
+            str(name): spec.model_dump() for name, spec in payload.character_voices.items()
+        }
+    if tts:
+        data["tts"] = tts
+    path.write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    return _series_tts_payload(request.app.state.config, view, series_id)
+
+
+@router.get("/api/style-profiles")
+async def get_style_profiles(request: Request) -> dict[str, Any]:
+    """列出全部漫画风格预设（前端作品设置区下拉用）。"""
+    return {"profiles": list_style_profiles()}
+
+
+@router.get("/api/style-profiles/suggest")
+async def suggest_style_profile(request: Request, url_or_genre: str = "") -> dict[str, Any]:
+    """按来源 URL / 类型标签推荐风格预设（新建作品时自动预选）。"""
+    return {
+        "style_profile": suggest_style_profile_from_url_or_genre(url_or_genre)
+    }
+
+
+@router.get("/api/series/{series_id}/style-profile")
+async def get_series_style_profile(request: Request, series_id: str) -> dict[str, Any]:
+    """作品当前生效的风格预设（含解析后的完整数值）。"""
+    view = request.app.state.view
+    return _series_style_profile_payload(view, series_id)
+
+
+@router.put("/api/series/{series_id}/style-profile")
+async def put_series_style_profile(
+    request: Request,
+    series_id: str, payload: StyleProfileRequest
+) -> dict[str, Any]:
+    """保存作品级风格预设（写 ``series_config.yaml``）。
+
+    未知预设直接 400 —— 绝不把拼错的 id 静默存进配置。
+    """
+    view = request.app.state.view
+    series_dir = view.registry.series_dir(series_id)
+    series_dir.mkdir(parents=True, exist_ok=True)
+    path = series_dir / "series_config.yaml"
+    data: dict[str, Any] = {}
+    if path.is_file():
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    if payload.style_profile is not None:
+        profile_id = str(payload.style_profile).strip()
+        known = {str(item["id"]) for item in list_style_profiles()}
+        if profile_id not in known:
+            raise HTTPException(
+                status_code=400, detail=f"未知的漫画风格预设：{profile_id}"
+            )
+        data["style_profile"] = profile_id
+    if payload.style_overrides is not None:
+        data["style_overrides"] = dict(payload.style_overrides)
+    path.write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    return _series_style_profile_payload(view, series_id)
+
+
+@router.get("/api/series/{series_id}/branding")
+async def get_series_branding(request: Request, series_id: str) -> dict[str, Any]:
+    """读取作品片包配置 + 三张图片的静态 URL + 可用字体清单。"""
+    view = request.app.state.view
+    if series_id not in view.series_ids():
+        raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
+    series_dir = view.registry.series_dir(series_id)
+    return _series_branding_payload(series_id, series_dir)
+
+
+@router.put("/api/series/{series_id}/branding")
+async def put_series_branding(
+    request: Request,
+    series_id: str, payload: BrandingUpdateRequest
+) -> dict[str, Any]:
+    """更新片包配置（不含图片上传）；``*_image`` 字段不受影响。"""
+    view = request.app.state.view
+    if series_id not in view.series_ids():
+        raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
+    series_dir = view.registry.series_dir(series_id)
+    branding = load_series_config(series_dir).branding
+    updates = payload.model_dump(exclude_unset=True, exclude_none=True)
+    cover_text_patch = updates.pop("cover_text", None)
+    if cover_text_patch is not None:
+        try:
+            branding.cover_text = branding.cover_text.model_copy(
+                update=cover_text_patch
+            )
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"封页文字参数不合法：{exc.errors()}"
+            ) from exc
+    try:
+        branding = branding.model_copy(update=updates)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"片包配置不合法：{exc.errors()}"
+        ) from exc
+    _persist_branding(series_dir, branding)
+    return _series_branding_payload(series_id, series_dir)
+
+
+@router.post("/api/series/{series_id}/branding/upload")
+async def upload_series_branding_image(
+    request: Request,
+    series_id: str, payload: BrandingUploadRequest
+) -> dict[str, Any]:
+    """解码 Base64 图片，规范化为 PNG 存入 ``assets/branding/{slot}.png``。"""
+    view = request.app.state.view
+    if series_id not in view.series_ids():
+        raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
+    if payload.slot not in BRANDING_SLOTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"非法图片槽位：{payload.slot}（可选：{', '.join(BRANDING_SLOTS)}）",
+        )
+    try:
+        raw_bytes = decode_base64_image(payload.content_base64)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"图片解码失败：{exc}") from exc
+    series_dir = view.registry.series_dir(series_id)
+    branding_dir = series_dir / "assets" / "branding"
+    branding_dir.mkdir(parents=True, exist_ok=True)
+    out_path = branding_dir / f"{payload.slot}.png"
+    try:
+        save_branding_image(raw_bytes, out_path)
+    except Exception as exc:  # noqa: BLE001 - Pillow 打开失败等统一转 400
+        raise HTTPException(status_code=400, detail=f"图片无法识别：{exc}") from exc
+
+    branding = load_series_config(series_dir).branding
+    rel_path = f"assets/branding/{payload.slot}.png"
+    setattr(branding, _BRANDING_SLOT_FIELDS[payload.slot], rel_path)
+    _persist_branding(series_dir, branding)
+    return _series_branding_payload(series_id, series_dir)
+
+
+@router.delete("/api/series/{series_id}/branding/{slot}")
+async def delete_series_branding_image(request: Request, series_id: str, slot: str) -> dict[str, Any]:
+    """删除槽位 PNG 并把配置中的对应字段置空。"""
+    view = request.app.state.view
+    if series_id not in view.series_ids():
+        raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
+    if slot not in BRANDING_SLOTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"非法图片槽位：{slot}（可选：{', '.join(BRANDING_SLOTS)}）",
+        )
+    series_dir = view.registry.series_dir(series_id)
+    image_path = series_dir / "assets" / "branding" / f"{slot}.png"
+    image_path.unlink(missing_ok=True)
+    branding = load_series_config(series_dir).branding
+    setattr(branding, _BRANDING_SLOT_FIELDS[slot], None)
+    _persist_branding(series_dir, branding)
+    return _series_branding_payload(series_id, series_dir)
+
+
+@router.post("/api/series/{series_id}/branding/cover-preview")
+async def preview_series_cover(
+    request: Request,
+    series_id: str, payload: CoverPreviewRequest
+) -> Response:
+    """用已上传封面底图 + Pillow 实时渲染一张含真实文字的 PNG。"""
+    view = request.app.state.view
+    if series_id not in view.series_ids():
+        raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
+    series_dir = view.registry.series_dir(series_id)
+    branding = load_series_config(series_dir).branding
+    if not branding.cover_image:
+        raise HTTPException(status_code=404, detail="尚未上传通用封页底图")
+    cover_path = series_dir / branding.cover_image
+    if not cover_path.is_file():
+        raise HTTPException(status_code=404, detail="封页底图文件缺失，请重新上传")
+
+    cover_text = branding.cover_text
+    if payload.cover_text is not None:
+        try:
+            cover_text = cover_text.model_copy(update=payload.cover_text)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"封页文字参数不合法：{exc.errors()}"
+            ) from exc
+
+    with tempfile.NamedTemporaryFile(prefix="cover_preview_", suffix=".png", delete=False) as handle:
+        tmp_path = Path(handle.name)
+    try:
+        render_cover_image(
+            cover_path,
+            tmp_path,
+            episode_no=int(payload.episode_no or 1),
+            cover_text=cover_text,
+            override_text=payload.cover_text_override,
+            width=request.app.state.config.video.width,
+            height=request.app.state.config.video.height,
+        )
+        return Response(content=tmp_path.read_bytes(), media_type="image/png")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+@router.get("/api/config")
+async def get_config(request: Request) -> dict[str, Any]:
+    return _config_payload(request.app.state.config)
+
+
+@router.put("/api/config")
+async def put_config(request: Request, payload: ConfigUpdateRequest) -> dict[str, Any]:
+    reload_config = request.app.state.reload_config
+    path = request.app.state.config_path
+    data: dict[str, Any] = {}
+    if path.is_file():
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    api = dict(data.get("api") or {})
+    models = dict(data.get("models") or {})
+    render = dict(data.get("render") or {})
+    tts = dict(data.get("tts") or {})
+    concurrency = dict(data.get("concurrency") or {})
+    if payload.bailianBaseUrl:
+        api["base_url"] = payload.bailianBaseUrl
+    if payload.timeoutS is not None:
+        api["timeout_s"] = float(payload.timeoutS)
+    if payload.maxRetries is not None:
+        api["max_retries"] = int(payload.maxRetries)
+    if payload.visionModel:
+        models["vision"] = payload.visionModel
+    if payload.scriptModel:
+        models["script"] = payload.scriptModel
+    if payload.calibratorModel is not None:
+        # Patch v4.47：AI 校正模型。留空字符串 = 显式「沿用脚本模型」，
+        # 所以这里用 ``is not None`` 而不是真值判断。
+        models["calibrator"] = payload.calibratorModel
+    if payload.autoCalibrateAfterS4 is not None:
+        # Patch v4.47c：S4 出稿后自动校正开关，落在 config.yaml 根键。
+        data["auto_calibrate_after_s4"] = bool(payload.autoCalibrateAfterS4)
+    if payload.requireMemoryConfirmation is not None:
+        # Patch v4.57：跨话记忆确认门禁开关，落在 config.yaml 根键。
+        data["require_memory_confirmation"] = bool(
+            payload.requireMemoryConfirmation
+        )
+    if payload.videoEncoder is not None:
+        # Patch v4.51：Stage 7 编码器策略（auto = 自动探测硬件编码并回退 libx264）。
+        render["video_encoder"] = str(payload.videoEncoder).strip() or "auto"
+    if payload.enableSegmentCache is not None:
+        # Patch v4.51：分段级内容寻址增量缓存开关。
+        render["enable_segment_cache"] = bool(payload.enableSegmentCache)
+    if payload.s4Chapters is not None:
+        # Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发拆拍上限。
+        # 越界值直接 400，避免把单话并发开过猛拖垮模型端限流。
+        chapters = int(payload.s4Chapters)
+        if not 1 <= chapters <= 16:
+            raise HTTPException(
+                status_code=400,
+                detail="s4Chapters 必须在 1~16 之间（默认 4）",
+            )
+        concurrency["s4_chapters"] = chapters
+    if payload.storyModel:
+        # Patch v3.3 Patch 15：4A 故事模型可在 Web 端切换（留空则回退 script）。
+        models["story_model"] = payload.storyModel
+    if payload.ttsModel:
+        models["tts"] = payload.ttsModel
+        # Patch v3.4 Patch 16：切换 TTS provider 时原音色可能属于另一家
+        # （百炼音色发给 MiniMax 会直接 2013 invalid voice_id），不兼容时
+        # 自动换成新模型的推荐旁白音色。
+        if not payload.ttsVoice:
+            # Patch v4.59：兜底音色来源改为「文件里没写就取当前生效配置」，
+            # 再退到最后一级 provider 默认值。切模型前先判断旧音色是否兼容，
+            # 不兼容才换成新模型推荐旁白（v3.4 契约不变）。
+            current_voice = str(
+                tts.get("default_voice")
+                or request.app.state.config.tts.default_voice
+                or DEFAULT_TTS_VOICE
+            ).strip()
+            if (
+                current_voice
+                and resolve_voice_for_tts_model(
+                    current_voice, tts_model=payload.ttsModel
+                )
+                != current_voice
+            ):
+                tts["default_voice"] = recommended_voice_for_tts_model(payload.ttsModel)
+    if payload.bgmDuckingDb is not None:
+        render["bgm_gain_db"] = float(payload.bgmDuckingDb)
+    if payload.ttsVoice:
+        # Patch v3.1 Patch 11 A2：默认音色落在 ``tts.default_voice``，
+        # 与 ``GET /api/config`` 的回显口径保持一致（保留已有 voice_cast）。
+        tts["default_voice"] = payload.ttsVoice
+    if api:
+        data["api"] = api
+    if models:
+        data["models"] = models
+    if render:
+        data["render"] = render
+    if tts:
+        data["tts"] = tts
+    if concurrency:
+        data["concurrency"] = concurrency
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    updated = reload_config()
+    return _config_payload(updated)
+
+
+@router.get("/api/pronunciation-rules")
+async def get_pronunciation_rules(request: Request) -> dict[str, Any]:
+    view = request.app.state.view
+    return {"rules": _collect_rules(request.app.state.config, view)}
+
+
+@router.put("/api/pronunciation-rules")
+async def put_pronunciation_rules(request: Request, payload: PronunciationRulesRequest) -> dict[str, Any]:
+    view = request.app.state.view
+    reload_config = request.app.state.reload_config
+    mapping = {
+        str(item.get("source") or ""): str(item.get("replacement") or "")
+        for item in payload.rules
+        if str(item.get("source") or "").strip()
+    }
+    if payload.scope == "global":
+        path = request.app.state.config_path
+        data: dict[str, Any] = {}
+        if path.is_file():
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        data["pronunciation_overrides"] = mapping
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+        # 全局词典写在配置文件里，刷新内存配置后才能立刻回显。
+        reload_config()
+    else:
+        series_dir = view.registry.series_dir(payload.scope)
+        series_dir.mkdir(parents=True, exist_ok=True)
+        path = series_dir / "series_config.yaml"
+        data = {}
+        if path.is_file():
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        data["pronunciation_overrides"] = mapping
+        path.write_text(
+            yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+    return {"rules": _collect_rules(request.app.state.config, view)}

@@ -35,6 +35,7 @@ from typing import Any, Mapping, Sequence
 
 from core.character_unify import are_homophone_name_variants
 from core.config import SeriesTTSConfig, VoiceSpec, resolve_voice_for_tts_model
+from core.io_utils import write_json_atomic
 from core.normalize import resolve_dialogue_speaker_inheritance, to_simplified_chinese
 from core.schemas import (
     MINIMAX_SOUND_EFFECTS,
@@ -1907,15 +1908,11 @@ def _read_cache_index(cache_dir: Path) -> dict[str, Any]:
 
 
 def _write_cache_index(cache_dir: Path, index: Mapping[str, Any]) -> None:
-    """原子写缓存索引。"""
+    """原子写缓存索引（PATCH v4.59：统一走 core.io_utils）。"""
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         path = cache_dir / AUDIO_CACHE_INDEX_FILENAME
-        tmp = cache_dir / f".{AUDIO_CACHE_INDEX_FILENAME}.tmp"
-        tmp.write_text(
-            json.dumps(dict(index), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        os.replace(tmp, path)
+        write_json_atomic(path, dict(index))
     except OSError as exc:  # pragma: no cover - 索引写失败只影响命中率
         logger.warning("[s5_tts] 写音频缓存索引失败（%s）：%s", cache_dir, exc)
 
@@ -3046,9 +3043,7 @@ async def resynthesize_single_beat(
     remaining.extend(item.as_dict() for item in new_issues)
     try:
         if remaining:
-            issues_path.write_text(
-                json.dumps(remaining, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            write_json_atomic(issues_path, remaining)
         elif issues_path.is_file():
             issues_path.unlink()
     except OSError as exc:  # pragma: no cover - 问题记录落盘失败不影响主结果
@@ -3236,9 +3231,7 @@ def _write_issues(audio_dir: Path, issues: Sequence[_Issue]) -> None:
     payload = [item.as_dict() for item in issues]
     path = Path(audio_dir) / AUDIO_ISSUES_FILENAME
     try:
-        path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        write_json_atomic(path, payload)
     except OSError as exc:  # pragma: no cover - 落盘失败不应影响主流程
         logger.warning("[s5_tts] 问题记录写入失败（%s）：%s", path, exc)
 
@@ -3315,9 +3308,7 @@ async def run_stage5(
     audio_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = audio_dir / AUDIO_MANIFEST_FILENAME
     payload = [meta.model_dump(mode="json") for meta in metas]
-    manifest_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json_atomic(manifest_path, payload)
     return manifest_path
 
 

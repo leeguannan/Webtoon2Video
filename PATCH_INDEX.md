@@ -1,10 +1,10 @@
 # 全量补丁索引（PATCH_INDEX）
 
-> 本索引覆盖仓库根目录全部 **61 份**补丁规格书（即 61 个 `PATCH_v*.md`，不含本索引文件），按版本号升序列出。
+> 本索引覆盖仓库根目录全部 **62 份**补丁规格书（即 62 个 `PATCH_v*.md`，不含本索引文件），按版本号升序列出。
 > **代码提交**列给的是该补丁主体代码落地的 commit（多个提交以 `+` 连接）；
 > 早期版本若代码与文档同批提交，取文档入库提交。逐补丁的完整实现细节、验收断言与回滚边界见各自文档正文。
 >
-> 当前基线：`4bed89e`（main，PATCH v4.58 全部闭环）。全量回归口径见 [`AGENTS.md`](AGENTS.md)：
+> 当前基线：`bdaebbb`（main，第一轮整理闭环）+ 本轮 v4.59 结构重构。全量回归口径见 [`AGENTS.md`](AGENTS.md)：
 > **1595 条** pytest 用例（86 个测试文件），其中 `slow` **38 条**。
 
 | 版本 | 补丁文档 | 代码提交 | 核心能力 | 对应测试 |
@@ -70,6 +70,7 @@
 | **v4.56** | [PATCH_v4.56_MEMORY_INTEGRITY_AND_AUDIT.md](PATCH_v4.56_MEMORY_INTEGRITY_AND_AUDIT.md) | `ef53b6f` | 跨话记忆防污染护栏 + 4B 后置记忆归纳 + 快照全层同步 | `test_patch_v456_memory_integrity_and_audit.py` |
 | **v4.57** | [PATCH_v4.57_MEMORY_CONFIRM_AND_GATE.md](PATCH_v4.57_MEMORY_CONFIRM_AND_GATE.md) | `ee81ec4 + 992d065` | 单话记忆确认卡 + 跨话推进闸门 | `test_patch_v457_memory_confirm_and_gate.py` |
 | **v4.58** | [PATCH_v4.58_VISION_IDENTITY_GUARD.md](PATCH_v4.58_VISION_IDENTITY_GUARD.md) | `34e0704 + 4bed89e` | Stage 3 识图外貌一票否决 + 性别/出场核查 + 格级快捷纠偏 | `test_patch_v458_vision_identity_guard.py` |
+| **v4.59** | [PATCH_v4.59_MODULARIZATION.md](PATCH_v4.59_MODULARIZATION.md) | `git log --grep="PATCH v4.59"` | **纯结构重构**：`server.py` 6355→2450（请求体/视图/69 端点分 6 个 APIRouter）、`s4_scriptwriter.py` 6421→3065、`s7_renderer.py` 4004→1974、`EpisodeStudioView.tsx` 8930→1329；新增 `core/io_utils.py` 统一原子写盘；无功能变更 | `既有全量套件 1595 条（门面重导出，import 路径零改动）` |
 
 ---
 
@@ -85,6 +86,8 @@ cd backend && .venv/bin/python -m pytest tests/test_patch_v458_vision_identity_g
 
 4. **测试文件命名约定**：绝大多数补丁对应 `backend/tests/test_patch_v<版本号去点>_<主题>.py`；
    少数纯前端补丁（v4.33 / v4.34 / v4.35）没有后端用例，靠 `npx tsc --noEmit` + `npm run build` 把关。
+5. **纯结构重构补丁**（v4.59）不新增用例，它的验收就是「既有 1595 条一条不少、一条不改 import 全绿」；
+   该版文档第四节列出了为跟随代码搬迁而改动的 3 个前端源码文本断言。
 
 ## 相关文档
 

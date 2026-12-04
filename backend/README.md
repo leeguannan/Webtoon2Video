@@ -8,14 +8,29 @@ Python 后端独立目录，存放全部后端代码（规范 `WEBTOON2VIDEO_DEV
 ```text
 backend/
 ├── pyproject.toml          # 工程与依赖声明（src-layout）
+├── prompts/                # 各阶段的模型提示词（md）
 ├── src/
-│   ├── core/               # schemas / config / manifest / memory
+│   ├── core/               # schemas / config / manifest / memory / io_utils
 │   ├── stages/             # Stage 0~7
-│   ├── providers/          # 百炼 LLM / TTS 适配
+│   │   ├── s4_parts/       # v4.59 拆分：镜头组范围 / 节奏 / 动效 / 记忆同步
+│   │   └── s7_parts/       # v4.59 拆分：滤镜 / 音频混音 / 段缓存
+│   ├── providers/          # 百炼 LLM / MiniMax TTS 适配
 │   └── web/                # FastAPI + SSE
+│       ├── schemas.py          # 32 个 Pydantic 请求体（v4.59 集中）
+│       ├── workspace_views.py  # WorkspaceView：磁盘 → 前端 JSON（v4.59 拆出）
+│       └── routes/             # 69 个端点分 6 个 APIRouter（v4.59 拆出）
 ├── tests/                  # pytest 单元测试
 └── .venv/                  # 虚拟环境
 ```
+
+> v4.59 结构重构后，`web/server.py`（6355→2450 行）、`stages/s4_scriptwriter.py`（6421→3065）、
+> `stages/s7_renderer.py`（4004→1974）均只保留主流程与**门面重导出**：
+> 搬走的符号以 `X as X` 形式在原模块继续可用，旧 import 路径与 monkeypatch 行为不变。
+> 细节见 [`PATCH_v4.59_MODULARIZATION.md`](../PATCH_v4.59_MODULARIZATION.md)。
+>
+> 所有 JSON / 文本落盘统一走 [`src/core/io_utils.py`](src/core/io_utils.py) 的
+> `write_text_atomic` / `write_json_atomic`（同目录临时文件 + `fsync` + `os.replace`）。
+> 例外：音频产物（`.mp3`/`.wav`）与渲染段缓存 `{hash}.tmp.mp4` 保持各自既有实现。
 
 ## 使用
 

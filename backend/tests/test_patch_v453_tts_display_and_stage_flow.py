@@ -435,8 +435,15 @@ def test_stage7_requires_stage6_artifact(tmp_path: Path) -> None:
 # 4) 前端契约
 # ---------------------------------------------------------------------------
 def _studio_source() -> str:
-    return (REPO_ROOT / "src" / "components" / "EpisodeStudioView.tsx").read_text(
-        encoding="utf-8"
+    """审核台源码（PATCH v4.59 起 = 容器 + src/components/studio/ 子模块拼接）。"""
+    components = REPO_ROOT / "src" / "components"
+    return "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in [
+            components / "EpisodeStudioView.tsx",
+            *sorted((components / "studio").glob("*.ts*")),
+        ]
+        if path.is_file()
     )
 
 
