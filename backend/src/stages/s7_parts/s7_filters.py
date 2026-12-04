@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -95,6 +96,22 @@ TRANSITION_KINDS: tuple[str, ...] = (
 
 #: Patch v4.60：参与 xfade / concat 的画面统一对齐参数（时基 / 帧率 / 像素格式）。
 _TRANSITION_ALIGN = "settb=AVTB,fps={fps},format=yuv420p"
+
+#: Patch v4.60：转场链允许出现的滤镜及其**输入数约束**（``(最少, 最多)``，``最多=None`` = 不限）。
+#:
+#: 用来给 :func:`validate_transition_chain` 做语法自检——转场链拼错（比如把
+#: ``format=yuv420p`` 和 ``xfade=`` 粘在一起）时，FFmpeg 会在**渲染那一刻**
+#: 才报 "Option not found" / "More input link labels" 然后整条链路失败。
+#: 这里提前把错误拦在渲染之前。
+_TRANSITION_FILTER_INPUTS: dict[str, tuple[int, int | None]] = {
+    "settb": (1, 1),
+    "fps": (1, 1),
+    "format": (1, 1),
+    "tpad": (1, 1),
+    "null": (1, 1),
+    "xfade": (2, 2),
+    "concat": (2, None),
+}
 
 
 #: ``amix`` 单次混合的最大输入数（超过就分组再混，避免滤镜 pad 上限）。
@@ -535,6 +552,89 @@ def _pan_filter_chain(
     return f"[{fg_label}]{','.join(parts)}[{out_label}]"
 
 
+def validate_transition_chain(chains: Sequence[str]) -> list[str]:
+    """自检转场滤镜链的**语法**（返回问题列表，空列表 = 合法）。
+
+    背景：转场链是拼字符串拼出来的，一旦少了分隔符或把两个滤镜名粘连，
+    FFmpeg 会在渲染那一刻才报错，整条片子的最后一段直接废掉。这里提前拦。
+
+    检查三件事：
+
+    1. 片段的输入 label 数量不得超过该滤镜的输入上限
+       （``[a][b]settb=...`` = 2 个输入喂给单输入滤镜 → FFmpeg 报
+       ``More input link labels specified for filter 'settb' than it has inputs``）；
+    2. 滤镜名必须在白名单里（``format=yuv420pxfade=...`` 这种粘连会在这里暴露）；
+    3. 每个滤镜之间必须有逗号分隔（片段内用 ``,``，片段间由调用方用 ``;``）。
+    """
+    problems: list[str] = []
+    for index, fragment in enumerate(chains):
+        text = str(fragment or "").strip()
+        if not text:
+            problems.append(f"片段 {index} 为空")
+            continue
+        # 先剥掉末尾的输出 label（``...null[vcat]``）。
+        match = re.search(r"\[([^\[\]]+)\]\s*$", text)
+        if match:
+            text = text[: match.start()].strip()
+        labels: list[str] = []
+        while text.startswith("["):
+            end = text.find("]")
+            if end < 0:
+                problems.append(f"片段 {index} 的输入 label 缺少 ']'：{fragment}")
+                text = ""
+                break
+            labels.append(text[1:end])
+            text = text[end + 1 :]
+        if not text:
+            problems.append(f"片段 {index} 没有任何滤镜：{fragment}")
+            continue
+        first_filter = True
+        for filter_text in text.split(","):
+            name = filter_text.split("=", 1)[0].strip()
+            if name not in _TRANSITION_FILTER_INPUTS:
+                problems.append(
+                    f"片段 {index} 出现未知滤镜 '{name}'（疑似两个滤镜名粘连）：{fragment}"
+                )
+                labels = []
+                first_filter = False
+                continue
+            low, high = _TRANSITION_FILTER_INPUTS[name]
+            if first_filter:
+                # 片段的第一个滤镜直接吃前导的输入 label。
+                if len(labels) < low:
+                    problems.append(
+                        f"片段 {index} 的滤镜 '{name}' 至少需要 {low} 个输入，"
+                        f"却只收到 {len(labels)} 个：{fragment}"
+                    )
+                elif high is not None and len(labels) > high:
+                    problems.append(
+                        f"片段 {index} 的滤镜 '{name}' 只接受 {high} 个输入，"
+                        f"却收到 {len(labels)} 个：{fragment}"
+                    )
+                first_filter = False
+            elif low > 1:
+                # 链式滤镜（逗号分隔）里，后面的滤镜只能吃上一个的输出，
+                # 多输入滤镜（xfade / concat）必须单独起一段。
+                problems.append(
+                    f"片段 {index} 的链式滤镜 '{name}' 需要 {low} 个输入，"
+                    f"不能写在逗号链里：{fragment}"
+                )
+            # 粘连检测：参数值里出现「已知滤镜名=」说明两个滤镜名被粘在了一起
+            # （例如 ``format=yuv420pxfade=transition=...``）。
+            value = filter_text.split("=", 1)[1] if "=" in filter_text else ""
+            if value:
+                sticky = re.search(
+                    r"(%s)=" % "|".join(sorted(_TRANSITION_FILTER_INPUTS)), value
+                )
+                if sticky:
+                    problems.append(
+                        f"片段 {index} 的滤镜 '{name}' 参数里混入了 '{sticky.group(1)}='"
+                        f"（两个滤镜名粘连，缺逗号）：{fragment}"
+                    )
+            labels = []
+    return problems
+
+
 def build_transition_chain(
     scenes: Sequence[TimelineScene],
     *,
@@ -587,10 +687,11 @@ def build_transition_chain(
         kind = kinds[index]
         duration_ms = durations[index]
         if kind == "none" or duration_ms <= 0:
+            # 硬切：两路各自对齐后 concat（时长直接相加）。
+            chains.append(f"[{acc_label}]{align}[acc{index}a]")
+            chains.append(f"[{scene_label}]{align}[acc{index}b]")
             chains.append(
-                f"[{acc_label}]{align},"
-                f"[{scene_label}]{align}"
-                f"concat=n=2:v=1:a=0[acc{index}]"
+                f"[acc{index}a][acc{index}b]concat=n=2:v=1:a=0[acc{index}]"
             )
         else:
             duration_s = duration_ms / 1000.0
@@ -601,8 +702,14 @@ def build_transition_chain(
                 f"[{acc_label}]{align},"
                 f"tpad=stop_duration={duration_s:.3f}:stop_mode=clone[accpad{index}]"
             )
+            # xfade 是双输入滤镜：两路必须各自先对齐到独立 label，
+            # 直接写成 "[a][b]settb=...,xfade=..." 会被 FFmpeg 判成
+            # 「settb 有 2 个输入」而直接报错（More input link labels
+            # specified for filter 'settb' than it has inputs）。
+            chains.append(f"[accpad{index}]{align}[acc{index}a]")
+            chains.append(f"[{scene_label}]{align}[acc{index}b]")
             chains.append(
-                f"[accpad{index}][{scene_label}]{align}"
+                f"[acc{index}a][acc{index}b]"
                 f"xfade=transition={kind}:duration={duration_s:.3f}:"
                 f"offset={offset_s:.3f}[acc{index}]"
             )

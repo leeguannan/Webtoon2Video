@@ -1541,6 +1541,8 @@ export default function App() {
           videoEncoder: next.videoEncoder ?? 'auto',
           /** Patch v4.51：Stage 7 分段级内容寻址缓存（缺省开启）。 */
           enableSegmentCache: next.enableSegmentCache ?? true,
+          /** Patch v4.60：FFmpeg 路径（留空 = PATH 里的 ffmpeg；切 ffmpeg-full 才有 libass）。 */
+          ffmpegBin: next.ffmpegBin ?? '',
           /** Patch v4.51 收尾：Stage 4B 章节并发上限（1~16，默认 4）。 */
           s4Chapters: next.s4Chapters ?? 4,
           /** Patch v4.60：本地面部焦点精修（S3）。 */

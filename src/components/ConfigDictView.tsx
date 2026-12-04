@@ -817,6 +817,25 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
               </span>
             </label>
 
+            {/* FFmpeg 路径（切 ffmpeg-full 才有 libass 烧录能力） */}
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                FFmpeg 可执行文件路径
+              </label>
+              <input
+                type="text"
+                value={draft.ffmpegBin ?? ''}
+                onChange={(e) => setDraft({ ...draft, ffmpegBin: e.target.value })}
+                placeholder="留空 = PATH 里的 ffmpeg；Homebrew 可填 /opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                Homebrew 的 ffmpeg 与 ffmpeg-full 是两套独立 formula：默认的 ffmpeg
+                <span className="font-mono-tabular"> 不含 libass</span>，动态字幕只能走静态 PNG 叠加；
+                指向 ffmpeg-full 才会用单个 ass= 滤镜烧录（省掉分段内几十路字幕输入）。
+              </p>
+            </div>
+
             <div className="px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg">
               <p className="text-xs font-medium text-slate-700">轻量权重获取指引</p>
               <ul className="mt-1 space-y-1 text-[11px] text-slate-500 leading-relaxed list-disc pl-4">

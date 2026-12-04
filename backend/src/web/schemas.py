@@ -254,6 +254,7 @@ class ConfigUpdateRequest(BaseModel):
     depthModelPath: str | None = None
     #: Patch v4.60：2.5D 景深视差的错位强度（归一化画面比例，0~0.05，默认 0.012）。
     depthParallaxStrength: float | None = None
+    ffmpegBin: str | None = None
     #: Patch v4.60：动态逐字字幕。
     enableDynamicSubtitles: bool | None = None
     #: Patch v3.3 Patch 15：Stage 4A 说书体模型（qwen4-max / qwen3.8-max …）。

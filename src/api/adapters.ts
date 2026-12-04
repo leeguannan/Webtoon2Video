@@ -82,6 +82,8 @@ export const FALLBACK_CONFIG: StudioConfig = {
   videoEncoder: 'auto',
   /** Patch v4.51：后端未就绪时的分段缓存兜底（与后端默认值一致）。 */
   enableSegmentCache: true,
+  /** Patch v4.60：FFmpeg 路径兜底（留空 = PATH 里的 ffmpeg；切 ffmpeg-full 才有 libass）。 */
+  ffmpegBin: '',
   /** Patch v4.51 收尾：后端未就绪时的章节并发兜底（与后端默认值一致）。 */
   s4Chapters: 4,
   /** Patch v4.57：后端未就绪时按默认开启记忆确认门禁。 */
@@ -175,6 +177,8 @@ export type RawConfig = {
   videoEncoder?: VideoEncoder;
   /** Patch v4.51：Stage 7 分段级内容寻址缓存（后端 render.enable_segment_cache）。 */
   enableSegmentCache?: boolean;
+  /** Patch v4.60：FFmpeg 可执行文件路径（后端 render.ffmpeg_bin）。 */
+  ffmpegBin?: string;
   /** Patch v4.51 收尾：Stage 4B 章节并发（后端 concurrency.s4_chapters）。 */
   s4Chapters?: number;
   /** Patch v4.57：跨话推进前需人工确认上一话记忆（后端默认 true）。 */
@@ -394,6 +398,8 @@ export function toStudioConfig(raw: RawConfig): StudioConfig {
         ? raw.videoEncoder
         : 'auto',
     enableSegmentCache: raw.enableSegmentCache ?? true,
+    // Patch v4.60：FFmpeg 路径（留空 = PATH 里的 ffmpeg）。
+    ffmpegBin: raw.ffmpegBin ?? '',
     // Patch v4.51 收尾：章节并发（后端未回显 / 越界时按默认 4 处理）。
     s4Chapters:
       typeof raw.s4Chapters === 'number' && raw.s4Chapters >= 1 && raw.s4Chapters <= 16

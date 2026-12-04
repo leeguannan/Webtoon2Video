@@ -682,16 +682,45 @@ def _set_ssa_info(info: object, key: str, attr: str, value: object) -> None:
 
 
 def _pysubs2_colour(module: object, colour: str) -> object:
-    """ASS 颜色串 → ``pysubs2.ASSColor``。"""
+    """ASS 颜色串 → pysubs2 颜色对象。
+
+    pysubs2 1.x 的颜色类是 ``pysubs2.Color(r, g, b, a)``（顶层导出），
+    旧版本/其它实现可能叫 ``ASSColor``；两种都试，都没有就抛错走纯 Python 兜底。
+    """
     alpha, blue, green, red = _parse_ass_colour(colour)
-    return module.ASSColor(red, green, blue, alpha)  # type: ignore[attr-defined]
+    for attr in ("Color", "ASSColor"):
+        factory = getattr(module, attr, None)
+        if factory is None:
+            continue
+        return factory(red, green, blue, alpha)
+    raise AttributeError("pysubs2 未提供 Color/ASSColor")
+
+
+def _pysubs2_event_class(module: object) -> object:
+    """取 pysubs2 的事件类（1.x 是 ``SSAEvent``，旧版是 ``Event``）。"""
+    for attr in ("SSAEvent", "Event"):
+        event_cls = getattr(module, attr, None)
+        if event_cls is not None:
+            return event_cls
+    raise AttributeError("pysubs2 未提供 SSAEvent/Event")
+
+
+def _pysubs2_alignment(module: object, alignment: int) -> object:
+    """对齐方式 → pysubs2 的 ``Alignment`` 枚举（pysubs2 1.9+ 传 int 会告警）。"""
+    enum_cls = getattr(module, "Alignment", None)
+    if enum_cls is None:
+        return int(alignment)
+    try:
+        return enum_cls(int(alignment))
+    except Exception:  # pragma: no cover - 取决于 pysubs2 版本
+        return int(alignment)
 
 
 def _pysubs2_time_unit(event_cls: object) -> str:
     """探测 ``pysubs2`` 事件的时间单位。
 
     * pysubs2 0.x：``SSAEvent.start`` 是 **毫秒整数**；
-    * pysubs2 1.x：``SSAEvent.start`` 是 ``datetime.timedelta``。
+    * pysubs2 1.x：``SSAEvent.start`` 是 **毫秒整数**（``timedelta`` 是更早期版本的行为）。
 
     用「构造函数的默认参数类型」来判定，比读版本号更稳。
     """
@@ -715,13 +744,14 @@ def _pysubs2_event(
     """构造一个 ``pysubs2`` 事件（自动适配毫秒 / timedelta 两种时间单位）。"""
     start_ms = int(start_cs) * 10
     end_ms = int(end_cs) * 10
-    if _pysubs2_time_unit(module.Event) == "timedelta":  # type: ignore[attr-defined]
+    event_cls = _pysubs2_event_class(module)
+    if _pysubs2_time_unit(event_cls) == "timedelta":
         start: object = timedelta(milliseconds=start_ms)
         end: object = timedelta(milliseconds=end_ms)
     else:
         start = start_ms
         end = end_ms
-    return module.Event(  # type: ignore[attr-defined]
+    return event_cls(
         start=start,
         end=end,
         text=str(body),
@@ -769,7 +799,7 @@ def _render_ass_with_pysubs2(
     style.backcolor = _pysubs2_colour(module, "&H80000000")
     style.outline = float(stroke_width)
     style.shadow = float(shadow)
-    style.alignment = int(alignment)
+    style.alignment = _pysubs2_alignment(module, int(alignment))
     style.marginl = int(margin_h)
     style.marginr = int(margin_h)
     style.marginv = int(margin_v)
@@ -777,6 +807,16 @@ def _render_ass_with_pysubs2(
 
     for start_cs, end_cs, body in events:
         subs.events.append(_pysubs2_event(module, start_cs, end_cs, body))
+    # pysubs2 1.x 必须用 to_string("ass") 序列化；str(subs) 只返回对象摘要，
+    # 直接写文件会得到一行 ``<SSAFile with ...>`` 的垃圾（静默失败）。
+    for serializer in ("to_string",):
+        method = getattr(subs, serializer, None)
+        if method is None:
+            continue
+        try:
+            return method("ass")
+        except Exception:  # pragma: no cover - 取决于 pysubs2 版本
+            continue
     return str(subs)
 
 

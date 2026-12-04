@@ -382,6 +382,13 @@ async def put_config(request: Request, payload: ConfigUpdateRequest) -> dict[str
     if payload.enableSegmentCache is not None:
         # Patch v4.51：分段级内容寻址增量缓存开关。
         render["enable_segment_cache"] = bool(payload.enableSegmentCache)
+    if payload.ffmpegBin is not None:
+        # Patch v4.60：FFmpeg 可执行文件路径。Homebrew 的 ffmpeg 与 ffmpeg-full 是
+        # 两套独立 formula：默认的 /opt/homebrew/bin/ffmpeg **不带 libass**，
+        # 要用 ass= 滤镜烧录动态字幕需指向 ffmpeg-full
+        # （如 /opt/homebrew/opt/ffmpeg-full/bin/ffmpeg）。
+        # 空串 = 沿用 PATH 里的 ffmpeg（落盘成 "ffmpeg"，避免空路径让子进程起不来）。
+        render["ffmpeg_bin"] = str(payload.ffmpegBin).strip() or "ffmpeg"
     # ---- Patch v4.60：画面 / 运镜 / 字幕表现力增强（全部默认关 = 历史行为不变）----
     if payload.enableLocalFaceFocus is not None:
         # S3 本地面部焦点精修（本地 ONNX 漫画面部检测，给 focus_region 兜底纠偏）。

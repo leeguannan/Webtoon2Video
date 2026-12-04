@@ -499,6 +499,76 @@ def test_put_config_can_clear_model_paths(tmp_path) -> None:
     assert payload["localFaceModelPath"] == ""
 
 
+def test_put_config_can_switch_ffmpeg_binary(tmp_path) -> None:
+    """``ffmpegBin`` 能落盘（切 ffmpeg-full 才有 libass 烧录能力）；留空回落到 "ffmpeg"。"""
+    with _client(tmp_path) as client:
+        response = client.put(
+            "/api/config",
+            json={"ffmpegBin": "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"},
+        )
+        assert response.status_code == 200
+        assert (
+            client.get("/api/config").json()["ffmpegBin"]
+            == "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
+        )
+        client.put("/api/config", json={"ffmpegBin": ""})
+        # 空串 = 沿用 PATH 里的 ffmpeg（落盘成 "ffmpeg"，空路径会让子进程起不来）
+        assert client.get("/api/config").json()["ffmpegBin"] == "ffmpeg"
+
+
+def test_real_pysubs2_branch_is_used_not_silently_downgraded() -> None:
+    """装了 pysubs2 时必须真的走 pysubs2 分支（防 API 变更导致的静默降级）。
+
+    历史缺陷：pysubs2 1.x 的颜色类是 ``Color``、事件类是 ``SSAEvent``，
+    序列化必须用 ``to_string("ass")``——写成旧名会抛异常并降级成纯 Python，
+    功能看起来正常（\\kf 一样在），但声明的依赖等于没生效。
+    """
+    pytest.importorskip("pysubs2")
+    from core import subtitle_render
+
+    line = SubtitleLine(
+        index=1, beat_id="b1", text="这是动态逐字字幕测试", start_ms=0, end_ms=3000
+    )
+    words = [
+        WordTimestamp(text=ch, start_ms=i * 300, end_ms=(i + 1) * 300)
+        for i, ch in enumerate("这是动态逐字字幕测试")
+    ]
+    ass = subtitle_render.build_dynamic_ass(
+        [line], word_timestamps_by_beat={"b1": words}, width=1080, height=1920
+    )
+    assert "pysubs2" in ass, "应当由 pysubs2 序列化，而不是降级到纯 Python 实现"
+    assert "[V4+ Styles]" in ass
+    assert subtitle_render.dynamic_ass_has_karaoke(ass) is True
+
+
+def test_real_pysubs2_matches_pure_python_semantics(monkeypatch) -> None:
+    """真实 pysubs2 分支与纯 Python 兜底分支的事件时间 / 文本必须完全一致。"""
+    pytest.importorskip("pysubs2")
+    from core import subtitle_render
+
+    line = SubtitleLine(
+        index=1, beat_id="b1", text="你好世界", start_ms=1000, end_ms=2500
+    )
+    words = [
+        WordTimestamp(text=ch, start_ms=1000 + i * 300, end_ms=1000 + (i + 1) * 300)
+        for i, ch in enumerate("你好世界")
+    ]
+    ass_pysubs2 = subtitle_render.build_dynamic_ass(
+        [line], word_timestamps_by_beat={"b1": words}
+    )
+    monkeypatch.setattr(subtitle_render, "pysubs2", None)
+    ass_fallback = subtitle_render.build_dynamic_ass(
+        [line], word_timestamps_by_beat={"b1": words}
+    )
+
+    def dialogue(ass_text: str) -> str:
+        rows = [line for line in ass_text.splitlines() if line.startswith("Dialogue")]
+        assert len(rows) == 1
+        return rows[0]
+
+    assert dialogue(ass_pysubs2) == dialogue(ass_fallback)
+
+
 # --------------------------------------------------------------------------
 # 三、S7 亚像素平滑运镜 + 2.5D 景深视差
 # --------------------------------------------------------------------------

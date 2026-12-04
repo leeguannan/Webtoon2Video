@@ -170,6 +170,7 @@ from stages.s7_parts.s7_filters import (
     _pan_filter_chain as _pan_filter_chain,
     build_scene_filter as build_scene_filter,
     build_transition_chain as build_transition_chain,
+    validate_transition_chain as validate_transition_chain,
     TRANSITION_KINDS as TRANSITION_KINDS,
     SUBPIXEL_MOTIONS as SUBPIXEL_MOTIONS,
     DEFAULT_DEPTH_STRENGTH as DEFAULT_DEPTH_STRENGTH,
@@ -1196,6 +1197,19 @@ def _render_segment(
         fps=fps,
         out_label="vcat",
     )
+    # Patch v4.60：转场链自检——语法拼错时 FFmpeg 会在渲染那一刻才报错，
+    # 整段片子直接废掉。这里提前拦下并降级成硬切 concat，绝不卡死渲染。
+    chain_problems = validate_transition_chain(transition_chains)
+    if chain_problems:
+        print(
+            f"[s7] 转场链语法自检未通过，降级为硬切拼接：{'；'.join(chain_problems)}",
+            file=sys.stderr,
+        )
+        transition_chains, video_label = build_transition_chain(
+            [scene.model_copy(update={"transition_in": "none", "transition_duration_ms": 0}) for scene in scenes],
+            fps=fps,
+            out_label="vcat",
+        )
     chains.extend(transition_chains)
 
     if branding_active:

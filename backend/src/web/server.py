@@ -2308,6 +2308,8 @@ def _config_payload(config: AppConfig) -> dict[str, Any]:
         # Patch v4.51：Stage 7 编码器策略 + 分段级增量缓存开关。
         "videoEncoder": config.render.video_encoder,
         "enableSegmentCache": config.render.enable_segment_cache,
+        # Patch v4.60：FFmpeg 可执行文件路径（切 ffmpeg-full 才有 libass 烧录能力）。
+        "ffmpegBin": config.render.ffmpeg_bin,
         # ---- Patch v4.60：画面 / 运镜 / 字幕表现力增强（默认关 = 历史行为不变）----
         # S3 本地轻量视觉：面部焦点精修 + 气泡检测（本地 ONNX 权重路径）。
         "enableLocalFaceFocus": config.render.enable_local_face_focus,

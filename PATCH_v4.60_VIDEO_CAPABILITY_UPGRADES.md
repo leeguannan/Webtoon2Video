@@ -113,6 +113,45 @@ class RenderTimeline:
   补偿之后 **输出总长 == 原始场景时长之和**，重叠帧被精确还回去，音画毫秒级不漂移。
 - 转场两侧统一补 `settb=AVTB,fps=..,format=yuv420p` 对齐时基与格式。
 
+#### 转场链的两个真机语法坑（单元测试没抓到，ffmpeg 真跑才暴露）
+
+初版实现把 `settb/fps/format` 与 `xfade` 写在**同一条逗号链**里，真机 ffmpeg 直接报错：
+
+```text
+# 坑 1：两个滤镜名粘在一起（缺逗号）
+format=yuv420pxfade=transition=fadeblack:duration=0.250:offset=1.000
+→ Error applying option 'yuv420pxfade' to filter 'format': Option not found      (exit 234)
+
+# 坑 2：逗号链里出现双输入滤镜
+[accpad1][s1]settb=AVTB,fps=30,format=yuv420p,xfade=transition=...
+→ More input link labels specified for filter 'settb' than it has inputs: 2 > 1 (exit 234)
+```
+
+**修法**：改成「每路输入各自 align 到**独立 label** 再汇合」——
+
+```text
+# 硬切
+[acc0]settb=AVTB,fps=30,format=yuv420p[acc0a]
+[s1]settb=AVTB,fps=30,format=yuv420p[acc0b]
+[acc0a][acc0b]concat=n=2:v=1:a=0[acc0]
+
+# 转场（左侧先 tpad 补时长，再汇合）
+[acc0]settb=AVTB,fps=30,format=yuv420p,tpad=stop_duration=0.250:stop_mode=clone[accpad0]
+[accpad0]settb=AVTB,fps=30,format=yuv420p[acc0a]
+[s1]settb=AVTB,fps=30,format=yuv420p[acc0b]
+[acc0a][acc0b]xfade=transition=fadeblack:duration=0.250:offset=1.000[acc0]
+```
+
+**新增语法自检 `validate_transition_chain(chains) -> list[str]`**（同文件，渲染前调用）：
+剥离末尾输出 label → 解析前导输入 label → 按逗号切滤镜；用白名单
+`_TRANSITION_FILTER_INPUTS = {settb:(1,1), fps:(1,1), format:(1,1), tpad:(1,1), null:(1,1), xfade:(2,2), concat:(2,None)}`
+校验输入数（**链式后续滤镜只吃上一个的输出，不消费新 label**，所以只有片段首个滤镜校验输入数；
+`xfade` / `concat` 属多输入滤镜，必须单独成段），并用正则检测「参数值里混进已知滤镜名 `=`」的粘连。
+
+**兜底降级**（`backend/src/stages/s7_renderer.py`）：拼接前先 `validate_transition_chain(transition_chains)`，
+非空则打印告警并用 `scene.model_copy(update={"transition_in": "none", "transition_duration_ms": 0})`
+把该链重建为**硬切 concat**——转场出问题也绝不影响成片产出。
+
 ### Part 3｜S7 亚像素平滑运镜 + 可选 2.5D 景深视差
 
 **新增 `backend/src/stages/s7_parts/s7_motion.py`（581 行）**
@@ -156,6 +195,22 @@ write_ass_file(ass_text, out_path) -> Path      # 原子写
    标点绝不孤立出现在行首；字体不可用时降级为不折行单行，不抛错。
 5. `pysubs2` 为软依赖：缺失时走纯 Python 等价实现，输出格式一致。
 
+> **⚠️ `pysubs2` 1.x API 适配（2026-12-04 真机验证时修的坑）**
+>
+> 首版实现按 0.x 的 API 写，1.9.1 下会抛 `AttributeError` 并**静默降级**成纯 Python 实现——
+> 产物看着完全正常（`\kf` 一样在），但声明的依赖等于没生效。三处 API 差异：
+>
+> | 用途 | 0.x | 1.9.1 实测 | 本补丁写法 |
+> | :--- | :--- | :--- | :--- |
+> | 颜色类 | `pysubs2.ASSColor` | **`pysubs2.Color(r, g, b, a)`**（顶层无 `ASSColor`、无 `pysubs2.colors`） | 先试 `Color` 再试 `ASSColor` |
+> | 事件类 | `pysubs2.SSAEvent` | **`pysubs2.SSAEvent`**（顶层无 `Event`） | 先试 `SSAEvent` 再试 `Event` |
+> | 序列化 | `str(subs)` | **`str(subs)` 只返回 `<SSAFile with 1 events...>` 摘要**，必须 `subs.to_string("ass")` | 优先 `to_string("ass")`，失败才回退 `str(subs)` |
+>
+> 另外 1.9+ 的 `SSAStyle.alignment` 传 int 会发 `DeprecationWarning`，本补丁改传 `pysubs2.Alignment` 枚举。
+> `backend/tests/test_patch_v460_video_upgrades.py` 里有两条**真实 `pysubs2`** 断言守着这条线
+> （`test_real_pysubs2_branch_is_used_not_silently_downgraded` / `test_real_pysubs2_matches_pure_python_semantics`），
+> 防止以后再出现「静默降级但看不出来」。
+
 **两条渲染路径（按 ffmpeg 能力自动选择）**
 
 | ffmpeg 能力 | 渲染方式 | 内存表现 |
@@ -163,8 +218,11 @@ write_ass_file(ass_text, out_path) -> Path      # 原子写
 | 含 `ass` / `libass` | 单个 `ass=filename='...'` 滤镜烧录整段动态字幕 | 省掉几十路透明 PNG overlay，**显著降低 16GB 内存峰值** |
 | 不含 libass | 自动无感回退既有 Pillow PNG overlay 路径 | 观感不变；**仍交付带 `\kf` 的 `subtitles.ass` 外挂字幕** |
 
-> **本机实测**：`/opt/homebrew/bin/ffmpeg` 9.0.1 的 configuration 里**没有 `--enable-libass`**，因此本机实际走的是 PNG 降级路径；
-> 装了 `ffmpeg-full` 的机器会自动走 `ass=` 烧录。探测结果有 `lru_cache`，不会每场重复起进程。
+> **本机实测**：`/opt/homebrew/bin/ffmpeg` 9.0.1 的 configuration 里**没有 `--enable-libass`**；
+> Homebrew 的 `ffmpeg-full` 是**独立的 keg-only formula**（路径 `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`），
+> 它**带 `--enable-libass`**，`-filters` 里能看到 `ass` 与 `subtitles` 两个滤镜。
+> 因此本机默认走 PNG 降级路径；把 `render.ffmpeg_bin` 指向 ffmpeg-full 即自动切到 `ass=` 烧录。
+> 探测结果有 `lru_cache`，不会每场重复起进程。
 
 **时间基准**：`subtitles.ass` 是**全局时间**（外挂交付）；Stage 7 烧录用的是**段内相对时间**——
 `_build_segment_dynamic_ass` 会把字幕与字级时间戳统一减去 `seg_start_ms`，再叠加 `subtitle_shift_ms`。
@@ -189,6 +247,7 @@ write_ass_file(ass_text, out_path) -> Path      # 原子写
 | `depth_cache_dir` | `""` | 深度图缓存目录（默认 `03_vision/depth_cache`） |
 | `depth_parallax_strength` | `0.012` | 视差错位强度 |
 | `enable_dynamic_subtitles` | `False` | 动态逐字字幕（Part 4） |
+| `ffmpeg_bin` | `"ffmpeg"` | **Patch v4.60 补录**：FFmpeg 可执行文件路径。留空 = PATH 里的 ffmpeg；指向 `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg` 即启用 libass 烧录 |
 
 透出链路：`core/config.py` → `web/schemas.py`（`ConfigUpdateRequest`）→ `web/routes/series.py`（`PUT /api/config`）
 → `web/server.py`（`_config_payload`）→ 前端 `src/types/studio.ts` / `src/api/adapters.ts` / `src/components/ConfigDictView.tsx`
@@ -197,15 +256,28 @@ write_ass_file(ass_text, out_path) -> Path      # 原子写
 界面新增「表现力增强（画面 / 运镜 / 字幕）」区块，并附**轻量权重获取指引**（只读文案，指出模型来源与放置路径）——
 **不自动联网拉取**。
 
+**FFmpeg 路径（`ffmpeg_bin`）的透出链路**（Patch v4.60 补录，与上面 14 项同一条链路）：
+`core/config.py`（`RenderConfig.ffmpeg_bin`，默认 `"ffmpeg"`）
+→ `web/schemas.py`（`ConfigUpdateRequest.ffmpegBin`）
+→ `web/routes/series.py`（`PUT /api/config`，**空串落盘成 `"ffmpeg"`**，空路径会让子进程起不来）
+→ `web/server.py`（`_config_payload` 下发 `ffmpegBin`）
+→ `src/types/studio.ts` / `src/api/adapters.ts` / `src/components/ConfigDictView.tsx`（新增「FFmpeg 可执行文件路径」输入框）
+→ `src/App.tsx`（保存白名单）。
+
 ## 五、测试
 
-新增三个测试文件，全部**离线**（fake ONNX session、mock `run_ffmpeg`、mock `ffmpeg -filters`），不下载权重、不做视频编码：
+新增四个测试文件，其中三个**离线**（fake ONNX session、mock `run_ffmpeg`、mock `ffmpeg -filters`），
+不下载权重、不做视频编码；第四个是**真机 ffmpeg 冒烟**（仅在装了 ffmpeg 的机器上跑，未装则 skip）：
 
 | 文件 | 用例 | 覆盖 |
 | :--- | ---: | :--- |
-| `backend/tests/test_patch_v460_video_upgrades.py` | 36 | 面部兜底纠偏（5）、xfade 时长补偿与 offset（5）、Stage 6 转场分配（6）、亚像素帧生成与深度视差（5）、深度缓存命中（2）、`\kf` 生成与事件时长 / 避头尾（5）、libass 探测（3）、渲染路径选择（4） |
+| `backend/tests/test_patch_v460_video_upgrades.py` | 43 | 面部兜底纠偏（5）、xfade 时长补偿与 offset（5）、Stage 6 转场分配（6）、亚像素帧生成与深度视差（5）、深度缓存命中（2）、`\kf` 生成与事件时长 / 避头尾（5）、libass 探测（3）、渲染路径选择（4）、**真实 pysubs2 防静默降级（2）**、**`ffmpegBin` 配置透出（1）**、**权重路径清空（1）** |
 | `backend/tests/test_patch_v460_vision_detector.py` | 16 | 缺依赖降级、letterbox、NMS、坐标回映射、双级缓存 |
 | `backend/tests/test_patch_v460_ass_subtitles.py` | 11 | `\kf` 生成、事件时长、避头尾、转义、文件写盘 |
+| `backend/tests/test_patch_v460_real_ffmpeg.py` | 7 | **真机 ffmpeg 跑硬切链 / 混合链 / 全转场链并用 ffprobe 核对时长（3，`slow`）**、**真机 libass 烧录含 `\kf` 的 ASS（1，`slow`）**、**转场链语法自检（3）** |
+
+真机用例的断言不是「跑完不报错」，而是**核对输出时长**：3 段 1s 素材在 fadeblack(250ms) + fadewhite(250ms)
+叠加后，总时长必须**精确等于 3.000000s**——重叠帧被 `tpad` 补回，既不丢帧也不多帧。
 
 既有套件零回归：`backend/tests/test_schemas.py` 的字段锁（`TimelineScene` / `RenderTimeline`）与 `CameraMotion` 取值白名单
 按新契约同步（新增 3 个运镜值 + 2 个转场字段 + 1 个 ASS 路径字段）。
@@ -225,7 +297,9 @@ write_ass_file(ass_text, out_path) -> Path      # 原子写
      并同步回滚 `backend/tests/test_schemas.py` 的字段锁期望值（否则该文件会红）。
 4. **数据兼容**：`TimelineScene` / `RenderTimeline` 的新字段都有默认值，旧 `timeline.json` 可直接读入；
    新增的 `03_vision/depth_cache/` 与 `03_vision/vision_cache/` 目录可安全删除（纯缓存）。
-5. **不 commit / push**：本补丁只落工作区，提交与否听用户的。
+5. **提交状态**：本补丁主体已于 2026-12-04 由用户显式下令提交（`1d9bcaf`）。
+   其后的**第二批修复**（`pysubs2` 1.x API 适配、`ffmpeg_bin` 配置透出、转场链真机语法修复 + 自检降级、真机冒烟测试）
+   为独立批次，提交状态见下方「提交状态（第二批）」。
 
 ## 七、验收记录（本机实测 2026-12-04，macOS Apple Silicon / 16GB）
 
@@ -233,11 +307,43 @@ write_ass_file(ass_text, out_path) -> Path      # 原子写
 
 | 组件 | 实测值 | 说明 |
 | :--- | :--- | :--- |
-| `/opt/homebrew/bin/ffmpeg` | 9.0.1 | configuration 中**无 `--enable-libass`** → 本机走 PNG 降级路径 |
-| `pysubs2` | 1.9.1 | 已装 → 动态 ASS 走 pysubs2 真实分支 |
+| `/opt/homebrew/bin/ffmpeg` | 9.0.1 | configuration 中**无 `--enable-libass`** → 默认走 PNG 降级路径 |
+| `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg` | 9.1（keg-only） | **带 `--enable-libass`**，`-filters` 有 `ass` / `subtitles` → 设 `ffmpeg_bin` 即走 `ass=` 烧录；同目录 `ffprobe` 同步生效（`_ffprobe_bin` 取同目录） |
+| `pysubs2` | 1.9.1 | 已装 → 动态 ASS 走 pysubs2 真实分支（1.x API 已适配，见 Part 4 的坑位表） |
 | `onnxruntime` | 1.32.0 | 已装；`get_available_providers()` = CoreML / Azure / CPU（**无 PyTorch**） |
 | `opencv-python` | 5.0.0 | 亚像素 `warpAffine` / 深度 `remap` |
 | `numpy` | 2.5.4 | 深度图 `.npy` 缓存 |
+
+### libass 真机烧录验证（2026-12-04）
+
+```text
+$ probe_libass_support("/opt/homebrew/bin/ffmpeg")                       → False
+$ probe_libass_support("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg")       → True
+$ probe_libass_support("ffmpeg")                                         → False   # PATH 解析到 9.0.1
+
+# 用 build_dynamic_ass 产出含 \kf 的 ASS，用 ffmpeg-full 真烧录：
+$ ffmpeg -f lavfi -i color=c=0x202020:s=1080x1920:d=3:r=30 \
+      -vf "ass=filename='.../subtitles.ass'" -t 3 -c:v libx264 out.mp4
+exit 0                                                                            # 真实烧录成功
+```
+
+### 转场链真机验证（2026-12-04，ffmpeg-full 9.1）
+
+```text
+# 3 场景混合链（硬切 + fadeblack + fadewhite），真跑 ffmpeg 后用 ffprobe 核对时长：
+$ ffmpeg -i p0.png -i p1.png -i p2.png -filter_complex "<链>" -map "[vcat]" out.mp4
+exit 0
+$ ffprobe -v error -show_entries format=duration -of csv=p=0 out.mp4
+3.000000        # 3×1s 素材，两次 250ms 重叠被 tpad 精确补回 → 一帧不丢
+
+# 全硬切链 / 全转场链：同样 exit 0，时长同样 3.000000s
+```
+
+自检器的三次修正记录（开发教训）：
+
+1. **末尾输出 label 未剥离** → `[vcat]` 被当成滤镜名误报「未知滤镜 `null[vcat]`」；
+2. **`concat` 允许 N 个输入**（历史路径 `[s0][s1][s2]concat=n=3`）→ 白名单从「最大输入数」改为「(最少, 最多)」元组；
+3. **链式滤镜不消费新 label** → 只有片段的首个滤镜校验输入数，后续滤镜隐式吃上一级输出。
 
 ### 命令与结果
 
@@ -246,19 +352,35 @@ $ cd backend && /opt/homebrew/bin/ruff check src tests
 All checks passed!
 
 $ cd backend && .venv/bin/python -m pytest -n auto --dist loadfile
-1662 passed in 36.81s (0:00:36)
+1672 passed in 35.57s (0:00:35)
 
 $ cd backend && .venv/bin/python -m pytest -n auto -m "not slow"   # 快档
-1624 passed in 18.76s (0:00:18)
+1630 passed in 15.76s (0:00:15)
 
 $ cd backend && .venv/bin/python -m pytest          # 串行基准
-1662 passed in 101.42s (0:01:41)
+1665 passed in 95.19s (0:01:35)      # 第二批修复前；补真机用例后共 1672 条
 
 $ npx tsc --noEmit && npm run build
 ✓ 1690 modules transformed.
-✓ built in 215ms
+✓ built in 332ms
 ```
 
-用例数从基线 **1595 → 1662**（新增 67 条：面部检测 16 + 动态字幕 11 + 表现力升级 40），
-`slow` 仍为 **38** 条，既有 1595 条**零回归**。
+用例数从基线 **1595 → 1672**（新增 77 条：面部检测 16 + 动态字幕 11 + 表现力升级 43 + 真机冒烟 7），
+`slow` 从 **38 → 42**（新增 4 条真机 ffmpeg/ffprobe 用例），既有 1595 条**零回归**。
+
+## 八、提交状态（第二批修复）
+
+第二批 = 主体提交 `1d9bcaf` 之后的返工批次，内容与验收：
+
+| # | 内容 | 根因 / 触发方式 |
+| :--- | :--- | :--- |
+| 1 | `pysubs2` 1.x API 适配（`Color` / `SSAEvent` / `to_string("ass")` / `Alignment` 枚举） | 真机烧录时 stderr 报 `no attribute 'ASSColor'` → **pysubs2 分支从未真正执行**，一直静默降级到纯 Python 实现 |
+| 2 | `ffmpeg_bin` 配置透出（前端「FFmpeg 可执行文件路径」输入项） | 装了 ffmpeg-full 却无法在界面切换，libass 烧录路径形同虚设 |
+| 3 | 转场链语法修复（滤镜名粘连 / 逗号链内多输入滤镜） | 真机 ffmpeg 跑转场链报 `Option not found` / `More input link labels`，**单元测试只做子串包含断言，完全没暴露** |
+| 4 | 新增 `validate_transition_chain` 渲染前自检 + 硬切降级 | 转场链出错不应拖垮整条渲染；自检不通过就退回硬切，保证出片 |
+| 5 | 新增 `backend/tests/test_patch_v460_real_ffmpeg.py`（7 条） | 把「链能不能真跑、时长对不对」纳入回归，避免再出现「单测全绿、真机全挂」 |
+
+**提交状态**：待用户显式下令（本批涉及 8 个文件：后端 4 源文件 + 1 测试文件 + 文档 3 处，
+外加第一批已提交的 `1d9bcaf`）。
+
 
