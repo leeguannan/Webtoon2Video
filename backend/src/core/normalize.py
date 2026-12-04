@@ -309,6 +309,11 @@ def load_custom_sfx_config(assets_dir: str | Path | None = None) -> dict[str, An
                 "category": str(item.get("category") or "自定义"),
                 "group": str(item.get("group") or "道具"),
                 "fallback_key": str(item.get("fallback_key") or ""),
+                # Patch v4.60：包络档位与来源标记此前会被白名单丢弃，导致
+                # ElevenLabs 生成的 loop_cue / transition 素材回落成 transient 档
+                # （裁长上限与尾部淡出都被压到瞬态档）。
+                "envelope_profile": str(item.get("envelope_profile") or DEFAULT_ENVELOPE_PROFILE),
+                "source_type": str(item.get("source_type") or "custom_upload"),
             }
         )
 
