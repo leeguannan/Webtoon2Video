@@ -41,6 +41,14 @@ python -m pip install -e ".[dev]"  # 安装依赖（开发依赖含 pytest / res
 pytest                             # 运行测试
 ```
 
+可选依赖组（Patch v4.60 起）：
+
+```bash
+python -m pip install -e ".[vision]"   # 仅 onnxruntime（CPU / CoreML），无 PyTorch 等重型依赖
+```
+
+`[vision]` 未安装时，本地面部焦点精修与 2.5D 景深视差**全部静默跳过**，既有链路行为完全不变。
+
 测试与运行期均以 `backend/src` 为导入根，例如：
 
 ```python
@@ -55,14 +63,14 @@ backend/.venv/bin/python -m pytest backend/tests
 
 ## 测试跑法（分级）
 
-后端共 **1595** 条用例（86 个测试文件，实测 2026-12-03）。默认 `pytest` 行为保持兼容（串行跑全部，含重型 ffmpeg），
+后端共 **1662** 条用例（89 个测试文件，实测 2026-12-04）。默认 `pytest` 行为保持兼容（串行跑全部，含重型 ffmpeg），
 但开发期建议按下表分档执行：
 
 | 档位 | 命令 | 用例数 | 用途 |
 | :--- | :--- | :--- | :--- |
-| 快速回归 | `pytest -n auto -m "not slow"` | 1557 | 日常小改动：纯单测 + API，跳过重型 ffmpeg |
+| 快速回归 | `pytest -n auto -m "not slow"` | 1624 | 日常小改动：纯单测 + API，跳过重型 ffmpeg |
 | 定向验证 | `pytest tests/test_patch_v412_single_beat_tts.py` | 18 | 单句重配 TTS 等指定模块的精确验证 |
-| 全量兜底 | `pytest -n auto --dist loadfile` | 1595 | 改动 s5/s6/s7 媒体链路，或准备提交前必跑 |
+| 全量兜底 | `pytest -n auto --dist loadfile` | 1662 | 改动 s5/s6/s7 媒体链路，或准备提交前必跑 |
 
 > `-n auto` 依赖 `pytest-xdist`（已列入 `[project.optional-dependencies].dev`）。
 > 全量档建议加 `--dist loadfile`：同一文件的用例固定在同一个 worker，

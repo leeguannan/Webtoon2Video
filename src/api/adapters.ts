@@ -17,6 +17,7 @@ import type {
   RenderQuality,
   RunMode,
   ScriptBeat,
+  SceneTransitionKind,
   SeriesItem,
   StageId,
   StageStatus,
@@ -85,6 +86,18 @@ export const FALLBACK_CONFIG: StudioConfig = {
   s4Chapters: 4,
   /** Patch v4.57：后端未就绪时按默认开启记忆确认门禁。 */
   requireMemoryConfirmation: true,
+  /** Patch v4.60：后端未就绪时的表现力增强兜底（全部关闭 = 历史行为不变）。 */
+  enableLocalFaceFocus: false,
+  localFaceModelPath: '',
+  localTextDetectorModelPath: '',
+  enableSceneTransitions: false,
+  sceneTransitionDefault: 'fadeblack',
+  sceneTransitionDurationMs: 250,
+  enableSubpixelMotion: false,
+  enableDepthParallax: false,
+  depthModelPath: '',
+  depthParallaxStrength: 0.012,
+  enableDynamicSubtitles: false,
 };
 
 export type RawStoryBible = {
@@ -166,6 +179,28 @@ export type RawConfig = {
   s4Chapters?: number;
   /** Patch v4.57：跨话推进前需人工确认上一话记忆（后端默认 true）。 */
   requireMemoryConfirmation?: boolean;
+  /** Patch v4.60：S3 本地面部焦点精修（后端 render.enable_local_face_focus）。 */
+  enableLocalFaceFocus?: boolean;
+  /** Patch v4.60：本地面部检测 ONNX 权重路径（后端 render.local_face_model_path）。 */
+  localFaceModelPath?: string;
+  /** Patch v4.60：本地气泡检测 ONNX 权重路径（后端 render.local_text_detector_model_path）。 */
+  localTextDetectorModelPath?: string;
+  /** Patch v4.60：S7 幕间转场开关（后端 render.enable_scene_transitions）。 */
+  enableSceneTransitions?: boolean;
+  /** Patch v4.60：跨幕默认转场类型（后端 render.scene_transition_default）。 */
+  sceneTransitionDefault?: SceneTransitionKind;
+  /** Patch v4.60：默认转场时长毫秒（后端 render.scene_transition_duration_ms）。 */
+  sceneTransitionDurationMs?: number;
+  /** Patch v4.60：S7 亚像素运镜开关（后端 render.enable_subpixel_motion）。 */
+  enableSubpixelMotion?: boolean;
+  /** Patch v4.60：S7 2.5D 景深视差开关（后端 render.enable_depth_parallax）。 */
+  enableDepthParallax?: boolean;
+  /** Patch v4.60：本地深度模型路径（后端 render.depth_model_path）。 */
+  depthModelPath?: string;
+  /** Patch v4.60：视差错位强度（后端 render.depth_parallax_strength）。 */
+  depthParallaxStrength?: number;
+  /** Patch v4.60：动态逐字字幕开关（后端 render.enable_dynamic_subtitles）。 */
+  enableDynamicSubtitles?: boolean;
 };
 
 export type RawRule = {
@@ -321,6 +356,15 @@ export const VIDEO_ENCODER_VALUES: readonly VideoEncoder[] = [
   'h264_nvenc',
 ];
 
+/** Patch v4.60：S7 幕间转场类型白名单（与后端 scene_transition_default 取值一致）。 */
+export const SCENE_TRANSITION_VALUES: readonly SceneTransitionKind[] = [
+  'none',
+  'fade',
+  'fadeblack',
+  'fadewhite',
+  'dissolve',
+];
+
 export function toStudioConfig(raw: RawConfig): StudioConfig {
   return {
     bailianBaseUrl: raw.bailianBaseUrl,
@@ -355,6 +399,32 @@ export function toStudioConfig(raw: RawConfig): StudioConfig {
       typeof raw.s4Chapters === 'number' && raw.s4Chapters >= 1 && raw.s4Chapters <= 16
         ? Math.round(raw.s4Chapters)
         : 4,
+    // ---- Patch v4.60：表现力增强（后端未回显时全部按关闭 / 默认值处理）----
+    enableLocalFaceFocus: raw.enableLocalFaceFocus ?? false,
+    localFaceModelPath: raw.localFaceModelPath ?? '',
+    localTextDetectorModelPath: raw.localTextDetectorModelPath ?? '',
+    enableSceneTransitions: raw.enableSceneTransitions ?? false,
+    sceneTransitionDefault:
+      raw.sceneTransitionDefault &&
+      SCENE_TRANSITION_VALUES.includes(raw.sceneTransitionDefault)
+        ? raw.sceneTransitionDefault
+        : 'fadeblack',
+    sceneTransitionDurationMs:
+      typeof raw.sceneTransitionDurationMs === 'number' &&
+      raw.sceneTransitionDurationMs >= 0 &&
+      raw.sceneTransitionDurationMs <= 5000
+        ? Math.round(raw.sceneTransitionDurationMs)
+        : 250,
+    enableSubpixelMotion: raw.enableSubpixelMotion ?? false,
+    enableDepthParallax: raw.enableDepthParallax ?? false,
+    depthModelPath: raw.depthModelPath ?? '',
+    depthParallaxStrength:
+      typeof raw.depthParallaxStrength === 'number' &&
+      raw.depthParallaxStrength >= 0 &&
+      raw.depthParallaxStrength <= 0.05
+        ? raw.depthParallaxStrength
+        : 0.012,
+    enableDynamicSubtitles: raw.enableDynamicSubtitles ?? false,
   };
 }
 

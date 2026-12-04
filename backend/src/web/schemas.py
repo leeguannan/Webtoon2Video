@@ -240,6 +240,22 @@ class ConfigUpdateRequest(BaseModel):
     enableSegmentCache: bool | None = None
     #: Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发拆拍上限（1~16，默认 4）。
     s4Chapters: int | None = None
+    #: Patch v4.60：S3 本地面部焦点精修开关。
+    enableLocalFaceFocus: bool | None = None
+    localFaceModelPath: str | None = None
+    localTextDetectorModelPath: str | None = None
+    #: Patch v4.60：S7 幕间转场。
+    enableSceneTransitions: bool | None = None
+    sceneTransitionDefault: str | None = None
+    sceneTransitionDurationMs: int | None = None
+    #: Patch v4.60：S7 亚像素运镜 / 2.5D 景深视差。
+    enableSubpixelMotion: bool | None = None
+    enableDepthParallax: bool | None = None
+    depthModelPath: str | None = None
+    #: Patch v4.60：2.5D 景深视差的错位强度（归一化画面比例，0~0.05，默认 0.012）。
+    depthParallaxStrength: float | None = None
+    #: Patch v4.60：动态逐字字幕。
+    enableDynamicSubtitles: bool | None = None
     #: Patch v3.3 Patch 15：Stage 4A 说书体模型（qwen4-max / qwen3.8-max …）。
     storyModel: str | None = None
     ttsModel: str | None = None

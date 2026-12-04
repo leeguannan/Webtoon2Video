@@ -165,6 +165,40 @@ class RenderConfig(_StrictModel):
     #: 开启后只改配音 / 停顿 / BGM 时，未改动的画面分段直接复用缓存。
     enable_segment_cache: bool = True
 
+    # ---- Patch v4.60：S3 本地轻量视觉（可选依赖 onnxruntime，默认关）----
+    #: 是否开启「本地面部焦点精修」：用本地 ONNX 漫画面部检测给 VLM 的
+    #: focus_region 做兜底纠偏。默认关 = 历史行为不变。
+    enable_local_face_focus: bool = False
+    #: 本地 ``yolov8n_animeface.onnx`` 权重路径（留空 = 不启用面部检测）。
+    local_face_model_path: str = ""
+    #: 本地 ``comic-text-detector.onnx`` 权重路径（留空 = 不做气泡检测）。
+    local_text_detector_model_path: str = ""
+    #: 本地视觉推理结果的磁盘缓存目录（留空 = ``03_vision/vision_cache``）。
+    local_vision_cache_dir: str = ""
+    # ---- Patch v4.60：S7 幕间转场（默认关）----
+    #: 是否开启「自动幕间转场」。
+    enable_scene_transitions: bool = False
+    #: 跨幕默认转场类型（fade / fadeblack / fadewhite / dissolve）。
+    scene_transition_default: str = "fadeblack"
+    #: 默认转场时长（毫秒）。
+    scene_transition_duration_ms: int = 250
+    #: 回忆 / 独白转折使用的转场类型。
+    scene_transition_memory: str = "fadewhite"
+    # ---- Patch v4.60：S7 亚像素运镜 + 2.5D 景深视差（默认关）----
+    #: 是否用 OpenCV 亚像素缓动引擎替代 FFmpeg zoompan。
+    enable_subpixel_motion: bool = False
+    #: 是否开启 2.5D 景深视差（需本地 Depth-Anything-V2-Small ONNX）。
+    enable_depth_parallax: bool = False
+    #: 本地深度模型 ``depth_anything_v2_small.onnx`` 路径。
+    depth_model_path: str = ""
+    #: 深度图缓存目录（留空 = ``03_vision/depth_cache``）。
+    depth_cache_dir: str = ""
+    #: 视差错位强度（归一化画面比例，0~0.05）。
+    depth_parallax_strength: float = 0.012
+    # ---- Patch v4.60：动态逐字字幕（默认关）----
+    #: 是否生成 {\kf} 逐字扫色高亮字幕（需本机 ffmpeg 含 libass 才烧录）。
+    enable_dynamic_subtitles: bool = False
+
 
 class VoiceSpec(_StrictModel):
     """一个音色的「音色 ID + 语速」组合（Patch v3.2 Patch 13 B1）。"""

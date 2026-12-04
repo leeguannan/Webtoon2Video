@@ -27,6 +27,29 @@ class CameraMotion(str, Enum):
     PAN_LEFT = "pan_left"
     PAN_RIGHT = "pan_right"
     SHAKE = "shake"
+    #: Patch v4.60：镜头微倾（左右小幅摇移）。
+    #:
+    #: Stage 7 走「OpenCV 亚像素缓动引擎」——按 quintic ease-in-out 逐帧做
+    #: ``cv2.warpAffine``，取代 FFmpeg ``zoompan`` 的整数坐标步进，消除微抖与锯齿。
+    TILT_LEFT = "tilt_left"
+    TILT_RIGHT = "tilt_right"
+    #: Patch v4.60：呼吸感微动（极小幅的推拉摆动），用于静态镜头避免死板。
+    BREATHING = "breathing"
+
+
+#: Patch v4.60：镜头间转场类型。
+#:
+#: 全部对应 FFmpeg ``xfade`` 的原生 transition 名（``none`` 表示硬切），
+#: Stage 7 直接拼进滤镜图，不引入任何新依赖。
+TransitionKind = Literal[
+    "none",
+    "fade",
+    "fadeblack",
+    "fadewhite",
+    "dissolve",
+    "wipeleft",
+    "wiperight",
+]
 
 
 class StageStatus(str, Enum):
@@ -519,6 +542,16 @@ class TimelineScene(BaseModel):
     #: 长图就不会被「一句一甩」地割裂。``None`` 表示不接力，按整段行程扫。
     pan_start_ratio: float | None = None
     pan_end_ratio: float | None = None
+    #: Patch v4.60：本镜头**入点**转场（跨幕衔接）。
+    #:
+    #: 由 Stage 6 在「自动幕间转场」开启时分配，Stage 7 用 FFmpeg ``xfade``
+    #: 原生滤镜衔接（零新依赖）。默认 ``none`` = 硬切，与历史行为逐字一致。
+    transition_in: TransitionKind = "none"
+    #: Patch v4.60：转场时长（毫秒）。
+    #:
+    #: 默认 0；Stage 6 分配 ``transition_in != "none"`` 时一并写入实际时长，
+    #: Stage 7 用它精确补偿 xfade 的重叠帧，保证音画毫秒级对齐不漂移。
+    transition_duration_ms: int = 0
 
 
 class SubtitleLine(BaseModel):
@@ -560,6 +593,13 @@ class RenderTimeline(BaseModel):
     subtitles: list[SubtitleLine]
     #: Patch v3.1 Patch 10：音效事件（默认空列表，旧 timeline.json 照常反序列化）。
     sfx_events: list[SfxEvent] = Field(default_factory=list)
+    #: Patch v4.60：动态字幕 ASS 文件路径（可选）。
+    #:
+    #: Stage 6 在「动态逐字字幕」开启时生成标准 ASS（带 ``{\\kf...}`` 逐字扫色），
+    #: 落盘后把路径写回本字段；Stage 7 探测到 ffmpeg 支持 libass 时用单个
+    #: ``ass=`` 滤镜烧录整段动态字幕，否则回退 Pillow PNG overlay 路径。
+    #: ``None`` = 没有动态字幕文件（默认，与历史行为一致）。
+    subtitle_ass_path: str | None = None
 
 
 def save_model(model: BaseModel, path: Path) -> None:

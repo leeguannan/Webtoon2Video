@@ -74,6 +74,7 @@ def _compute_segment_hash(
     outro_fade_out_ms: int,
     quality: str = "final",
     fast_draft: bool = False,
+    extra: str = "",
 ) -> str:
     """算分段缓存键（内容寻址）。
 
@@ -92,10 +93,16 @@ def _compute_segment_hash(
     7. 首段封页 / 末段片包：PNG 内容 SHA-256 + 时长 + 淡入淡出参数。
 
     段内相对时间用 ``seg_begin_ms`` 作基准，所以分段切分点变了哈希也会变。
+
+    **Patch v4.60**：新增 ``extra`` 开关位（默认空串 → **哈希逐字不变**）。
+    幕间转场、OpenCV 亚像素运镜、动态字幕这些「不进 scene 数据但会改画面」的新
+    能力，由调用方把差异拼成 ``extra`` 传进来——空串时完全不影响历史缓存键。
     """
     parts: list[str] = [f"v={_SEG_HASH_VERSION}"]
     # Patch v4.52：画质档位进哈希——草稿分段缓存与正式高清分段缓存互不污染。
     parts.append(f"quality={str(quality or 'final')}|draft={int(bool(fast_draft))}")
+    if extra:
+        parts.append(f"extra={extra}")
     parts.append(f"canvas={int(width)}x{int(height)}@{int(fps)}")
     parts.append(f"bg={int(background_blur)}/{float(background_darken)}")
     parts.append(

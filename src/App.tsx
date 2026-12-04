@@ -1543,6 +1543,21 @@ export default function App() {
           enableSegmentCache: next.enableSegmentCache ?? true,
           /** Patch v4.51 收尾：Stage 4B 章节并发上限（1~16，默认 4）。 */
           s4Chapters: next.s4Chapters ?? 4,
+          /** Patch v4.60：本地面部焦点精修（S3）。 */
+          enableLocalFaceFocus: next.enableLocalFaceFocus ?? false,
+          localFaceModelPath: next.localFaceModelPath ?? '',
+          localTextDetectorModelPath: next.localTextDetectorModelPath ?? '',
+          /** Patch v4.60：自动幕间转场（S6/S7）。 */
+          enableSceneTransitions: next.enableSceneTransitions ?? false,
+          sceneTransitionDefault: next.sceneTransitionDefault ?? 'fadeblack',
+          sceneTransitionDurationMs: next.sceneTransitionDurationMs ?? 250,
+          /** Patch v4.60：亚像素平滑运镜 + 2.5D 景深视差（S7）。 */
+          enableSubpixelMotion: next.enableSubpixelMotion ?? false,
+          enableDepthParallax: next.enableDepthParallax ?? false,
+          depthModelPath: next.depthModelPath ?? '',
+          depthParallaxStrength: next.depthParallaxStrength ?? 0.012,
+          /** Patch v4.60：动态逐字字幕（S6/S7）。 */
+          enableDynamicSubtitles: next.enableDynamicSubtitles ?? false,
         }),
       });
       setConfig(toStudioConfig(raw));

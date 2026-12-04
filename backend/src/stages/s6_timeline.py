@@ -41,6 +41,7 @@ from core.schemas import (
     SubtitleLine,
     TimelineScene,
     VisionWindowOutput,
+    WordTimestamp,
     load_model,
     save_model,
 )
@@ -776,6 +777,10 @@ def build_timeline(
     focus_regions: Mapping[str, tuple[float, float, float, float]] | None = None,
     panel_sfx_map: Mapping[str, Sequence[str]] | None = None,
     panel_scope: PanelScope | None = None,
+    enable_scene_transitions: bool = False,
+    scene_transition_default: str = "fadeblack",
+    scene_transition_duration_ms: int = 250,
+    scene_transition_memory: str = "fadewhite",
 ) -> RenderTimeline:
     """按 Audio-First 规则编排时间轴。
 
@@ -971,6 +976,17 @@ def build_timeline(
     # Patch v4.30：同格连续平移场景按句长比例切分接力区间（首尾相接，不再一句一甩）。
     _assign_pan_relay(scenes)
 
+    # Patch v4.60：幕间转场分配（开关关闭时**不做任何事**，历史行为逐字不变）。
+    if enable_scene_transitions:
+        _assign_scene_transitions(
+            scenes,
+            beats_by_id=beats_by_id,
+            default_kind=scene_transition_default,
+            duration_ms=scene_transition_duration_ms,
+            memory_kind=scene_transition_memory,
+            fps=fps,
+        )
+
     # ---- 音效事件（Patch v3.1 Patch 11 B3）----
     # 主来源：beat.sfx_cue；兜底：画面 sfx_list 的保守关键词。
     #
@@ -1105,6 +1121,132 @@ def _assign_pan_relay(scenes: list[TimelineScene]) -> None:
     flush()
 
 
+# --------------------------------------------------------------------------
+# Patch v4.60：幕间转场分配
+# --------------------------------------------------------------------------
+#: Patch v4.60：允许的幕间转场类型（与 FFmpeg xfade 的 transition 名对齐）。
+TRANSITION_KINDS = ("none", "fade", "fadeblack", "fadewhite", "dissolve")
+#: Patch v4.60：高燃动作连招的音效提示——命中就保持硬切（动作段不能被转场稀释）。
+_ACTION_SFX_CUES = frozenset({"crash", "whoosh", "door_slam", "heart_thump", "footstep"})
+#: Patch v4.60：回忆/独白转折的文本线索（命中给亮场转场）。
+_MEMORY_HINTS = ("回忆", "想起", "记得", "当年", "曾经", "记忆")
+
+
+def _scene_motion_name(scene: TimelineScene) -> str:
+    """取场景运镜名（小写）；非枚举时退化为字符串本身。"""
+    return str(getattr(scene.motion, "value", scene.motion) or "").strip().lower()
+
+
+def _beat_scene_key(beat: Any, scene: TimelineScene) -> str:
+    """幕归属键。
+
+    优先用 beat 的 ``scene_id``（镜头组 / 幕）；剧本里没有幕信息时退回
+    「面板 ID」——换面板即换幕，观感上等价。
+    """
+    scene_id = ""
+    if beat is not None:
+        scene_id = str(getattr(beat, "scene_id", "") or "").strip()
+    if scene_id:
+        return f"sc:{scene_id}"
+    return f"panel:{scene.panel_id}"
+
+
+def _is_memory_turn(beat: Any) -> bool:
+    """判断这句是不是「回忆 / 内心独白」转折。
+
+    * ``focus_hint="top"`` = 黑框内心独白（Stage 4 的既有语义）；
+    * 解说词里出现「回忆 / 想起 / 当年 …」等回忆线索。
+    """
+    if beat is None:
+        return False
+    if str(getattr(beat, "focus_hint", "") or "") == "top":
+        return True
+    text = str(getattr(beat, "narration_text", "") or "")
+    return any(hint in text for hint in _MEMORY_HINTS)
+
+
+def _assign_scene_transitions(
+    scenes: list[TimelineScene],
+    *,
+    beats_by_id: Mapping[str, Any] | None = None,
+    default_kind: str = "fadeblack",
+    duration_ms: int = 250,
+    memory_kind: str = "fadewhite",
+    fps: int = DEFAULT_FPS,
+) -> None:
+    """按「幕」为单位给场景分配幕间转场（Patch v4.60）。
+
+    **规则**（Stage 6 只负责**决定**，Stage 7 只负责**执行**）：
+
+    1. 同一 ``beat`` 内部（一句对应多格画面）→ 硬切 ``none``；
+    2. 接力扫镜（同格连续平移，写了 ``pan_start_ratio`` / ``pan_end_ratio``）
+       → 硬切 ``none``（转场会把接力行程打断）；
+    3. 高燃动作连招（``shake`` 运镜或动作类 ``sfx_cue``）→ 硬切 ``none``；
+    4. 跨幕（幕归属键变化）→ 默认 ``fadeblack``；
+    5. 跨幕且本句是回忆 / 独白转折 → ``fadewhite``（亮场转场）。
+
+    时长取 ``min(用户配置, 前一场时长, 后一场时长)`` 并向下对齐到帧栅格，
+    保证 xfade 的重叠帧既不越界也不出现半帧。
+    """
+    if not scenes:
+        return
+    beats = dict(beats_by_id or {})
+    grid = max(1, frame_ms(fps))
+    kind_default = default_kind if default_kind in TRANSITION_KINDS else "fadeblack"
+    kind_memory = memory_kind if memory_kind in TRANSITION_KINDS else "fadewhite"
+
+    previous_key: str | None = None
+    for index, scene in enumerate(scenes):
+        beat = beats.get(scene.beat_id)
+        if index == 0:
+            scene.transition_in = "none"
+            scene.transition_duration_ms = 0
+            previous_key = _beat_scene_key(beat, scene)
+            continue
+
+        previous = scenes[index - 1]
+        kind = "none"
+        if scene.beat_id != previous.beat_id:
+            pan_relay = any(
+                value is not None
+                for value in (
+                    previous.pan_start_ratio,
+                    previous.pan_end_ratio,
+                    scene.pan_start_ratio,
+                    scene.pan_end_ratio,
+                )
+            )
+            action_beat = (
+                _scene_motion_name(previous) == "shake"
+                or _scene_motion_name(scene) == "shake"
+                or str(getattr(beat, "sfx_cue", "") or "") in _ACTION_SFX_CUES
+            )
+            current_key = _beat_scene_key(beat, scene)
+            if (
+                not pan_relay
+                and not action_beat
+                and (previous_key is None or current_key != previous_key)
+            ):
+                kind = kind_memory if _is_memory_turn(beat) else kind_default
+
+        scene.transition_in = kind
+        if kind == "none":
+            scene.transition_duration_ms = 0
+        else:
+            limit = min(
+                max(0, int(duration_ms)),
+                max(0, int(previous.duration_ms)),
+                max(0, int(scene.duration_ms)),
+            )
+            aligned = (limit // grid) * grid
+            if aligned >= grid:
+                scene.transition_duration_ms = aligned
+            else:
+                scene.transition_in = "none"
+                scene.transition_duration_ms = 0
+        previous_key = _beat_scene_key(beat, scene)
+
+
 def _focus_for(
     regions: Mapping[str, tuple[float, float, float, float]],
     panel: PanelMeta,
@@ -1150,6 +1292,10 @@ def build_timeline_from_workspace(
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
     fps: int = DEFAULT_FPS,
+    enable_scene_transitions: bool = False,
+    scene_transition_default: str = "fadeblack",
+    scene_transition_duration_ms: int = 250,
+    scene_transition_memory: str = "fadewhite",
 ) -> RenderTimeline:
     """从工作区读齐 Stage 2/3/4/5 的产物并编排时间轴。
 
@@ -1244,6 +1390,10 @@ def build_timeline_from_workspace(
         focus_regions=focus_regions,
         panel_sfx_map=panel_sfx_map,
         panel_scope=panel_scope,
+        enable_scene_transitions=enable_scene_transitions,
+        scene_transition_default=scene_transition_default,
+        scene_transition_duration_ms=scene_transition_duration_ms,
+        scene_transition_memory=scene_transition_memory,
     )
 
 
@@ -1330,6 +1480,44 @@ def render_ass(
 # --------------------------------------------------------------------------
 # 字幕 PNG（供 Stage 7 用 overlay 烧录）
 # --------------------------------------------------------------------------
+def render_dynamic_ass(
+    timeline: RenderTimeline,
+    *,
+    font_name: str = DEFAULT_FONT_NAME,
+    font_size: int = ASS_FONT_SIZE,
+) -> str | None:
+    """生成带 ``\\kf`` 逐字扫色的动态字幕 ASS（失败返回 ``None``）。
+
+    复用 v4.54 沉淀的**字级时间戳**（``AudioClipMeta.word_timestamps``）：
+    有字级时间戳的字幕行才会被拆成逐字 ``{\\kf}`` 扫色，其余行保持普通整行事件。
+    任何异常都返回 ``None`` → 调用方回退 :func:`render_ass` 的静态 ASS，
+    绝不让字幕交付物因此断档。
+    """
+    try:
+        from core.subtitle_render import build_dynamic_ass
+    except Exception:  # pragma: no cover - 取决于是否装了可选依赖
+        return None
+
+    words: dict[str, list[WordTimestamp]] = {}
+    for audio in timeline.audios:
+        stamps = list(getattr(audio, "word_timestamps", None) or [])
+        if stamps:
+            words[str(audio.beat_id)] = list(stamps)
+
+    try:
+        return build_dynamic_ass(
+            list(timeline.subtitles),
+            word_timestamps_by_beat=words,
+            width=int(timeline.width),
+            height=int(timeline.height),
+            font_name=font_name,
+            font_size=int(font_size),
+        )
+    except Exception as exc:  # pragma: no cover - 生成失败回退静态 ASS
+        print(f"[s6] 动态字幕 ASS 生成失败，回退静态 ASS：{exc}", file=sys.stderr)
+        return None
+
+
 def render_subtitle_pngs(
     timeline: RenderTimeline,
     out_dir: str | Path,
@@ -1384,6 +1572,11 @@ def run_stage6(
     fps: int = DEFAULT_FPS,
     font_name: str = DEFAULT_FONT_NAME,
     font_size: int = ASS_FONT_SIZE,
+    enable_scene_transitions: bool = False,
+    scene_transition_default: str = "fadeblack",
+    scene_transition_duration_ms: int = 250,
+    scene_transition_memory: str = "fadewhite",
+    enable_dynamic_subtitles: bool = False,
 ) -> RenderTimeline:
     """执行 Stage 6：编排时间轴 → 落盘 → 产出 ASS 与字幕 PNG。
 
@@ -1396,7 +1589,15 @@ def run_stage6(
     返回编排好的 :class:`RenderTimeline`。
     """
     timeline = build_timeline_from_workspace(
-        series_dir, episode_no, width=width, height=height, fps=fps
+        series_dir,
+        episode_no,
+        width=width,
+        height=height,
+        fps=fps,
+        enable_scene_transitions=enable_scene_transitions,
+        scene_transition_default=scene_transition_default,
+        scene_transition_duration_ms=scene_transition_duration_ms,
+        scene_transition_memory=scene_transition_memory,
     )
     if episode_id:
         timeline = timeline.model_copy(update={"episode_id": str(episode_id)})
@@ -1411,9 +1612,19 @@ def run_stage6(
         raise TimelineError(f"字幕字体不可用：{exc}") from exc
 
     save_model(timeline, plan_dir / TIMELINE_FILENAME)
-    (plan_dir / ASS_FILENAME).write_text(
-        render_ass(timeline, font_name=font_name, font_size=font_size), encoding="utf-8"
-    )
+    # Patch v4.60：动态字幕开启时，外挂 ASS 改为带 \kf 逐字扫色的版本；
+    # 失败则回退静态 ASS（字幕交付物绝不断档）。
+    ass_text = render_ass(timeline, font_name=font_name, font_size=font_size)
+    if enable_dynamic_subtitles:
+        dynamic_ass = render_dynamic_ass(
+            timeline, font_name=font_name, font_size=font_size
+        )
+        if dynamic_ass:
+            ass_text = dynamic_ass
+    (plan_dir / ASS_FILENAME).write_text(ass_text, encoding="utf-8")
+    # 把 ASS 路径挂到时间轴上，Stage 7 渲染时可直接复用（不必再猜目录）。
+    timeline = timeline.model_copy(update={"subtitle_ass_path": str(plan_dir / ASS_FILENAME)})
+    save_model(timeline, plan_dir / TIMELINE_FILENAME)
     render_subtitle_pngs(
         timeline,
         plan_dir / SUBTITLE_DIR_NAME,
@@ -1434,6 +1645,7 @@ __all__ = [
     "SFX_MIN_GAP_MS",
     "SUBTITLE_DIR_NAME",
     "TIMELINE_FILENAME",
+    "TRANSITION_KINDS",
     "TimelineError",
     "align_down",
     "align_up",

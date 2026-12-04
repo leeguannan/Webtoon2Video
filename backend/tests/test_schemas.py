@@ -218,6 +218,9 @@ FIELD_LOCKS: list[tuple[type, tuple[str, ...]]] = [
             # Patch v4.30：接力扫镜区间（同格连续平移时由 Stage 6 写入，Stage 7 读取）。
             "pan_start_ratio",
             "pan_end_ratio",
+            # Patch v4.60：幕间转场类型 + 时长（毫秒），默认 none / 0 = 硬切。
+            "transition_in",
+            "transition_duration_ms",
         ),
     ),
     (SubtitleLine, ("index", "beat_id", "text", "start_ms", "end_ms")),
@@ -235,6 +238,8 @@ FIELD_LOCKS: list[tuple[type, tuple[str, ...]]] = [
             "subtitles",
             # Patch v3.1 Patch 10：音效事件表（默认空列表，向后兼容旧 timeline.json）
             "sfx_events",
+            # Patch v4.60：动态字幕 ASS 路径（Stage 6 产出，Stage 7 在 libass 可用时整段烧录）。
+            "subtitle_ass_path",
         ),
     ),
 ]
@@ -257,6 +262,10 @@ def test_camera_motion_values() -> None:
         "pan_left",
         "pan_right",
         "shake",
+        # Patch v4.60：新增微倾镜与呼吸感动效（走 OpenCV 亚像素引擎）。
+        "tilt_left",
+        "tilt_right",
+        "breathing",
     }
 
 

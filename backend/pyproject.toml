@@ -21,6 +21,7 @@ dependencies = [
     "uvicorn>=0.30",
     "sse-starlette>=2.1",
     "opencc-python-reimplemented>=0.1.7",
+    "pysubs2>=1.7.0",
 ]
 
 [project.scripts]
@@ -31,6 +32,12 @@ dev = [
     "pytest>=8.2",
     "pytest-xdist>=3.6",
     "respx>=0.21",
+]
+# Patch v4.60：本地轻量视觉推理（可选依赖）。
+# 仅 onnxruntime（CPU / CoreML），不含 PyTorch 等重型依赖；
+# 未安装时所有视觉增强能力静默跳过，既有链路行为完全不变。
+vision = [
+    "onnxruntime>=1.18",
 ]
 
 # src-layout：backend/src 为导入根，运行时以 `from core.schemas import ...` 形式引用。

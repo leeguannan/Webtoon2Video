@@ -11,6 +11,26 @@ from pathlib import Path
 
 from core.schemas import RenderTimeline, TimelineScene
 
+# Patch v4.60：OpenCV 亚像素缓动引擎 / 2.5D 景深 / libass 探测（转发自 s7_motion，
+# 上层只需 import s7_filters，不必跨模块知道 s7_motion 的存在）。
+#
+# 这些名字是**刻意转发**（门面模式）：``s7_renderer`` 从本模块统一取用，
+# 免得每个调用方都要知道 s7_motion 的存在。
+from stages.s7_parts.s7_motion import (  # noqa: F401
+    DEFAULT_DEPTH_STRENGTH,
+    MAX_SCENE_FRAME_BYTES,
+    MAX_TOTAL_FRAME_BYTES,
+    SUBPIXEL_MOTIONS,
+    DepthEstimator,
+    bake_motion_frames,
+    clear_libass_probe_cache,
+    estimate_frame_bytes,
+    motion_transform,
+    probe_libass_support,
+    quintic_ease_in_out,
+    supports_subpixel,
+)
+
 #: 锁定的成片画幅（铁律：9:16 / 1080×1920 / 30fps）。
 DEFAULT_WIDTH = 1080
 DEFAULT_HEIGHT = 1920
@@ -59,6 +79,22 @@ PAN_HOLD_SECONDS = 0.18
 #: 营造沉浸暗调，彻底消除黑/白边生硬感。
 BACKGROUND_BLUR_FILTER = "boxblur=30:4"
 BACKGROUND_EQ_FILTER = "eq=brightness=-0.38:saturation=0.75"
+
+#: Patch v4.60：允许的镜头间转场类型（FFmpeg ``xfade`` 的原生 transition 名）。
+#:
+#: ``none`` = 硬切（历史行为）；其余由 Stage 6 分配、Stage 7 用 ``xfade`` 衔接。
+TRANSITION_KINDS: tuple[str, ...] = (
+    "none",
+    "fade",
+    "fadeblack",
+    "fadewhite",
+    "dissolve",
+    "wipeleft",
+    "wiperight",
+)
+
+#: Patch v4.60：参与 xfade / concat 的画面统一对齐参数（时基 / 帧率 / 像素格式）。
+_TRANSITION_ALIGN = "settb=AVTB,fps={fps},format=yuv420p"
 
 
 #: ``amix`` 单次混合的最大输入数（超过就分组再混，避免滤镜 pad 上限）。
@@ -499,6 +535,83 @@ def _pan_filter_chain(
     return f"[{fg_label}]{','.join(parts)}[{out_label}]"
 
 
+def build_transition_chain(
+    scenes: Sequence[TimelineScene],
+    *,
+    fps: int = DEFAULT_FPS,
+    out_label: str = "vcat",
+) -> tuple[list[str], str]:
+    """把场景链拼成「转场感知」的连续视频链。
+
+    返回 ``(滤镜链片段, 末端 label)``。
+
+    * **一个转场都没有** → 逐字沿用历史的 ``concat=n=N:v=1:a=0``（行为零变化）；
+    * **有转场** → 相邻场景用 FFmpeg 原生 ``xfade`` 衔接（零新依赖）。
+
+    **xfade 的时长补偿（本函数的核心）**：``xfade`` 把两段的重叠区融合掉，
+    输出的总长会比「两段之和」**少**一个转场时长。本实现给左侧输入先补
+    ``tpad=stop_duration=d:stop_mode=clone``（克隆末帧），
+    让左侧总长变成 ``累计原始时长 + d``；xfade 之后输出恰好等于
+    ``累计原始时长``——**一帧都不丢**，音画毫秒级对齐不漂移。
+
+    硬切与转场混排时，硬切处仍走 ``concat=n=2``（时长直接相加）；
+    参与 xfade / concat 的两侧统一补 ``settb=AVTB,fps=..,format=yuv420p``，
+    保证时基、帧率与像素格式一致（xfade 对时基不一致会直接报错）。
+    """
+    total = len(scenes)
+    if total == 0:
+        return [], out_label
+
+    kinds = [str(getattr(scene, "transition_in", "none") or "none") for scene in scenes]
+    durations = [
+        int(getattr(scene, "transition_duration_ms", 0) or 0) for scene in scenes
+    ]
+    has_transition = any(
+        kind != "none" and duration > 0 for kind, duration in zip(kinds[1:], durations[1:])
+    )
+    if not has_transition:
+        # 历史路径：逐字不变。
+        chains = [
+            "".join(f"[s{int(scene.scene_index)}]" for scene in scenes)
+            + f"concat=n={total}:v=1:a=0[{out_label}]"
+        ]
+        return chains, out_label
+
+    chains: list[str] = []
+    align = _TRANSITION_ALIGN.format(fps=int(fps))
+    acc_label = f"s{int(scenes[0].scene_index)}"
+    acc_ms = int(scenes[0].duration_ms)
+    for index in range(1, total):
+        scene = scenes[index]
+        scene_label = f"s{int(scene.scene_index)}"
+        kind = kinds[index]
+        duration_ms = durations[index]
+        if kind == "none" or duration_ms <= 0:
+            chains.append(
+                f"[{acc_label}]{align},"
+                f"[{scene_label}]{align}"
+                f"concat=n=2:v=1:a=0[acc{index}]"
+            )
+        else:
+            duration_s = duration_ms / 1000.0
+            offset_s = acc_ms / 1000.0
+            # 左侧补长转场时长（克隆末帧），保证 xfade 的第一个输入
+            # 满足「时长 >= offset + duration」。
+            chains.append(
+                f"[{acc_label}]{align},"
+                f"tpad=stop_duration={duration_s:.3f}:stop_mode=clone[accpad{index}]"
+            )
+            chains.append(
+                f"[accpad{index}][{scene_label}]{align}"
+                f"xfade=transition={kind}:duration={duration_s:.3f}:"
+                f"offset={offset_s:.3f}[acc{index}]"
+            )
+        acc_label = f"acc{index}"
+        acc_ms += int(scene.duration_ms)
+    chains.append(f"[{acc_label}]null[{out_label}]")
+    return chains, out_label
+
+
 def build_scene_filter(
     scene: TimelineScene,
     timeline: RenderTimeline,
@@ -513,6 +626,7 @@ def build_scene_filter(
     fast_draft: bool = False,
     out_width: int | None = None,
     out_height: int | None = None,
+    prebaked_motion: bool = False,
 ) -> str:
     """生成单个场景的 ``filter_complex`` 片段。
 
@@ -581,7 +695,9 @@ def build_scene_filter(
     # Patch v2.6-5：focus_hint 为 top/bottom/center 时，镜头偏移到对应取景带。
     # 只在 ``focus_band=True`` 时裁切——默认仍保证「原图完整居中不裁切」。
     crop = _focus_band_crop(scene)
-    if crop:
+    if crop and not prebaked_motion:
+        # Patch v4.60：亚像素引擎已在 Python 侧复刻了取景带裁切，
+        # 这里不能再裁一次（否则裁两次）。
         chains.append(f"[{fg_label}]{crop}[c{index}]")
         fg_label = f"c{index}"
 
@@ -594,7 +710,12 @@ def build_scene_filter(
     #
     # Patch v4.30：滑动位置改为「速度封顶 + 起止定格 + Smoothstep 缓动」，
     # 并支持接力扫镜区间（pan_start_ratio / pan_end_ratio）。
-    if motion in ("pan_down", "pan_up", "pan_left", "pan_right"):
+    if prebaked_motion:
+        # Patch v4.60：OpenCV 亚像素缓动引擎已把这一场景逐帧烘焙成
+        # 「安全框尺寸 + 已与背景合成」的 RGB 帧序列，输入直接用即可。
+        # 这里只做像素格式对齐，交给 overlay 贴回安全框。
+        chains.append(f"[{fg_label}]format=yuva420p[f{index}]")
+    elif motion in ("pan_down", "pan_up", "pan_left", "pan_right"):
         chains.append(
             _pan_filter_chain(
                 fg_label,

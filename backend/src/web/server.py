@@ -2308,6 +2308,22 @@ def _config_payload(config: AppConfig) -> dict[str, Any]:
         # Patch v4.51：Stage 7 编码器策略 + 分段级增量缓存开关。
         "videoEncoder": config.render.video_encoder,
         "enableSegmentCache": config.render.enable_segment_cache,
+        # ---- Patch v4.60：画面 / 运镜 / 字幕表现力增强（默认关 = 历史行为不变）----
+        # S3 本地轻量视觉：面部焦点精修 + 气泡检测（本地 ONNX 权重路径）。
+        "enableLocalFaceFocus": config.render.enable_local_face_focus,
+        "localFaceModelPath": config.render.local_face_model_path,
+        "localTextDetectorModelPath": config.render.local_text_detector_model_path,
+        # S7 幕间转场。
+        "enableSceneTransitions": config.render.enable_scene_transitions,
+        "sceneTransitionDefault": config.render.scene_transition_default,
+        "sceneTransitionDurationMs": config.render.scene_transition_duration_ms,
+        # S7 亚像素运镜 + 2.5D 景深视差。
+        "enableSubpixelMotion": config.render.enable_subpixel_motion,
+        "enableDepthParallax": config.render.enable_depth_parallax,
+        "depthModelPath": config.render.depth_model_path,
+        "depthParallaxStrength": config.render.depth_parallax_strength,
+        # 动态逐字字幕。
+        "enableDynamicSubtitles": config.render.enable_dynamic_subtitles,
         # Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发拆拍上限。
         "s4Chapters": config.concurrency.s4_chapters,
         "ttsModel": config.models.tts,

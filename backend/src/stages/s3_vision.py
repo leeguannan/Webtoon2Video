@@ -2001,6 +2001,149 @@ def vision_dir_for(series_dir: str | Path, episode_no: int) -> Path:
     return Path(series_dir) / "episodes" / f"ep_{episode_no:03d}" / VISION_DIR_NAME
 
 
+# --------------------------------------------------------------------------
+# Patch v4.60：本地 ONNX 面部焦点精修（可选依赖，缺失即静默跳过）
+# --------------------------------------------------------------------------
+#: 面部框外扩比例：上方留头发、下方留肩颈、左右留一点余量。
+_FACE_EXPAND_TOP = 0.45
+_FACE_EXPAND_BOTTOM = 0.55
+_FACE_EXPAND_SIDE = 0.28
+
+#: 构图安全边距（归一化）：焦点框不贴画面边缘。
+_FOCUS_SAFE_MARGIN = 0.02
+
+#: 焦点中心与主面部中心的距离超过该值（归一化）即判为「焦点落在纯空白区」。
+_FOCUS_BLANK_DISTANCE = 0.35
+
+
+def _box_center_inside(
+    center: tuple[float, float],
+    box: tuple[float, float, float, float],
+) -> bool:
+    """点是否落在框内。"""
+    x, y = center
+    x1, y1, x2, y2 = box
+    return x1 <= x <= x2 and y1 <= y <= y2
+
+
+def _focus_region_center(
+    region: tuple[float, float, float, float],
+) -> tuple[float, float]:
+    """焦点框中心点。"""
+    x1, y1, x2, y2 = region
+    return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+
+
+def _expand_face_region(
+    face: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """把面部框外扩成「头肩」构图框，并夹进安全边距。"""
+    x, y, w, h = face
+    x1 = x - w * _FACE_EXPAND_SIDE
+    x2 = x + w * (1.0 + _FACE_EXPAND_SIDE)
+    y1 = y - h * _FACE_EXPAND_TOP
+    y2 = y + h * (1.0 + _FACE_EXPAND_BOTTOM)
+    margin = _FOCUS_SAFE_MARGIN
+    x1 = min(max(0.0, x1), 1.0 - margin)
+    y1 = min(max(0.0, y1), 1.0 - margin)
+    x2 = min(max(margin, x2), 1.0)
+    y2 = min(max(margin, y2), 1.0)
+    if x2 <= x1:
+        x1, x2 = max(0.0, x1 - 0.05), min(1.0, x1 + 0.05)
+    if y2 <= y1:
+        y1, y2 = max(0.0, y1 - 0.05), min(1.0, y1 + 0.05)
+    return (x1, y1, x2, y2)
+
+
+def apply_local_face_focus(
+    panels: Sequence[PanelVisionInfo],
+    *,
+    panels_dir: str | Path,
+    face_model_path: str = "",
+    text_model_path: str = "",
+    cache_dir: str | Path | None = None,
+) -> int:
+    """本地 ONNX 面部焦点兜底纠偏，返回被纠偏的面板数量。
+
+    **触发条件**（满足其一即纠偏）：
+
+    1. 面板**没有** ``focus_region``；
+    2. VLM 给的焦点中心落在**对白气泡**里（那是在盯着气泡而不是人物）；
+    3. VLM 给的焦点中心离主面部太远（落在**纯空白**区）。
+
+    **纠偏方式**：锚定主面部框，向外扩出「头肩 + 构图安全边距」。
+    选主面部时优先挑**被气泡遮挡最少**的那张脸。
+
+    **静默降级**：``onnxruntime`` 未安装、模型文件不存在、图片读不出 →
+    一律返回 0，绝不抛异常、绝不改变既有链路。
+    """
+    try:
+        from core.vision_detector import VisionDetector  # 局部导入：可选依赖
+    except Exception:  # pragma: no cover - 取决于是否装了可选依赖
+        return 0
+
+    detector = VisionDetector(
+        face_model_path,
+        text_model_path,
+        cache_dir=str(cache_dir) if cache_dir else None,
+    )
+    if not detector.available:
+        return 0
+
+    images: dict[str, Path] = {}
+    try:
+        for path in list_panel_images(panels_dir):
+            images[panel_id_for(path)] = path
+    except Exception:  # pragma: no cover - 目录异常
+        return 0
+
+    corrected = 0
+    for panel in panels:
+        image_path = images.get(panel.panel_id)
+        if image_path is None:
+            continue
+        detection = detector.detect(image_path, panel_id=panel.panel_id)
+        if detection is None or not detection.faces:
+            continue
+        bubbles = [
+            (box.x, box.y, box.x + box.w, box.y + box.h) for box in detection.text_bubbles
+        ]
+        # 主面部：面积最大；面积相近时选被气泡压得最少的那张。
+        main = max(
+            detection.faces,
+            key=lambda box: (
+                box.area,
+                -sum(
+                    1
+                    for bubble in bubbles
+                    if _box_center_inside(box.center, bubble)
+                ),
+            ),
+        )
+        face_region = (main.x, main.y, main.x + main.w, main.y + main.h)
+
+        current = panel.focus_region
+        needs_fix = current is None
+        if not needs_fix and current:
+            region = tuple(float(v) for v in current)
+            center = _focus_region_center(region)  # type: ignore[arg-type]
+            if any(_box_center_inside(center, bubble) for bubble in bubbles):
+                needs_fix = True
+            else:
+                face_center = main.center
+                distance = math.hypot(
+                    center[0] - face_center[0],
+                    center[1] - face_center[1],
+                )
+                if distance > _FOCUS_BLANK_DISTANCE:
+                    needs_fix = True
+        if not needs_fix:
+            continue
+        panel.focus_region = _expand_face_region(face_region)
+        corrected += 1
+    return corrected
+
+
 async def run_stage3(
     series_dir: str | Path,
     episode_no: int,
@@ -2012,6 +2155,11 @@ async def run_stage3(
     template: str | None = None,
     concurrency: int = 4,
     on_panel_error: str = "raise",
+    # ---- Patch v4.60：本地 ONNX 面部焦点精修（默认关，缺失即静默跳过）----
+    enable_local_face_focus: bool = False,
+    local_face_model_path: str = "",
+    local_text_detector_model_path: str = "",
+    local_vision_cache_dir: str = "",
 ) -> Path:
     """执行 Stage 3 并把结果写入 ``03_vision/vision.json``，返回该文件路径。"""
     from stages.s2_segmenter import panels_dir_for  # 局部导入避免循环依赖
@@ -2042,6 +2190,25 @@ async def run_stage3(
     # 的格子会被降级为「未知角色」并写入 vision_warnings，阻断错认名字进入
     # Stage 4 剧本与 Stage 5 音色路由。
     audit_and_guard_vision_panels(output.panels, characters)
+    # Patch v4.60：本地 ONNX 面部焦点兜底纠偏——落盘前给「缺焦 / 焦点落在气泡或
+    # 纯空白区」的面板锚定主面部框。模型缺失 / onnxruntime 未装 → 静默跳过。
+    if enable_local_face_focus:
+        try:
+            corrected = apply_local_face_focus(
+                output.panels,
+                panels_dir=panels_dir,
+                face_model_path=local_face_model_path,
+                text_model_path=local_text_detector_model_path,
+                cache_dir=local_vision_cache_dir or None,
+            )
+        except Exception as exc:  # pragma: no cover - 兜底：绝不让检测失败打断 Stage 3
+            print(f"[w2v] 本地面部焦点精修跳过：{exc}", file=sys.stderr)
+            corrected = 0
+        if corrected:
+            print(
+                f"[w2v] 本地面部焦点精修：纠偏 {corrected} 个面板",
+                file=sys.stderr,
+            )
     # Patch v4.22：视觉抽取**全军覆没**时立刻中止，不再落盘一份空 vision。
     #
     # 以前的行为是「失败也照常落盘」：模型 ID 下线（比如百炼 404 Model not

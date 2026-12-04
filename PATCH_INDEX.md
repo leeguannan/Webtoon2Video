@@ -1,11 +1,11 @@
 # 全量补丁索引（PATCH_INDEX）
 
-> 本索引覆盖仓库根目录全部 **62 份**补丁规格书（即 62 个 `PATCH_v*.md`，不含本索引文件），按版本号升序列出。
+> 本索引覆盖仓库根目录全部 **63 份**补丁规格书（即 63 个 `PATCH_v*.md`，不含本索引文件），按版本号升序列出。
 > **代码提交**列给的是该补丁主体代码落地的 commit（多个提交以 `+` 连接）；
 > 早期版本若代码与文档同批提交，取文档入库提交。逐补丁的完整实现细节、验收断言与回滚边界见各自文档正文。
 >
-> 当前基线：`bdaebbb`（main，第一轮整理闭环）+ 本轮 v4.59 结构重构。全量回归口径见 [`AGENTS.md`](AGENTS.md)：
-> **1595 条** pytest 用例（86 个测试文件），其中 `slow` **38 条**。
+> 当前基线：`bdaebbb`（main，第一轮整理闭环）+ 本轮 v4.59 结构重构 + v4.60 表现力增强。全量回归口径见 [`AGENTS.md`](AGENTS.md)：
+> **1662 条** pytest 用例（89 个测试文件），其中 `slow` **38 条**。
 
 | 版本 | 补丁文档 | 代码提交 | 核心能力 | 对应测试 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -71,6 +71,7 @@
 | **v4.57** | [PATCH_v4.57_MEMORY_CONFIRM_AND_GATE.md](PATCH_v4.57_MEMORY_CONFIRM_AND_GATE.md) | `ee81ec4 + 992d065` | 单话记忆确认卡 + 跨话推进闸门 | `test_patch_v457_memory_confirm_and_gate.py` |
 | **v4.58** | [PATCH_v4.58_VISION_IDENTITY_GUARD.md](PATCH_v4.58_VISION_IDENTITY_GUARD.md) | `34e0704 + 4bed89e` | Stage 3 识图外貌一票否决 + 性别/出场核查 + 格级快捷纠偏 | `test_patch_v458_vision_identity_guard.py` |
 | **v4.59** | [PATCH_v4.59_MODULARIZATION.md](PATCH_v4.59_MODULARIZATION.md) | `git log --grep="PATCH v4.59"` | **纯结构重构**：`server.py` 6355→2450（请求体/视图/69 端点分 6 个 APIRouter）、`s4_scriptwriter.py` 6421→3065、`s7_renderer.py` 4004→1974、`EpisodeStudioView.tsx` 8930→1329；新增 `core/io_utils.py` 统一原子写盘；无功能变更 | `既有全量套件 1595 条（门面重导出，import 路径零改动）` |
+| **v4.60** | [PATCH_v4.60_VIDEO_CAPABILITY_UPGRADES.md](PATCH_v4.60_VIDEO_CAPABILITY_UPGRADES.md) | `git log --grep="PATCH v4.60"` | **第三轮表现力升级**：本地 ONNX 面部焦点兜底（S3）+ FFmpeg `xfade` 幕间转场 + OpenCV 亚像素运镜 / 2.5D 景深视差 + `pysubs2` 逐字 `\kf` 动态字幕（libass 烧录 / PNG 降级）；14 个新配置默认全关，软依赖缺失静默降级 | `test_patch_v460_video_upgrades.py（40）/ ..._vision_detector.py（16）/ ..._ass_subtitles.py（11）` |
 
 ---
 

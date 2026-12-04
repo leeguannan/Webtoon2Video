@@ -804,6 +804,22 @@ export interface SeriesItem {
  */
 export type VideoEncoder = 'auto' | 'libx264' | 'h264_videotoolbox' | 'h264_nvenc';
 
+/**
+ * Patch v4.60：S7 幕间转场类型。
+ *
+ * - `none`：不加转场（直接硬切）；
+ * - `fade`：交叉淡入淡出；
+ * - `fadeblack`：淡出到黑再淡入（默认，遮住幕与幕之间的硬接缝）；
+ * - `fadewhite`：淡出到白（用于回忆 / 独白的时间跳跃）；
+ * - `dissolve`：溶解。
+ */
+export type SceneTransitionKind =
+  | 'none'
+  | 'fade'
+  | 'fadeblack'
+  | 'fadewhite'
+  | 'dissolve';
+
 export interface StudioConfig {
   bailianBaseUrl: string;
   visionModel: string;
@@ -838,6 +854,36 @@ export interface StudioConfig {
   s4Chapters?: number;
   /** Patch v4.57：跨话推进前需先人工确认上一话记忆（缺省 true，false=全自动入库）。 */
   requireMemoryConfirmation?: boolean;
+
+  // -------------------------------------------------------------------------
+  // Patch v4.60：画面 / 运镜 / 字幕表现力增强（后端默认全部关闭 = 历史行为不变）
+  // -------------------------------------------------------------------------
+  /**
+   * Patch v4.60：S3 本地面部焦点精修（缺省 false）。
+   * 用本地 ONNX 漫画面部检测给 VLM 给出的 `focus_region` 做兜底纠偏；
+   * 需要本地权重文件，未安装 `onnxruntime` 时后端静默跳过。
+   */
+  enableLocalFaceFocus?: boolean;
+  /** Patch v4.60：本地 `yolov8n_animeface.onnx` 权重路径（缺省空串 = 不启用面部检测）。 */
+  localFaceModelPath?: string;
+  /** Patch v4.60：本地 `comic-text-detector.onnx` 权重路径（缺省空串 = 不做气泡检测）。 */
+  localTextDetectorModelPath?: string;
+  /** Patch v4.60：S7 自动幕间转场开关（缺省 false）。 */
+  enableSceneTransitions?: boolean;
+  /** Patch v4.60：跨幕默认转场类型（缺省 `fadeblack`）。 */
+  sceneTransitionDefault?: SceneTransitionKind;
+  /** Patch v4.60：默认转场时长（毫秒，缺省 250，范围 0~5000）。 */
+  sceneTransitionDurationMs?: number;
+  /** Patch v4.60：S7 亚像素平滑运镜开关（缺省 false）。 */
+  enableSubpixelMotion?: boolean;
+  /** Patch v4.60：S7 2.5D 景深视差开关（缺省 false，需本地深度模型）。 */
+  enableDepthParallax?: boolean;
+  /** Patch v4.60：本地 `depth_anything_v2_small.onnx` 权重路径（缺省空串 = 不启用视差）。 */
+  depthModelPath?: string;
+  /** Patch v4.60：视差错位强度（归一化画面比例，缺省 0.012，范围 0~0.05）。 */
+  depthParallaxStrength?: number;
+  /** Patch v4.60：动态逐字扫色高亮字幕开关（缺省 false）。 */
+  enableDynamicSubtitles?: boolean;
 }
 
 export interface PronunciationRule {

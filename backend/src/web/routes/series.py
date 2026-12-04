@@ -382,6 +382,55 @@ async def put_config(request: Request, payload: ConfigUpdateRequest) -> dict[str
     if payload.enableSegmentCache is not None:
         # Patch v4.51：分段级内容寻址增量缓存开关。
         render["enable_segment_cache"] = bool(payload.enableSegmentCache)
+    # ---- Patch v4.60：画面 / 运镜 / 字幕表现力增强（全部默认关 = 历史行为不变）----
+    if payload.enableLocalFaceFocus is not None:
+        # S3 本地面部焦点精修（本地 ONNX 漫画面部检测，给 focus_region 兜底纠偏）。
+        render["enable_local_face_focus"] = bool(payload.enableLocalFaceFocus)
+    if payload.localFaceModelPath is not None:
+        # 权重路径：空串也要能落盘（= 清空路径、关闭本地检测），
+        # 所以这里用 ``is not None`` 而不是真值判断。
+        render["local_face_model_path"] = str(payload.localFaceModelPath).strip()
+    if payload.localTextDetectorModelPath is not None:
+        # 气泡检测权重路径（空串 = 不做气泡检测）。
+        render["local_text_detector_model_path"] = str(
+            payload.localTextDetectorModelPath
+        ).strip()
+    if payload.enableSceneTransitions is not None:
+        # S7 幕间转场开关。
+        render["enable_scene_transitions"] = bool(payload.enableSceneTransitions)
+    if payload.sceneTransitionDefault is not None:
+        # 跨幕默认转场类型（none / fade / fadeblack / fadewhite / dissolve）。
+        render["scene_transition_default"] = str(payload.sceneTransitionDefault).strip()
+    if payload.sceneTransitionDurationMs is not None:
+        # 转场时长（毫秒）。越界直接 400，避免把转场拉成整段黑屏或负数。
+        duration = int(payload.sceneTransitionDurationMs)
+        if not 0 <= duration <= 5000:
+            raise HTTPException(
+                status_code=400,
+                detail="sceneTransitionDurationMs 必须在 0~5000 之间（默认 250）",
+            )
+        render["scene_transition_duration_ms"] = duration
+    if payload.enableSubpixelMotion is not None:
+        # S7 亚像素平滑运镜（OpenCV 缓动引擎替代 FFmpeg zoompan）。
+        render["enable_subpixel_motion"] = bool(payload.enableSubpixelMotion)
+    if payload.enableDepthParallax is not None:
+        # S7 2.5D 景深视差开关（需本地 Depth-Anything-V2-Small ONNX）。
+        render["enable_depth_parallax"] = bool(payload.enableDepthParallax)
+    if payload.depthModelPath is not None:
+        # 深度模型路径（空串 = 清空路径、不启用视差）。
+        render["depth_model_path"] = str(payload.depthModelPath).strip()
+    if payload.depthParallaxStrength is not None:
+        # 视差错位强度。越界直接 400，避免把画面拉成不可用的错位。
+        strength = float(payload.depthParallaxStrength)
+        if not 0.0 <= strength <= 0.05:
+            raise HTTPException(
+                status_code=400,
+                detail="depthParallaxStrength 必须在 0~0.05 之间（默认 0.012）",
+            )
+        render["depth_parallax_strength"] = strength
+    if payload.enableDynamicSubtitles is not None:
+        # 动态逐字字幕（{\kf} 扫色高亮；需本机 ffmpeg 含 libass 才烧录）。
+        render["enable_dynamic_subtitles"] = bool(payload.enableDynamicSubtitles)
     if payload.s4Chapters is not None:
         # Patch v4.51 收尾：Stage 4B 单话内章节 / 幕的并发拆拍上限。
         # 越界值直接 400，避免把单话并发开过猛拖垮模型端限流。

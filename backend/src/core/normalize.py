@@ -49,6 +49,10 @@ MOTION_VALUES: tuple[str, ...] = (
     "pan_left",
     "pan_right",
     "shake",
+    # Patch v4.60：镜头微倾与呼吸感微动（Stage 7 走 OpenCV 亚像素缓动引擎）。
+    "tilt_left",
+    "tilt_right",
+    "breathing",
 )
 PLOT_THREAD_STATUS: tuple[str, ...] = ("open", "resolved")
 

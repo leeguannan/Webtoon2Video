@@ -62,6 +62,7 @@ from core.schemas import (
     StoryboardScene as StoryboardScene,
     SubtitleLine,
     TimelineScene,
+    WordTimestamp,
     load_model,
 )
 from stages.s3b_scenes import load_storyboard, storyboard_path_for
@@ -168,6 +169,19 @@ from stages.s7_parts.s7_filters import (
     _pan_axis_expressions as _pan_axis_expressions,
     _pan_filter_chain as _pan_filter_chain,
     build_scene_filter as build_scene_filter,
+    build_transition_chain as build_transition_chain,
+    TRANSITION_KINDS as TRANSITION_KINDS,
+    SUBPIXEL_MOTIONS as SUBPIXEL_MOTIONS,
+    DEFAULT_DEPTH_STRENGTH as DEFAULT_DEPTH_STRENGTH,
+    MAX_SCENE_FRAME_BYTES as MAX_SCENE_FRAME_BYTES,
+    MAX_TOTAL_FRAME_BYTES as MAX_TOTAL_FRAME_BYTES,
+    DepthEstimator as DepthEstimator,
+    bake_motion_frames as bake_motion_frames,
+    estimate_frame_bytes as estimate_frame_bytes,
+    motion_transform as motion_transform,
+    probe_libass_support as probe_libass_support,
+    quintic_ease_in_out as quintic_ease_in_out,
+    supports_subpixel as supports_subpixel,
     _mix_labels as _mix_labels,
     _build_video_encode_args as _build_video_encode_args,
 )
@@ -792,6 +806,162 @@ def _prepare_subtitle_png(
     return int(round(x0 * sx)), int(round(y0 * sy))
 
 
+def _is_depth_parallax_candidate(scene: TimelineScene) -> bool:
+    """该场景是否值得做一次深度推理（2.5D 视差只给高潮 / 特写用）。
+
+    判据：**推近镜头 + 有主体框**——也就是「镜头怼近一张有明确主体的画面」，
+    正是视差最能加分的地方。其余场景（叙述、平扫、静帧）不值得花推理时间。
+    """
+    motion = str(getattr(scene.motion, "value", scene.motion) or "").strip().lower()
+    if motion != "zoom_in":
+        return False
+    return _focus_region_clamped(scene) is not None
+
+
+def _bake_subpixel_motion_frames(
+    *,
+    scenes: Sequence[TimelineScene],
+    image_paths: Sequence[Path],
+    background_paths: Sequence[Path],
+    out_root: Path,
+    fps: int,
+    width: int,
+    height: int,
+    fast_draft: bool,
+    depth_estimator: "DepthEstimator | None" = None,
+    depth_strength: float = DEFAULT_DEPTH_STRENGTH,
+) -> dict[int, Path]:
+    """用 OpenCV 亚像素缓动引擎把场景动效烘焙成帧序列目录。
+
+    返回 ``{scene_index: 帧目录}``。**任何一步失败都只是「这个场景不烘焙」**，
+    该场景照旧走 FFmpeg ``zoompan`` 老链路——渲染永不因此中断。
+    """
+    result: dict[int, Path] = {}
+    safe_w, safe_h, safe_top, safe_zone_h, _ss_w, _ss_h = _layout_geometry(
+        int(width),
+        int(height),
+        fast_draft=fast_draft,
+    )
+    overlay_x = max(0, (int(width) - int(safe_w)) // 2)
+    overlay_y = max(0, int(safe_top) + (int(safe_zone_h) - int(safe_h)) // 2)
+    used_bytes = 0
+
+    for scene, image_path, background_path in zip(
+        scenes, image_paths, background_paths
+    ):
+        motion = str(getattr(scene.motion, "value", scene.motion) or "").strip().lower()
+        if motion not in SUBPIXEL_MOTIONS:
+            continue
+        frames = max(1, int(round(float(scene.duration_ms) / 1000.0 * int(fps))))
+        estimate = estimate_frame_bytes(safe_w, safe_h, frames)
+        if estimate > MAX_SCENE_FRAME_BYTES or used_bytes + estimate > MAX_TOTAL_FRAME_BYTES:
+            print(
+                f"[s7_renderer] 亚像素帧预算不足，场景 {scene.scene_index} 回退 zoompan",
+                file=sys.stderr,
+            )
+            continue
+        depth_map = None
+        if depth_estimator is not None and _is_depth_parallax_candidate(scene):
+            depth_map = depth_estimator.estimate(image_path, scene.panel_id)
+        out_dir = Path(out_root) / f"scene_{int(scene.scene_index):04d}"
+        baked = bake_motion_frames(
+            image_path=image_path,
+            background_path=background_path,
+            motion=motion,
+            frames=frames,
+            safe_w=safe_w,
+            safe_h=safe_h,
+            overlay_x=overlay_x,
+            overlay_y=overlay_y,
+            out_dir=out_dir,
+            crop_ratio=_focus_region_clamped(scene),
+            depth_map=depth_map,
+            depth_strength=float(depth_strength),
+        )
+        if not baked:
+            continue
+        used_bytes += estimate
+        result[int(scene.scene_index)] = out_dir
+    return result
+
+
+def _escape_filter_path(path: Path | str) -> str:
+    """把文件路径转成能安全塞进 ``filter_complex`` 的字符串。
+
+    FFmpeg 的 filtergraph 解析分两层：先用 ``,`` 切滤镜、再用 ``:`` 切选项；
+    单引号可以保护路径里的 ``,`` 与 ``:``，但引号本身与反斜杠仍需转义。
+    """
+    text = str(path)
+    text = text.replace("\\", "\\\\")
+    text = text.replace("'", "\\'")
+    return text
+
+
+def _build_segment_dynamic_ass(
+    *,
+    timeline: RenderTimeline,
+    subtitles: Sequence[tuple[SubtitleLine, Path, int, int]],
+    seg_start_ms: int,
+    subtitle_shift_ms: int,
+    out_path: Path,
+    width: int,
+    height: int,
+) -> Path | None:
+    """生成**段内相对时间**的动态字幕 ASS（带 ``\\kf`` 逐字扫色）。
+
+    为什么不用 Stage 6 落盘的那份全局 ``subtitles.ass`` 直接烧：
+    全局 ASS 的时间轴是整话绝对时间，而分段渲染每段只跑自己那几秒——
+    直接烧会整段错位。这里按 ``seg_start_ms`` 把字幕与字级时间戳整体平移，
+    重新生成一份段内相对时间的 ASS（内容与全局版一致，只是时间轴平移）。
+
+    **任何一步失败都返回 ``None``** → 调用方自动回退 PNG overlay 路径。
+    """
+    try:
+        from core.subtitle_render import build_dynamic_ass, write_ass_file
+    except Exception:  # pragma: no cover - 取决于是否装了可选依赖
+        return None
+
+    shift = int(subtitle_shift_ms) - int(seg_start_ms)
+    lines: list[SubtitleLine] = []
+    for line, _png, _x, _y in subtitles:
+        start = max(0, int(line.start_ms) + shift)
+        end = max(start + 200, int(line.end_ms) + shift)
+        lines.append(line.model_copy(update={"start_ms": start, "end_ms": end}))
+    if not lines:
+        return None
+
+    words: dict[str, list[WordTimestamp]] = {}
+    for audio in getattr(timeline, "audios", None) or []:
+        stamps = list(getattr(audio, "word_timestamps", None) or [])
+        if not stamps:
+            continue
+        words[str(audio.beat_id)] = [
+            stamp.model_copy(
+                update={
+                    "start_ms": max(0, int(stamp.start_ms) + shift),
+                    "end_ms": max(0, int(stamp.end_ms) + shift),
+                }
+            )
+            for stamp in stamps
+        ]
+
+    try:
+        ass_text = build_dynamic_ass(
+            lines,
+            word_timestamps_by_beat=words,
+            width=int(width),
+            height=int(height),
+        )
+    except Exception as exc:  # pragma: no cover - 生成失败回退 PNG
+        print(f"[s7] 动态字幕 ASS 生成失败，回退 PNG 字幕：{exc}", file=sys.stderr)
+        return None
+    try:
+        return write_ass_file(ass_text, out_path)
+    except Exception as exc:  # pragma: no cover - 写盘失败回退 PNG
+        print(f"[s7] 动态字幕 ASS 写盘失败，回退 PNG 字幕：{exc}", file=sys.stderr)
+        return None
+
+
 def _render_segment(
     *,
     timeline: RenderTimeline,
@@ -835,6 +1005,11 @@ def _render_segment(
     video_only: bool = False,
     # ---- Patch v4.52：草稿档（默认 = 历史行为）----
     fast_draft: bool = False,
+    # ---- Patch v4.60：OpenCV 亚像素缓动引擎（帧序列直喂，默认 = 历史行为）----
+    motion_frame_dirs: dict[int, Path] | None = None,
+    # ---- Patch v4.60：动态字幕（libass 烧录 / PNG overlay 降级）----
+    enable_dynamic_subtitles: bool = False,
+    subtitle_ass_path: Path | None = None,
 ) -> Path:
     """渲染一个分段，输出带音轨的独立 mp4。
 
@@ -903,6 +1078,30 @@ def _render_segment(
     subtitle_shift_s = max(0.0, int(subtitle_shift_ms) / 1000.0)
     branding_active = cover_active or outro_active
 
+    # ---- Patch v4.60：动态字幕可用性判定 ----
+    # ffmpeg 带 libass 时用**单个** ass= 滤镜烧录整段动态字幕（省掉几十路 PNG
+    # overlay 输入，16GB 内存机器的峰值大头）；不带 libass 则无感回退 PNG 路径。
+    dynamic_ass_active = False
+    dynamic_ass_file: Path | None = None
+    if enable_dynamic_subtitles and subtitles:
+        seg_ass = _build_segment_dynamic_ass(
+            timeline=timeline,
+            subtitles=subtitles,
+            seg_start_ms=seg_start_ms,
+            subtitle_shift_ms=subtitle_shift_ms,
+            out_path=out_path.parent / f"{out_path.stem}.ass",
+            width=width,
+            height=height,
+        )
+        if seg_ass is not None and probe_libass_support(ffmpeg_bin):
+            dynamic_ass_active = True
+            dynamic_ass_file = seg_ass
+        elif seg_ass is not None:
+            print(
+                "[s7] 当前 ffmpeg 不含 libass，动态字幕回退 PNG 叠加（仍交付带 \\kf 的 ASS）",
+                file=sys.stderr,
+            )
+
     # ---- 输入列表：背景 N → 前景 N → 字幕 M →（封页）→（结尾）→ BGM → 人声 → 音效 ----
     args: list[str] = ["-y", "-hide_banner"]
     for path, scene in zip(backgrounds, scenes):
@@ -910,12 +1109,19 @@ def _render_segment(
         args += ["-loop", "1", "-framerate", str(fps), "-t", f"{seconds:.3f}", "-i", str(path)]
     for path, scene in zip(foregrounds, scenes):
         seconds = max(0.001, float(scene.duration_ms) / 1000.0)
+        frame_dir = (motion_frame_dirs or {}).get(int(scene.scene_index))
+        if frame_dir is not None:
+            # Patch v4.60：OpenCV 亚像素缓动引擎已把该场景烘焙成逐帧 JPEG 序列，
+            # 输入换成「帧序列」——输入数量与顺序完全不变，只是内容来源不同。
+            args += ["-framerate", str(fps), "-i", str(Path(frame_dir) / "frame_%06d.jpg")]
+            continue
         args += ["-loop", "1", "-framerate", str(fps), "-t", f"{seconds:.3f}", "-i", str(path)]
-    for _line, png, _x, _y in subtitles:
-        args += ["-loop", "1", "-framerate", str(fps), "-t", f"{seg_s:.3f}", "-i", str(png)]
+    if not dynamic_ass_active:
+        for _line, png, _x, _y in subtitles:
+            args += ["-loop", "1", "-framerate", str(fps), "-t", f"{seg_s:.3f}", "-i", str(png)]
 
     subtitle_base = scene_count * 2
-    next_input = subtitle_base + len(subtitles)
+    next_input = subtitle_base + (0 if dynamic_ass_active else len(subtitles))
     cover_index: int | None = None
     outro_index: int | None = None
     if cover_active:
@@ -979,14 +1185,19 @@ def _render_segment(
                 fast_draft=fast_draft,
                 out_width=width,
                 out_height=height,
+                # Patch v4.60：该场景已由 OpenCV 亚像素引擎烘焙成帧序列。
+                prebaked_motion=int(scene.scene_index) in (motion_frame_dirs or {}),
             )
         )
-    chains.append(
-        "".join(f"[s{int(scene.scene_index)}]" for scene in scenes)
-        + f"concat=n={len(scenes)}:v=1:a=0[vcat]"
+    # Patch v4.60：转场感知拼接——有幕间转场时用 FFmpeg xfade 衔接并补偿重叠帧，
+    # 一个转场都没有时逐字沿用历史的 concat。
+    transition_chains, video_label = build_transition_chain(
+        scenes,
+        fps=fps,
+        out_label="vcat",
     )
+    chains.extend(transition_chains)
 
-    video_label = "vcat"
     if branding_active:
         # 统一帧率/时间基/像素格式，xfade 与 concat 都要求两侧输入参数一致。
         chains.append(f"[vcat]fps={fps},settb=AVTB,format=yuv420p[vbody]")
@@ -1016,19 +1227,30 @@ def _render_segment(
 
     # 字幕逐条 overlay：串行叠加（overlay 的副输入不能是图内 label 的多路并联）。
     # 第一段字幕整体后移 eff_cover_ms，封页停顿期间画面上绝对没有字幕。
-    for offset, (line, _png, offset_x, offset_y) in enumerate(subtitles):
-        chains.append(f"[{subtitle_base + offset}:v]format=rgba[sub{offset}]")
-        start = (
-            max(0.0, (float(line.start_ms) - seg_start_ms) / 1000.0) + subtitle_shift_s
-        )
-        end_raw = (float(line.end_ms) - seg_start_ms) / 1000.0 + subtitle_shift_s
-        end = min(seg_total_s, max(start + 0.05, end_raw))
-        next_label = f"vsub{offset}"
+    #
+    # Patch v4.60：动态字幕分支——ffmpeg 带 libass 时用**单个** ass= 滤镜烧录
+    # 整段动态字幕（一次输入替代几十路透明 PNG overlay，大幅降低内存峰值）；
+    # 不带 libass 的机器自动回退下面的 PNG overlay 路径，观感不变。
+    if dynamic_ass_active and dynamic_ass_file is not None:
         chains.append(
-            f"[{video_label}][sub{offset}]overlay={offset_x}:{offset_y}:"
-            f"enable='between(t,{start:.3f},{end:.3f})'[{next_label}]"
+            f"[{video_label}]format=yuv420p,"
+            f"ass=filename='{_escape_filter_path(dynamic_ass_file)}'[vsubass]"
         )
-        video_label = next_label
+        video_label = "vsubass"
+    else:
+        for offset, (line, _png, offset_x, offset_y) in enumerate(subtitles):
+            chains.append(f"[{subtitle_base + offset}:v]format=rgba[sub{offset}]")
+            start = (
+                max(0.0, (float(line.start_ms) - seg_start_ms) / 1000.0) + subtitle_shift_s
+            )
+            end_raw = (float(line.end_ms) - seg_start_ms) / 1000.0 + subtitle_shift_s
+            end = min(seg_total_s, max(start + 0.05, end_raw))
+            next_label = f"vsub{offset}"
+            chains.append(
+                f"[{video_label}][sub{offset}]overlay={offset_x}:{offset_y}:"
+                f"enable='between(t,{start:.3f},{end:.3f})'[{next_label}]"
+            )
+            video_label = next_label
 
     # ---- 结尾：正文末帧之上叠化浮现 → 停留 → 随 fade out 淡出至黑场 ----
     if outro_active:
@@ -1180,6 +1402,13 @@ def render_timeline(
     enable_segment_cache: bool = True,
     # ---- Patch v4.52：出片画质档位（final = 1080×1920 正式；draft = 540×960 审片草稿）----
     quality: RenderQuality = "final",
+    # ---- Patch v4.60：画面表现力增强（默认全关 = 历史行为逐字不变）----
+    enable_subpixel_motion: bool = False,
+    enable_depth_parallax: bool = False,
+    depth_model_path: str = "",
+    depth_cache_dir: str = "",
+    depth_parallax_strength: float = DEFAULT_DEPTH_STRENGTH,
+    enable_dynamic_subtitles: bool = False,
 ) -> Path:
     """按时间轴渲染成片，返回成片路径。
 
@@ -1318,6 +1547,10 @@ def render_timeline(
             )
         subtitle_paths.append((line, png))
 
+    # ---- Patch v4.60：Stage 6 产出的全局动态字幕 ASS（外挂交付 + 段内再生成）----
+    global_ass = episode_dir / PLAN_DIR_NAME / "subtitles.ass"
+    subtitle_ass_path: Path | None = global_ass if global_ass.is_file() else None
+
     # ---- 背景预渲染（静态图，高斯模糊只算一次）----
     background_paths: list[Path] = []
     background_cache: dict[Path, Path] = {}
@@ -1337,6 +1570,38 @@ def render_timeline(
             )
             background_cache[path] = cached
         background_paths.append(cached)
+
+    # ---- Patch v4.60：OpenCV 亚像素缓动引擎（可选）----
+    #
+    # 开启后，``zoom_in`` / ``zoom_out`` / ``tilt_left`` / ``tilt_right`` /
+    # ``breathing`` 这类动效不再走 FFmpeg ``zoompan``（整数坐标步进 = 微抖 + 锯齿），
+    # 而是在 Python 侧用五次平滑曲线逐帧 ``cv2.warpAffine`` 烘焙成 JPEG 帧序列，
+    # FFmpeg 侧只是把「单张图 + zoompan」换成「帧序列输入」——输入数量与顺序不变。
+    #
+    # **磁盘预算保护**：帧序列是实打实的磁盘占用，超预算就回退 zoompan，
+    # 绝不让「表现力增强」把渲染机拖垮（16GB 内存的 Mac 上尤其重要）。
+    motion_frame_dirs: dict[int, Path] = {}
+    if enable_subpixel_motion:
+        motion_frame_dirs = _bake_subpixel_motion_frames(
+            scenes=scenes,
+            image_paths=image_paths,
+            background_paths=background_paths,
+            out_root=work_dir / "motion_frames",
+            fps=out_fps,
+            width=out_w,
+            height=out_h,
+            fast_draft=fast_draft,
+            depth_estimator=(
+                DepthEstimator(
+                    depth_model_path,
+                    cache_dir=depth_cache_dir
+                    or (episode_dir / "03_vision" / "depth_cache"),
+                )
+                if enable_depth_parallax
+                else None
+            ),
+            depth_strength=float(depth_parallax_strength or DEFAULT_DEPTH_STRENGTH),
+        )
 
     # ---- 字幕裁剪（只留文字区域，overlay 不再对整帧做 alpha 混合）----
     # Patch v4.52：草稿档把裁剪后的文字块按 540/1080 = 0.5 等比缩放，
@@ -1400,6 +1665,7 @@ def render_timeline(
             ]
             seg_len_ms = sum(int(scene.duration_ms) for scene in seg_scenes)
             seg_out = work_dir / f"seg_{seg_index:04d}.mp4"
+            seg_scene_indices = {int(scene.scene_index) for scene in seg_scenes}
 
             # Patch v4.5：封页只接第一段、结尾只接最后一段（单段时两者同段）。
             is_first_segment = seg_index == 0
@@ -1451,6 +1717,14 @@ def render_timeline(
                 "video_encoder": encoder,
                 # Patch v4.52：草稿档版式几何与编码参数。
                 "fast_draft": fast_draft,
+                # Patch v4.60：亚像素帧序列（按 scene_index 索引）+ 动态字幕烧录。
+                "motion_frame_dirs": {
+                    int(scene.scene_index): path
+                    for scene, path in motion_frame_dirs.items()
+                    if int(scene.scene_index) in seg_scene_indices
+                },
+                "enable_dynamic_subtitles": enable_dynamic_subtitles,
+                "subtitle_ass_path": subtitle_ass_path,
             }
 
             if not enable_segment_cache:
@@ -1491,6 +1765,23 @@ def render_timeline(
                 outro_fade_out_ms=outro_fade_out_ms,
                 quality="draft" if draft_mode else "final",
                 fast_draft=fast_draft,
+                # Patch v4.60：幕间转场 / 亚像素运镜 / 动态字幕不进 scene 数据，
+                # 但会改画面——拼进哈希，缓存该失效时失效、该复用时复用。
+                extra=(
+                    "|".join(
+                        [
+                            "trans="
+                            + ",".join(
+                                f"{scene.transition_in}:{int(scene.transition_duration_ms)}"
+                                for scene in seg_scenes
+                            ),
+                            f"subpix={int(bool(enable_subpixel_motion))}",
+                            f"depth={int(bool(enable_depth_parallax))}",
+                            f"dynsub={int(bool(enable_dynamic_subtitles))}",
+                            f"baked={','.join(str(i) for i in sorted(seg_scene_indices & set(motion_frame_dirs)))}",
+                        ]
+                    )
+                ),
             )
             cache_file = cache_dir / f"{_SEG_CACHE_PREFIX}{seg_hash}.mp4"
             if cache_file.is_file() and cache_file.stat().st_size > 0:
@@ -1882,6 +2173,22 @@ def render_episode(
             ),
             # Patch v4.52：画质档位（draft = 540×960 审片草稿）。
             quality="draft" if draft_mode else "final",
+            # Patch v4.60：画面表现力增强（全部默认关 → 历史行为逐字不变）。
+            enable_subpixel_motion=bool(
+                getattr(settings.render, "enable_subpixel_motion", False)
+            ),
+            enable_depth_parallax=bool(
+                getattr(settings.render, "enable_depth_parallax", False)
+            ),
+            depth_model_path=str(getattr(settings.render, "depth_model_path", "") or ""),
+            depth_cache_dir=str(getattr(settings.render, "depth_cache_dir", "") or ""),
+            depth_parallax_strength=float(
+                getattr(settings.render, "depth_parallax_strength", DEFAULT_DEPTH_STRENGTH)
+                or DEFAULT_DEPTH_STRENGTH
+            ),
+            enable_dynamic_subtitles=bool(
+                getattr(settings.render, "enable_dynamic_subtitles", False)
+            ),
         )
 
         # ---- Patch v4.52：出片登记（render_meta.json）----

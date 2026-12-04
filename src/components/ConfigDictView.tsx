@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, Save, Check } from 'lucide-react';
-import type { PronunciationRule, StudioConfig, VideoEncoder, VoiceOption } from '../types/studio';
+import type {
+  PronunciationRule,
+  SceneTransitionKind,
+  StudioConfig,
+  VideoEncoder,
+  VoiceOption,
+} from '../types/studio';
 import { VoicePreviewButton, VoiceSelect, findVoiceOption, useVoicePreview } from './VoicePicker';
 
 interface ConfigDictViewProps {
@@ -112,6 +118,20 @@ const VIDEO_ENCODER_OPTIONS: Array<{ value: VideoEncoder; label: string }> = [
   { value: 'libx264', label: 'libx264（软编码，兼容性最好）' },
   { value: 'h264_videotoolbox', label: 'h264_videotoolbox（Apple 硬件加速）' },
   { value: 'h264_nvenc', label: 'h264_nvenc（NVIDIA 硬件加速）' },
+];
+
+/**
+ * Patch v4.60：S7 幕间转场候选（与后端 ``RenderConfig.scene_transition_default`` 对齐）。
+ *
+ * none = 不转场直接硬切；fadeblack = 淡出到黑再淡入（默认，遮住幕与幕的硬接缝）；
+ * fadewhite = 淡出到白（回忆 / 独白的时间跳跃）；dissolve = 溶解。
+ */
+const SCENE_TRANSITION_OPTIONS: Array<{ value: SceneTransitionKind; label: string }> = [
+  { value: 'none', label: 'none（不转场，直接硬切）' },
+  { value: 'fade', label: 'fade（交叉淡入淡出）' },
+  { value: 'fadeblack', label: 'fadeblack（淡出到黑再淡入 · 默认）' },
+  { value: 'fadewhite', label: 'fadewhite（淡出到白 · 回忆 / 独白）' },
+  { value: 'dissolve', label: 'dissolve（溶解）' },
 ];
 
 export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
@@ -573,6 +593,248 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
                 </span>
               </span>
             </label>
+          </div>
+
+          {/* Patch v4.60：画面 / 运镜 / 字幕表现力增强（config.yaml 的 render 段）。 */}
+          <div className="border-t border-slate-100 pt-4 space-y-4">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-700">表现力增强（画面 / 运镜 / 字幕）</h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                写入 config.yaml 的 render 段：默认全部关闭，开启前不影响既有渲染链路
+              </p>
+            </div>
+
+            {/* S3：本地面部焦点精修 */}
+            <label className="flex items-start gap-2.5 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.enableLocalFaceFocus ?? false}
+                onChange={(e) =>
+                  setDraft({ ...draft, enableLocalFaceFocus: e.target.checked })
+                }
+                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+              />
+              <span className="text-xs text-slate-700 leading-relaxed">
+                本地面部焦点精修（S3）
+                <span className="block text-[11px] text-slate-400 mt-0.5">
+                  用本地 ONNX 漫画面部检测给 VLM 给出的 focus_region 做兜底纠偏；缺权重或未装 onnxruntime 时静默跳过。
+                </span>
+              </span>
+            </label>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                面部检测权重路径 (yolov8n_animeface.onnx)
+              </label>
+              <input
+                type="text"
+                value={draft.localFaceModelPath ?? ''}
+                onChange={(e) =>
+                  setDraft({ ...draft, localFaceModelPath: e.target.value })
+                }
+                placeholder="~/models/yolov8n_animeface.onnx"
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                本机任意目录下的权重绝对路径；留空 = 不启用面部检测
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                气泡检测权重路径 (comic-text-detector.onnx)
+              </label>
+              <input
+                type="text"
+                value={draft.localTextDetectorModelPath ?? ''}
+                onChange={(e) =>
+                  setDraft({ ...draft, localTextDetectorModelPath: e.target.value })
+                }
+                placeholder="~/models/comic-text-detector.onnx"
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                本机任意目录下的权重绝对路径；留空 = 不做气泡检测
+              </p>
+            </div>
+
+            {/* S7：自动幕间转场 */}
+            <label className="flex items-start gap-2.5 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.enableSceneTransitions ?? false}
+                onChange={(e) =>
+                  setDraft({ ...draft, enableSceneTransitions: e.target.checked })
+                }
+                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+              />
+              <span className="text-xs text-slate-700 leading-relaxed">
+                自动幕间转场（S7）
+                <span className="block text-[11px] text-slate-400 mt-0.5">
+                  幕与幕之间自动插入转场，遮住硬接缝；回忆 / 独白转折可用 fadewhite。
+                </span>
+              </span>
+            </label>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                跨幕转场类型
+              </label>
+              <select
+                value={draft.sceneTransitionDefault ?? 'fadeblack'}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    sceneTransitionDefault: e.target.value as SceneTransitionKind,
+                  })
+                }
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              >
+                {SCENE_TRANSITION_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-slate-400 mt-1">
+                缺省 fadeblack（淡出到黑再淡入），兼容既有成片观感
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                转场时长 (毫秒)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={5000}
+                step={10}
+                value={draft.sceneTransitionDurationMs ?? 250}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setDraft({
+                    ...draft,
+                    sceneTransitionDurationMs: Number.isFinite(next)
+                      ? Math.min(5000, Math.max(0, Math.round(next)))
+                      : 250,
+                  });
+                }}
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                单次转场毫秒数（0~5000，默认 250）。时长越长，幕与幕的过渡越明显。
+              </p>
+            </div>
+
+            {/* S7：亚像素平滑运镜 */}
+            <label className="flex items-start gap-2.5 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.enableSubpixelMotion ?? false}
+                onChange={(e) =>
+                  setDraft({ ...draft, enableSubpixelMotion: e.target.checked })
+                }
+                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+              />
+              <span className="text-xs text-slate-700 leading-relaxed">
+                亚像素平滑运镜（S7）
+                <span className="block text-[11px] text-slate-400 mt-0.5">
+                  用 OpenCV 亚像素缓动引擎替代 FFmpeg zoompan，消除逐帧缩放的抖动与跳变。
+                </span>
+              </span>
+            </label>
+
+            {/* S7：2.5D 景深视差 */}
+            <label className="flex items-start gap-2.5 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.enableDepthParallax ?? false}
+                onChange={(e) =>
+                  setDraft({ ...draft, enableDepthParallax: e.target.checked })
+                }
+                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+              />
+              <span className="text-xs text-slate-700 leading-relaxed">
+                2.5D 景深视差（S7）
+                <span className="block text-[11px] text-slate-400 mt-0.5">
+                  按深度图做前后景错位，产生轻微的立体感；需本地深度模型 ONNX 权重。
+                </span>
+              </span>
+            </label>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                深度模型路径 (depth_anything_v2_small.onnx)
+              </label>
+              <input
+                type="text"
+                value={draft.depthModelPath ?? ''}
+                onChange={(e) => setDraft({ ...draft, depthModelPath: e.target.value })}
+                placeholder="~/models/depth_anything_v2_small.onnx"
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                本机任意目录下的权重绝对路径；留空 = 不启用景深视差
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                景深视差错位强度 (0 ~ 0.05)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={0.05}
+                step={0.002}
+                value={draft.depthParallaxStrength ?? 0.012}
+                onChange={(e) =>
+                  setDraft({ ...draft, depthParallaxStrength: Number(e.target.value) })
+                }
+                className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                越大前后景错位越明显；默认 0.012，过大会显得画面“错位”而非立体
+              </p>
+            </div>
+
+            {/* 动态逐字字幕 */}
+            <label className="flex items-start gap-2.5 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.enableDynamicSubtitles ?? false}
+                onChange={(e) =>
+                  setDraft({ ...draft, enableDynamicSubtitles: e.target.checked })
+                }
+                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+              />
+              <span className="text-xs text-slate-700 leading-relaxed">
+                动态逐字字幕（扫色高亮）
+                <span className="block text-[11px] text-slate-400 mt-0.5">
+                  生成 {'{\\kf}'} 逐字扫色高亮字幕；需本机 ffmpeg 含 libass 才能烧录，否则保持原有静态字幕。
+                </span>
+              </span>
+            </label>
+
+            <div className="px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+              <p className="text-xs font-medium text-slate-700">轻量权重获取指引</p>
+              <ul className="mt-1 space-y-1 text-[11px] text-slate-500 leading-relaxed list-disc pl-4">
+                <li>
+                  <span className="font-mono-tabular">yolov8n_animeface.onnx</span> /{' '}
+                  <span className="font-mono-tabular">comic-text-detector.onnx</span> /{' '}
+                  <span className="font-mono-tabular">depth_anything_v2_small.onnx</span>{' '}
+                  均为本地文件，需自行放到本机任意目录，再把绝对路径填到上面的输入框。
+                </li>
+                <li>
+                  推理依赖 <span className="font-mono-tabular">onnxruntime</span>（安装{' '}
+                  <span className="font-mono-tabular">pip install "backend[vision]"</span> 或{' '}
+                  <span className="font-mono-tabular">pip install onnxruntime</span>）；
+                  未安装时相关能力静默跳过，不影响既有链路。
+                </li>
+                <li>全部走 CPU / CoreML 轻量推理：不下载权重、不引入 PyTorch，本页也不会自动联网拉取。</li>
+              </ul>
+            </div>
           </div>
 
           {/* Patch v4.51 收尾：Stage 4B 章节并发（config.yaml 的 concurrency 段）。 */}

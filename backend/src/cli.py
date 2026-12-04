@@ -275,6 +275,19 @@ async def produce_scripts(
                     series_title=catalog.series_title,
                     concurrency=concurrency,
                     on_panel_error="skip",
+                    # Patch v4.60：本地 ONNX 面部焦点精修（默认关；缺模型静默跳过）。
+                    enable_local_face_focus=bool(
+                        getattr(config.render, "enable_local_face_focus", False)
+                    ),
+                    local_face_model_path=str(
+                        getattr(config.render, "local_face_model_path", "") or ""
+                    ),
+                    local_text_detector_model_path=str(
+                        getattr(config.render, "local_text_detector_model_path", "") or ""
+                    ),
+                    local_vision_cache_dir=str(
+                        getattr(config.render, "local_vision_cache_dir", "") or ""
+                    ),
                 )
 
         vision_paths = await asyncio.gather(*(_vision(episode) for episode in episodes))
@@ -598,6 +611,22 @@ async def _produce_media_from_scripts(
                     width=config.video.width,
                     height=config.video.height,
                     fps=config.video.fps,
+                    # Patch v4.60：幕间转场 + 动态逐字字幕（默认关，行为与旧版一致）。
+                    enable_scene_transitions=bool(
+                        getattr(config.render, "enable_scene_transitions", False)
+                    ),
+                    scene_transition_default=str(
+                        getattr(config.render, "scene_transition_default", "fadeblack")
+                    ),
+                    scene_transition_duration_ms=int(
+                        getattr(config.render, "scene_transition_duration_ms", 250)
+                    ),
+                    scene_transition_memory=str(
+                        getattr(config.render, "scene_transition_memory", "fadewhite")
+                    ),
+                    enable_dynamic_subtitles=bool(
+                        getattr(config.render, "enable_dynamic_subtitles", False)
+                    ),
                 )
             )
 
