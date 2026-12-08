@@ -284,12 +284,16 @@ def test_resolve_minimax_group_id_missing_returns_empty(tmp_path: Path) -> None:
 # 2. MiniMaxTTS 协议
 # --------------------------------------------------------------------------
 def test_minimax_voice_catalog_shape() -> None:
-    """音色表 28 条，字段齐全（id/name/gender/style/recommended_for）。"""
-    assert len(MINIMAX_VOICES) == 28
-    assert len(MINIMAX_VOICE_IDS) == 28
-    assert len(MINIMAX_NARRATOR_VOICE_IDS) == 5
-    assert len(MINIMAX_MALE_VOICE_IDS) == 11
-    assert len(MINIMAX_FEMALE_VOICE_IDS) == 12
+    """音色表字段齐全（id/name/gender/style/recommended_for）。
+
+    Patch v4.64：口径由「28 条硬编码」改为「经真机核验的全量中文普通话」，
+    具体条数见 ``test_patch_v464_minimax_voices.py``；此处只钉结构契约。
+    """
+    assert len(MINIMAX_VOICES) == len(MINIMAX_VOICE_IDS)
+    assert len(MINIMAX_VOICE_IDS) >= 28  # 补齐后只会多不会少
+    assert len(MINIMAX_NARRATOR_VOICE_IDS) >= 5
+    assert len(MINIMAX_MALE_VOICE_IDS) >= 11
+    assert len(MINIMAX_FEMALE_VOICE_IDS) >= 12
     for item in MINIMAX_VOICES:
         assert {"id", "name", "gender", "style", "recommended_for"} <= set(item)
     assert DEFAULT_VOICE == NARRATOR_VOICE
@@ -768,7 +772,7 @@ def test_tts_voices_endpoint_exposes_minimax_voices(tmp_path: Path) -> None:
         payload = client.get("/api/tts/voices").json()
 
     assert len(payload["voices"]) == 34  # 百炼清单保持不变
-    assert len(payload["minimax_voices"]) == 28
+    assert len(payload["minimax_voices"]) == len(MINIMAX_VOICES)
     first = payload["minimax_voices"][0]
     assert first["voice_id"] == NARRATOR_VOICE
     assert first["sample_url"] == f"/api/tts/samples/minimax/{quote(NARRATOR_VOICE, safe='')}"
@@ -852,7 +856,7 @@ def test_config_payload_maps_tts_voice_for_active_model(tmp_path: Path) -> None:
 
     assert payload["ttsModel"] == "speech-2.8-hd"
     assert payload["ttsVoice"] == NARRATOR_VOICE
-    assert len(payload["minimaxVoiceOptions"]) == 28
+    assert len(payload["minimaxVoiceOptions"]) == len(MINIMAX_VOICES)
     assert "speech-2.8-hd" in payload["ttsModelOptions"]
 
 
@@ -892,7 +896,7 @@ def test_series_tts_payload_exposes_minimax_voices(tmp_path: Path) -> None:
         payload = client.get(f"/api/series/{series_id}/tts-config").json()
 
     minimax_voices = payload["minimax_voices"]
-    assert len(minimax_voices) == 28
+    assert len(minimax_voices) == len(MINIMAX_VOICES)
     ids = {item["voice_id"] for item in minimax_voices}
     assert NARRATOR_VOICE in ids
     # 与百炼清单分开下发：两套 provider 的音色不能混在一起。
@@ -941,7 +945,7 @@ def test_config_payload_exposes_full_voice_options_for_preview(tmp_path: Path) -
     assert len(voices) == 34
     assert voices[0]["sample_url"].startswith("/api/tts/samples/")
     assert "sample_ready" in voices[0]
-    assert len(payload["minimaxVoiceOptions"]) == 28
+    assert len(payload["minimaxVoiceOptions"]) == len(MINIMAX_VOICES)
     assert "speech-2.8-hd" in payload["ttsModelOptions"]
 
 

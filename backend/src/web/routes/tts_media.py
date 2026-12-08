@@ -59,6 +59,7 @@ from web.server import (  # noqa: F401  门面：复用 server.py 的模块级�
     merge_voice_cast,
     minimax_voice_options_payload,
     provider_voice_sample_candidates,
+    update_synced_minimax_voices,
     s3b_scenes,
     s5_tts,
     s7_renderer,
@@ -72,10 +73,60 @@ router = APIRouter()
 
 @router.get("/api/tts/voices")
 async def list_tts_voices(request: Request) -> dict[str, Any]:
-    """百炼官方音色 + 试听样例是否就绪 + MiniMax 音色清单（Patch v3.4 Patch 16）。"""
+    """百炼官方音色 + 试听样例是否就绪 + MiniMax 音色清单（Patch v3.4 Patch 16）。
+
+    Patch v4.64：本接口**绝不发起外网请求**，只返回静态目录与
+    ``POST /api/tts/voices/sync`` 已缓存结果的合并视图，保证页面加载与
+    离线单测的确定性。
+    """
     return {
         "voices": voice_options_payload(),
         "minimax_voices": minimax_voice_options_payload(),
+    }
+
+
+@router.post("/api/tts/voices/sync")
+async def sync_tts_voices(request: Request) -> dict[str, Any]:
+    """同步 MiniMax 账户音色（Patch v4.64）。
+
+    显式触发 ``POST /v1/get_voice``，把
+    * 账户下的克隆音色（``voice_cloning`` / ``voice_generation``）；
+    * 静态目录尚未收录、且属中文普通话的系统音色
+
+    合并进进程内缓存并返回。未配置 API Key 或网络异常时 ``degraded=True``
+    且保留静态目录，**绝不抛 500**。
+    """
+    from providers import tts_minimax as _tts_minimax
+
+    voices, reason = await _tts_minimax.fetch_minimax_account_voices()
+    static_ids = {str(item["id"]) for item in _tts_minimax.MINIMAX_VOICES}
+
+    extras: list[dict[str, Any]] = []
+    cloned_count = 0
+    extra_system_count = 0
+    for item in voices:
+        voice_id = str(item.get("id") or "").strip()
+        if not voice_id or voice_id in static_ids:
+            continue
+        if item.get("is_cloned") or item.get("category") == "cloned":
+            cloned_count += 1
+        elif item.get("category") == "system":
+            # 外语 / 粤语音色一律挡在中文漫剧候选池外。
+            if not _tts_minimax.is_mandarin_system_voice(voice_id):
+                continue
+            extra_system_count += 1
+        else:
+            continue
+        extras.append(item)
+
+    merged_extras = update_synced_minimax_voices(extras)
+    return {
+        "minimax_voices": minimax_voice_options_payload(),
+        "synced_count": len(merged_extras),
+        "cloned_count": cloned_count,
+        "extra_system_count": extra_system_count,
+        "degraded": bool(reason),
+        "reason": reason,
     }
 
 

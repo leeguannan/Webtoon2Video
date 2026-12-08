@@ -9,7 +9,9 @@ import type {
 import {
   VoicePreviewButton,
   VoiceSelect,
+  VoiceSyncButton,
   findVoiceOption,
+  formatVoiceGender,
   useVoicePreview,
 } from './VoicePicker';
 
@@ -69,7 +71,7 @@ const VoiceCard: React.FC<VoiceCardProps> = ({
           {subtitle && <div className="text-xs text-slate-500 mt-0.5 truncate">{subtitle}</div>}
         </div>
         <span className="text-[11px] text-slate-400 whitespace-nowrap">
-          {option ? `${option.name} · ${option.gender === 'male' ? '男' : '女'}` : spec.voice}
+          {option ? `${option.name} · ${formatVoiceGender(option.gender)}` : spec.voice}
         </span>
       </div>
 
@@ -163,8 +165,7 @@ export const SeriesTtsPanel: React.FC<SeriesTtsPanelProps> = ({ seriesId }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const patchSlot = (key: SlotKey, next: VoiceSpec) => {
-    if (!data) return;
+  const patchSlot = (key: SlotKey, next: VoiceSpec) => {    if (!data) return;
     setData({ ...data, [key]: next });
     setDirty(true);
   };
@@ -268,6 +269,14 @@ export const SeriesTtsPanel: React.FC<SeriesTtsPanelProps> = ({ seriesId }) => {
 
           {data && !loading && (
             <>
+              {/* Patch v4.64：账户克隆音色同步。只换音色清单，不动已选音色与 dirty 状态。 */}
+              <VoiceSyncButton
+                onSynced={(result) => {
+                  setData((prev) =>
+                    prev ? { ...prev, minimax_voices: result.minimax_voices } : prev,
+                  );
+                }}
+              />
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
                 <VoiceCard
                   title="讲解者（旁白）"

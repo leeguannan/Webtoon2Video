@@ -1,6 +1,7 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { Play, Square, Volume2 } from 'lucide-react';
+import { Play, RefreshCw, Square, Volume2 } from 'lucide-react';
 import type { VoiceOption, VoiceSpec } from '../types/studio';
+import { syncTtsVoices, type TtsVoicesSyncResponse } from '../api/studioApi';
 
 /**
  * 音色选择 / 试听共享组件（Patch v3.4 Patch 16）。
@@ -25,6 +26,9 @@ export const CATEGORY_LABELS: Record<string, string> = {
   drama: '戏剧',
   male: '男角色',
   female: '女角色',
+  // Patch v4.64：账户同步带来的两类音色
+  cloned: '克隆音色',
+  system: '其他系统音色',
   other: '其他',
 };
 
@@ -34,8 +38,37 @@ export const PROVIDER_LABELS: Record<string, string> = {
 };
 
 /** 分组展示顺序（未列出的分类排最后）。 */
-const CATEGORY_ORDER = ['narrator', 'character', 'dialect', 'drama', 'male', 'female', 'other'];
+const CATEGORY_ORDER = [
+  'narrator',
+  'character',
+  'dialect',
+  'drama',
+  'male',
+  'female',
+  'cloned',
+  'system',
+  'other',
+];
 const PROVIDER_ORDER = ['minimax'];
+
+/**
+ * 音色性别 → 中文短标签（Patch v4.64）。
+ *
+ * 修掉此前 `gender === 'male' ? '男' : '女'` 的失真：克隆音色与外语音色
+ * 常常 `unknown`，旧写法会把它们一律显示成「女」。
+ */
+export function formatVoiceGender(gender: string | undefined | null): string {
+  switch ((gender ?? '').trim().toLowerCase()) {
+    case 'male':
+      return '男';
+    case 'female':
+      return '女';
+    case 'neutral':
+      return '中性';
+    default:
+      return '未标注';
+  }
+}
 
 /** 「自定义音色 ID」占位值（不是合法音色 ID）。 */
 export const CUSTOM_VOICE = '__custom__';
@@ -161,7 +194,7 @@ export const VoiceSelect: React.FC<{
         <optgroup key={`${group.provider}:${group.category}`} label={group.label}>
           {group.items.map((item) => (
             <option key={item.voice_id} value={item.voice_id}>
-              {item.display_name} · {item.gender === 'male' ? '男' : item.gender === 'female' ? '女' : item.gender}
+              {item.display_name} · {formatVoiceGender(item.gender)}
             </option>
           ))}
         </optgroup>
@@ -250,3 +283,63 @@ export const VoicePreviewButton: React.FC<{
     )}
   </div>
 );
+
+/**
+ * 「同步账户/克隆音色」按钮（Patch v4.64）。
+ *
+ * 两处复用：作品配音面板（`SeriesTtsPanel`）与全局配置页（`ConfigDictView`）。
+ * 点击才发 `POST /api/tts/voices/sync`——常规下拉渲染绝不联网。
+ * 成功后由 `onSynced` 用返回的完整清单即时刷新当前下拉。
+ */
+export const VoiceSyncButton: React.FC<{
+  /** 同步成功（含 degraded=true 的降级返回）后的回调。 */
+  onSynced?: (result: TtsVoicesSyncResponse) => void;
+  /** 失败提示（网络层错误，例如后端未启动）。 */
+  onError?: (message: string) => void;
+  className?: string;
+}> = ({ onSynced, onError, className }) => {
+  const [syncing, setSyncing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const run = useCallback(async () => {
+    setSyncing(true);
+    setNotice(null);
+    try {
+      const result = await syncTtsVoices();
+      if (result.degraded) {
+        const reason = result.reason ? `（${result.reason}）` : '';
+        setNotice(`同步未连通，已使用本地预设目录${reason}`);
+      } else if (result.cloned_count > 0) {
+        const extra = result.extra_system_count > 0 ? `，新增系统音色 ${result.extra_system_count} 条` : '';
+        setNotice(`已同步克隆音色 ${result.cloned_count} 条${extra}`);
+      } else if (result.extra_system_count > 0) {
+        setNotice(`已同步新增系统音色 ${result.extra_system_count} 条（账户暂无克隆音色）`);
+      } else {
+        setNotice('已同步：账户暂无克隆音色，系统音色已是最新');
+      }
+      onSynced?.(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setNotice(`同步失败：${message}`);
+      onError?.(message);
+    } finally {
+      setSyncing(false);
+    }
+  }, [onError, onSynced]);
+
+  return (
+    <div className={className ? `space-y-1 ${className}` : 'space-y-1'}>
+      <button
+        type="button"
+        disabled={syncing}
+        onClick={() => void run()}
+        title="从 MiniMax 账户拉取克隆音色与新增系统音色（仅点击时联网）"
+        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+      >
+        <RefreshCw className={`w-3.5 h-3.5${syncing ? ' animate-spin' : ''}`} />
+        {syncing ? '同步中…' : '同步账户/克隆音色'}
+      </button>
+      {notice && <p className="text-[11px] text-slate-500">{notice}</p>}
+    </div>
+  );
+};

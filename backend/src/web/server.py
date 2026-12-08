@@ -443,17 +443,69 @@ def _minimax_voice_category(voice_id: str) -> str:
     return "other"
 
 
+#: Patch v4.64：账户音色同步的进程内缓存（只在 ``POST /api/tts/voices/sync``
+#: 显式触发时写入）。常规 ``GET`` 接口只读它，绝不发起外网请求——这样页面
+#: 加载与离线单测都保持确定性。
+_SYNCED_MINIMAX_VOICES: list[dict[str, Any]] = []
+
+#: 静态目录的 ID 集合（同步结果按它判断「新增系统音色」还是「已收录」）。
+_STATIC_MINIMAX_VOICE_IDS: frozenset[str] = frozenset(
+    str(item["id"]) for item in MINIMAX_VOICES
+)
+
+
+def get_synced_minimax_voices() -> list[dict[str, Any]]:
+    """返回已同步的账户音色（深拷贝，调用方可随意改动）。"""
+    return [dict(item) for item in _SYNCED_MINIMAX_VOICES]
+
+
+def update_synced_minimax_voices(voices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """覆盖进程内同步缓存，返回写入后的快照（深拷贝）。
+
+    Patch v4.64：只接受 ``id`` 非空且不在静态目录里的条目——静态目录
+    永远是权威来源，同步结果不得覆盖它。
+    """
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in voices:
+        voice_id = str(item.get("id") or "").strip()
+        if not voice_id or voice_id in seen or voice_id in _STATIC_MINIMAX_VOICE_IDS:
+            continue
+        seen.add(voice_id)
+        merged.append(dict(item))
+    _SYNCED_MINIMAX_VOICES[:] = merged
+    return get_synced_minimax_voices()
+
+
+def clear_synced_minimax_voices() -> None:
+    """清空同步缓存（单测隔离状态用）。"""
+    _SYNCED_MINIMAX_VOICES.clear()
+
+
+def _iter_minimax_voice_sources() -> list[dict[str, Any]]:
+    """静态目录 + 已同步动态音色的合并视图（静态条目在前且权威）。"""
+    sources: list[dict[str, Any]] = [dict(item) for item in MINIMAX_VOICES]
+    sources.extend(get_synced_minimax_voices())
+    return sources
+
+
 def minimax_voice_options_payload() -> list[dict[str, Any]]:
-    """MiniMax 音色清单（Patch v3.4 Patch 16，28 条）。
+    """MiniMax 音色清单（Patch v4.64：静态 58 条 + 账户同步的克隆/新增音色）。
 
     与百炼清单分开暴露，避免前端把两套 provider 的音色混在一起
     （百炼音色发给 MiniMax 会直接 2013 invalid voice_id）。
+
+    数据源是「静态 ``MINIMAX_VOICES`` + 进程内已同步的动态音色」，按 ``id``
+    去重且静态条目元数据优先。``category`` 优先采用动态条目自带的分类
+    （``cloned`` / ``system``），没有才回退 :func:`_minimax_voice_category`。
     """
     payload: list[dict[str, Any]] = []
-    for item in MINIMAX_VOICES:
+    indexed: dict[str, dict[str, Any]] = {}
+    for item in _iter_minimax_voice_sources():
         voice_id = str(item["id"])
-        payload.append(
-            {
+        entry = indexed.get(voice_id)
+        if entry is None:
+            entry = {
                 "voice_id": voice_id,
                 "display_name": str(item["name"]),
                 "gender": str(item["gender"]),
@@ -461,8 +513,11 @@ def minimax_voice_options_payload() -> list[dict[str, Any]]:
                 "recommended_for": str(item["recommended_for"]),
                 # Patch v3.4 Patch 16：与百炼条目同构的分类/描述字段，
                 # 前端一套渲染逻辑即可同时渲染两套清单。
-                "category": _minimax_voice_category(voice_id),
-                "age_group": "adult",
+                # Patch v4.64：动态条目自带的 cloned/system 分类优先保留。
+                "category": str(item.get("category") or "")
+                or _minimax_voice_category(voice_id),
+                # Patch v4.64：童声不再硬编码成 adult，读条目自带 age_group。
+                "age_group": str(item.get("age_group") or "adult"),
                 "description": f"{item['style']}，{item['recommended_for']}",
                 "provider": "minimax",
                 # 兼容别名（与百炼条目同构，前端可复用一套渲染逻辑）
@@ -474,8 +529,12 @@ def minimax_voice_options_payload() -> list[dict[str, Any]]:
                     provider_voice_sample_path("minimax", voice_id),
                     minimax_voice_sample_path(voice_id),
                 ),
+                # Patch v4.64：克隆音色无本地样例时 sample_ready=False，
+                # 前端只禁用试听按钮，不报错。
+                "is_cloned": bool(item.get("is_cloned")),
             }
-        )
+            indexed[voice_id] = entry
+            payload.append(entry)
     return payload
 
 

@@ -7,7 +7,7 @@ import type {
   VideoEncoder,
   VoiceOption,
 } from '../types/studio';
-import { VoicePreviewButton, VoiceSelect, findVoiceOption, useVoicePreview } from './VoicePicker';
+import { VoicePreviewButton, VoiceSelect, VoiceSyncButton, findVoiceOption, useVoicePreview } from './VoicePicker';
 
 interface ConfigDictViewProps {
   config: StudioConfig;
@@ -498,6 +498,13 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
                   当前音色属于百炼，MiniMax 模型会自动替换为 MiniMax 旁白音色（保存后回显）。
                 </p>
               )}
+              {/* Patch v4.64：账户克隆音色同步。只换候选清单，不动已填音色 ID。 */}
+              <VoiceSyncButton
+                className="mt-2"
+                onSynced={(result) =>
+                  setDraft((prev) => ({ ...prev, minimaxVoiceOptions: result.minimax_voices }))
+                }
+              />
               {previewError && (
                 <p className="text-[11px] text-red-600 mt-1">试听失败：{previewError}</p>
               )}

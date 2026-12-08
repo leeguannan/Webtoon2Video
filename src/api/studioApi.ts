@@ -22,6 +22,7 @@ import type {
   SfxLibraryResponse,
   StoryBibleV2,
   StyleProfileSummary,
+  VoiceOption,
 } from '../types/studio';
 
 const API_BASE = '/api';
@@ -88,6 +89,36 @@ export async function normalizeSfxAsset(
 /** 音效试听地址（浏览器 <audio> / new Audio() 直接用）。 */
 export function sfxFileUrl(sfxKey: string): string {
   return `${API_BASE}/sfx-file/${encodeURIComponent(sfxKey)}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Patch v4.64：MiniMax 账户音色同步                                    */
+/* ------------------------------------------------------------------ */
+
+/** `POST /api/tts/voices/sync` 的响应体。 */
+export interface TtsVoicesSyncResponse {
+  /** 合并后的完整 MiniMax 音色清单（静态 58 条 + 同步到的动态音色）。 */
+  minimax_voices: VoiceOption[];
+  /** 本次同步合并进缓存的条目数（克隆音色 + 新增系统音色）。 */
+  synced_count: number;
+  /** 其中账户克隆音色数量。 */
+  cloned_count: number;
+  /** 其中静态目录尚未收录的普通话音色数量。 */
+  extra_system_count: number;
+  /** 未配置 API Key / 网络异常时为 true（此时保留静态目录）。 */
+  degraded: boolean;
+  /** 降级原因（仅 degraded=true 时有值）。 */
+  reason: string;
+}
+
+/**
+ * 同步 MiniMax 账户音色（Patch v4.64）。
+ *
+ * 只有用户显式点击「同步账户/克隆音色」时才调用——常规 `GET /api/tts/voices`
+ * 绝不联网，保证页面加载确定性。
+ */
+export async function syncTtsVoices(): Promise<TtsVoicesSyncResponse> {
+  return request<TtsVoicesSyncResponse>('/tts/voices/sync', { method: 'POST' });
 }
 
 /* ------------------------------------------------------------------ */

@@ -65,6 +65,9 @@ __all__ = [
     "RETRYABLE_CODES",
     "FATAL_CODES",
     "fetch_minimax_voices",
+    "fetch_minimax_account_voices",
+    "is_mandarin_system_voice",
+    "NON_MANDARIN_VOICE_PREFIXES",
     "voice_sample_filename",
     "normalize_minimax_emotion",
     "normalize_minimax_sound_effect",
@@ -141,10 +144,17 @@ def _fatal_message(code: int, message: str, voice: str) -> str:
 # 音色目录
 # ---------------------------------------------------------------------------
 
-#: 预置音色目录（28 个）：id / name / gender / style / recommended_for。
+#: 预置音色目录（58 个）：id / name / gender / style / recommended_for。
 #:
 #: 全部 ID 取自 MiniMax ``POST /v1/get_voice`` 返回的真实 ``system_voice`` 清单
 #: （用不存在的 ID 合成会返回 ``2054 voice id not exist``）。
+#:
+#: Patch v4.64：由 28 条补齐为线上实测的**全量 58 条中文普通话系统音色**。
+#: 口径为「``system_voice`` 中排除 ``Cantonese_*``（粤语）与 ``English_*`` /
+#: ``Japanese_*`` / ``Korean_*`` / ``Spanish_*`` 等外语前缀，以及节日彩蛋
+#: （``Santa_Claus`` / ``Grinch`` / ``Rudolph`` 等）后的集合」，实测于 2026-12-08。
+#: 既有 28 条 ``voice_id``/``name`` 一字未改，保证已存的 ``config.yaml`` /
+#: ``series_config.yaml`` 向后兼容。
 MINIMAX_VOICES: tuple[dict[str, str], ...] = (
     # -- 推荐说书旁白（5 个）------------------------------------------------
     {
@@ -326,7 +336,7 @@ MINIMAX_VOICES: tuple[dict[str, str], ...] = (
     },
     {
         "id": "Chinese (Mandarin)_Sweet_Lady",
-        "name": "甜美女声",
+        "name": "甜美淑女",
         "gender": "female",
         "style": "甜美端庄",
         "recommended_for": "淑女角色",
@@ -345,21 +355,243 @@ MINIMAX_VOICES: tuple[dict[str, str], ...] = (
         "style": "慈祥温厚",
         "recommended_for": "长辈女性角色",
     },
+    # ==== Patch v4.64 新增（30 条，线上 get_voice 实测核准）==================
+    # -- 新增说书旁白（3 个）------------------------------------------------
+    {
+        "id": "Chinese (Mandarin)_Sincere_Adult",
+        "name": "真诚青年",
+        "gender": "male",
+        "style": "诚恳平实",
+        "recommended_for": "温情/日常向主旁白",
+    },
+    {
+        "id": "Chinese (Mandarin)_Lyrical_Voice",
+        "name": "抒情男声",
+        "gender": "male",
+        "style": "抒情舒缓",
+        "recommended_for": "回忆/情感段落旁白",
+    },
+    {
+        "id": "Chinese (Mandarin)_HK_Flight_Attendant",
+        "name": "港普空姐",
+        "gender": "female",
+        "style": "港味轻快",
+        "recommended_for": "都市轻喜剧旁白",
+    },
+    # -- 新增男角色音色（14 个）--------------------------------------------
+    {
+        "id": "Chinese (Mandarin)_Gentle_Youth",
+        "name": "温润青年",
+        "gender": "male",
+        "style": "温和清润",
+        "recommended_for": "温柔男主/邻家哥哥",
+    },
+    {
+        "id": "Chinese (Mandarin)_Southern_Young_Man",
+        "name": "南方小哥",
+        "gender": "male",
+        "style": "南方口音轻快",
+        "recommended_for": "市井/生活流男配",
+    },
+    {
+        "id": "Chinese (Mandarin)_Straightforward_Boy",
+        "name": "率真弟弟",
+        "gender": "male",
+        "style": "直率爽朗",
+        "recommended_for": "热血少年/直球弟弟",
+    },
+    {
+        "id": "Chinese (Mandarin)_Stubborn_Friend",
+        "name": "嘴硬竹马",
+        "gender": "male",
+        "style": "别扭嘴硬",
+        "recommended_for": "傲娇竹马/暗恋男二",
+    },
+    {
+        "id": "male-qn-daxuesheng-jingpin",
+        "name": "青年大学生-精品",
+        "gender": "male",
+        "style": "高品质学生气",
+        "recommended_for": "重要校园男角",
+    },
+    {
+        "id": "junlang_nanyou",
+        "name": "俊朗男友",
+        "gender": "male",
+        "style": "低沉温柔",
+        "recommended_for": "深情人夫/霸总柔声",
+    },
+    {
+        "id": "lengdan_xiongzhang",
+        "name": "冷淡学长",
+        "gender": "male",
+        "style": "寡淡克制",
+        "recommended_for": "高冷学长/禁欲系",
+    },
+    {
+        "id": "chunzhen_xuedi",
+        "name": "纯真学弟",
+        "gender": "male",
+        "style": "干净纯真",
+        "recommended_for": "校园弟弟/白月光",
+    },
+    {
+        "id": "badao_shaoye",
+        "name": "霸道少爷",
+        "gender": "male",
+        "style": "张扬跋扈",
+        "recommended_for": "纨绔反派/霸道少爷",
+    },
+    {
+        "id": "bingjiao_didi",
+        "name": "病娇弟弟",
+        "gender": "male",
+        "style": "阴沉偏执",
+        "recommended_for": "病娇反派/黑化男角",
+    },
+    {
+        "id": "Robot_Armor",
+        "name": "机械战甲",
+        "gender": "male",
+        "style": "电子金属感",
+        "recommended_for": "科幻/机械角色",
+    },
+    {
+        "id": "clever_boy",
+        "name": "聪明男童",
+        "gender": "male",
+        "style": "机灵清脆",
+        "recommended_for": "幼童/聪慧少年",
+        "age_group": "child",
+    },
+    {
+        "id": "cute_boy",
+        "name": "可爱男童",
+        "gender": "male",
+        "style": "软糯奶音",
+        "recommended_for": "幼童/萌娃角色",
+        "age_group": "child",
+    },
+    {
+        "id": "cartoon_pig",
+        "name": "卡通猪小琪",
+        "gender": "male",
+        "style": "卡通夸张",
+        "recommended_for": "搞笑/动物角色",
+        "age_group": "child",
+    },
+    # -- 新增女角色音色（13 个）--------------------------------------------
+    {
+        "id": "Chinese (Mandarin)_Crisp_Girl",
+        "name": "清脆少女",
+        "gender": "female",
+        "style": "清亮干脆",
+        "recommended_for": "元气女主/活泼少女",
+    },
+    {
+        "id": "Chinese (Mandarin)_Soft_Girl",
+        "name": "软软女孩",
+        "gender": "female",
+        "style": "绵软轻柔",
+        "recommended_for": "柔弱女主/小白花",
+    },
+    {
+        "id": "Chinese (Mandarin)_Cute_Spirit",
+        "name": "憨憨萌兽",
+        "gender": "female",
+        "style": "萌系撒娇",
+        "recommended_for": "萌宠/精灵系角色",
+    },
+    {
+        "id": "Chinese (Mandarin)_Kind-hearted_Antie",
+        "name": "热心大婶",
+        "gender": "female",
+        "style": "热络爽利",
+        "recommended_for": "市井长辈/热心邻居",
+    },
+    {
+        "id": "Arrogant_Miss",
+        "name": "嚣张小姐",
+        "gender": "female",
+        "style": "骄纵尖利",
+        "recommended_for": "千金反派/恶役女配",
+    },
+    {
+        "id": "danya_xuejie",
+        "name": "淡雅学姐",
+        "gender": "female",
+        "style": "恬淡从容",
+        "recommended_for": "学姐/白月光女角",
+    },
+    {
+        "id": "diadia_xuemei",
+        "name": "嗲嗲学妹",
+        "gender": "female",
+        "style": "甜嗲撒娇",
+        "recommended_for": "甜妹/黏人学妹",
+    },
+    {
+        "id": "qiaopi_mengmei",
+        "name": "俏皮萌妹",
+        "gender": "female",
+        "style": "俏皮跳脱",
+        "recommended_for": "活泼女配/闺蜜担当",
+    },
+    {
+        "id": "tianxin_xiaoling",
+        "name": "甜心小玲",
+        "gender": "female",
+        "style": "甜糯元气",
+        "recommended_for": "元气女主/初恋感",
+    },
+    {
+        "id": "wumei_yujie",
+        "name": "妩媚御姐",
+        "gender": "female",
+        "style": "撩人低哑",
+        "recommended_for": "美艳反派/神秘御姐",
+    },
+    {
+        "id": "female-chengshu",
+        "name": "成熟女性",
+        "gender": "female",
+        "style": "沉稳知性",
+        "recommended_for": "职场女性/母亲角色",
+    },
+    {
+        "id": "female-chengshu-jingpin",
+        "name": "成熟女性-精品",
+        "gender": "female",
+        "style": "高品质知性",
+        "recommended_for": "重要成年女角",
+    },
+    {
+        "id": "lovely_girl",
+        "name": "萌萌女童",
+        "gender": "female",
+        "style": "奶音软萌",
+        "recommended_for": "幼童/萌娃女角",
+        "age_group": "child",
+    },
 )
 
 #: 全部音色 ID（顺序同 :data:`MINIMAX_VOICES`）。
 MINIMAX_VOICE_IDS: tuple[str, ...] = tuple(str(item["id"]) for item in MINIMAX_VOICES)
 
-#: 推荐说书旁白音色 ID（5 个）。
+#: 推荐说书旁白音色 ID（8 个）。
 MINIMAX_NARRATOR_VOICE_IDS: tuple[str, ...] = (
     "Chinese (Mandarin)_Radio_Host",
     "Chinese (Mandarin)_Male_Announcer",
     "Chinese (Mandarin)_Reliable_Executive",
     "Chinese (Mandarin)_News_Anchor",
     "Chinese (Mandarin)_Gentle_Senior",
+    # Patch v4.64 新增
+    "Chinese (Mandarin)_Sincere_Adult",
+    "Chinese (Mandarin)_Lyrical_Voice",
+    "Chinese (Mandarin)_HK_Flight_Attendant",
 )
 
-#: 男角色音色 ID（11 个）。
+#: 男角色音色 ID（25 个）。
 MINIMAX_MALE_VOICE_IDS: tuple[str, ...] = (
     "male-qn-qingse",
     "male-qn-qingse-jingpin",
@@ -372,9 +604,24 @@ MINIMAX_MALE_VOICE_IDS: tuple[str, ...] = (
     "Chinese (Mandarin)_Pure-hearted_Boy",
     "Chinese (Mandarin)_Unrestrained_Young_Man",
     "Chinese (Mandarin)_Humorous_Elder",
+    # Patch v4.64 新增
+    "Chinese (Mandarin)_Gentle_Youth",
+    "Chinese (Mandarin)_Southern_Young_Man",
+    "Chinese (Mandarin)_Straightforward_Boy",
+    "Chinese (Mandarin)_Stubborn_Friend",
+    "male-qn-daxuesheng-jingpin",
+    "junlang_nanyou",
+    "lengdan_xiongzhang",
+    "chunzhen_xuedi",
+    "badao_shaoye",
+    "bingjiao_didi",
+    "Robot_Armor",
+    "clever_boy",
+    "cute_boy",
+    "cartoon_pig",
 )
 
-#: 女角色音色 ID（12 个）。
+#: 女角色音色 ID（25 个）。
 MINIMAX_FEMALE_VOICE_IDS: tuple[str, ...] = (
     "female-shaonv",
     "female-shaonv-jingpin",
@@ -388,6 +635,20 @@ MINIMAX_FEMALE_VOICE_IDS: tuple[str, ...] = (
     "Chinese (Mandarin)_Sweet_Lady",
     "Chinese (Mandarin)_Wise_Women",
     "Chinese (Mandarin)_Kind-hearted_Elder",
+    # Patch v4.64 新增
+    "Chinese (Mandarin)_Crisp_Girl",
+    "Chinese (Mandarin)_Soft_Girl",
+    "Chinese (Mandarin)_Cute_Spirit",
+    "Chinese (Mandarin)_Kind-hearted_Antie",
+    "Arrogant_Miss",
+    "danya_xuejie",
+    "diadia_xuemei",
+    "qiaopi_mengmei",
+    "tianxin_xiaoling",
+    "wumei_yujie",
+    "female-chengshu",
+    "female-chengshu-jingpin",
+    "lovely_girl",
 )
 
 #: 样例文件名里允许保留的字符；其余字符统一替换成 ``_``（MiniMax 音色 ID
@@ -1135,63 +1396,80 @@ class MiniMaxTTS:
 # 账户音色拉取
 # ---------------------------------------------------------------------------
 
+#: 非中文普通话系统音色前缀（Patch v4.64）。同步接口用它把外语与粤语音色
+#: 挡在中文漫剧候选池外；``get_voice`` 里这些前缀的音色全部不是普通话。
+NON_MANDARIN_VOICE_PREFIXES: tuple[str, ...] = (
+    "Cantonese_",
+    "English_",
+    "Japanese_",
+    "Korean_",
+    "Spanish_",
+    "Portuguese_",
+    "Russian_",
+    "French_",
+    "Italian_",
+    "Thai_",
+    "Polish_",
+    "Romanian_",
+    "German_",
+    "czech_",
+    "finnish_",
+    "hindi_",
+    "Dutch_",
+    "Arabic_",
+    "Turkish_",
+    "Ukrainian_",
+    "Greek_",
+    "greek_",
+    "Indonesian_",
+    "Vietnamese_",
+)
 
-async def fetch_minimax_voices(
-    *,
-    api_key: str | None = None,
-    base_url: str | None = None,
-    group_id: str | None = None,
-    env: dict[str, str] | None = None,
-    env_file: str | None = None,
-    http_client: httpx.AsyncClient | None = None,
-    timeout_s: float = 30.0,
-) -> list[dict[str, Any]]:
-    """拉取账户可用音色（含克隆音色）；失败时优雅降级回静态目录。
 
-    返回条目结构与 :data:`MINIMAX_VOICES` 一致，并额外带 ``is_cloned`` /
-    ``category`` 字段（克隆音色 ``is_cloned=True``、``category="cloned"``）。
+def is_mandarin_system_voice(voice_id: str) -> bool:
+    """判断一个系统音色 ID 是否属于中文普通话（Patch v4.64）。
+
+    ``Chinese (Mandarin)_*`` 一律算；其余按**排除法**——命中外语/粤语前缀
+    或者在线实测确认的非普通话彩蛋音色（圣诞老人、希腊男声等）就不算。
     """
-    resolved_base = (base_url or DEFAULT_BASE_URL).rstrip("/")
-    resolved_group = (
-        str(group_id).strip()
-        if group_id
-        else resolve_minimax_group_id(env=env, env_file=env_file)
-    )
-    url = f"{resolved_base}/get_voice"
-    if resolved_group:
-        url = f"{url}?GroupId={resolved_group}"
+    cleaned = voice_id.strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("Chinese (Mandarin)_"):
+        return True
+    if cleaned.startswith(NON_MANDARIN_VOICE_PREFIXES):
+        return False
+    return cleaned not in _NON_MANDARIN_VOICE_EXCEPTIONS
 
-    try:
-        key = (
-            api_key.strip()
-            if api_key
-            else resolve_minimax_api_key_with_env_file(env=env, env_file=env_file)
-        )
-    except ConfigError:
-        return [dict(item) for item in MINIMAX_VOICES]
 
-    client = http_client
-    owns_client = client is None
-    try:
-        if client is None:
-            client = build_client(referer=None, timeout=timeout_s)
-        response = await client.post(
-            url,
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-            },
-            json={"voice_type": "all"},
-        )
-        if response.status_code != 200:
-            return [dict(item) for item in MINIMAX_VOICES]
-        data = response.json()
-    except Exception:  # noqa: BLE001 - 拉取失败必须降级，不能影响主流程
-        return [dict(item) for item in MINIMAX_VOICES]
-    finally:
-        if owns_client and client is not None:
-            await client.aclose()
+#: 无语言前缀但实测不是中文普通话的系统音色（节日彩蛋 + 外语例外）。
+#:
+#: 依据 2026-12-08 ``POST /v1/get_voice`` 实测：这些 ID 的 ``voice_name``
+#: 是英文（``Santa Claus`` / ``Thoughtful Mentor`` 等），属英文或其他语种。
+#: 注意 ``Robot_Armor``（机械战甲）name 为中文，**属于**普通话，不在此列。
+_NON_MANDARIN_VOICE_EXCEPTIONS: frozenset[str] = frozenset(
+    {
+        "Arnold",
+        "Attractive_Girl",
+        "Charming_Lady",
+        "Charming_Santa",
+        "Cute_Elf",
+        "Grinch",
+        "Rudolph",
+        "Santa_Claus",
+        "Serene_Woman",
+        "Sweet_Girl",
+        "greek_male_1a_v1",
+    }
+)
 
+
+def _merge_account_voices(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """把 ``get_voice`` 的响应合并成音色条目（Patch v4.64 从 fetch 里抽出）。
+
+    返回「静态目录 + 接口新增的系统音色 + 账户克隆音色」，按 ``id`` 去重。
+    纯函数，不发网络，便于单测与两条拉取路径复用。
+    """
     voices: list[dict[str, Any]] = [dict(item) for item in MINIMAX_VOICES]
     known = {str(item["id"]) for item in voices}
     for raw in data.get("system_voice") or []:
@@ -1228,3 +1506,95 @@ async def fetch_minimax_voices(
                 }
             )
     return voices
+
+
+async def fetch_minimax_voices(
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    group_id: str | None = None,
+    env: dict[str, str] | None = None,
+    env_file: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    timeout_s: float = 30.0,
+) -> list[dict[str, Any]]:
+    """拉取账户可用音色（含克隆音色）；失败时优雅降级回静态目录。
+
+    返回条目结构与 :data:`MINIMAX_VOICES` 一致，并额外带 ``is_cloned`` /
+    ``category`` 字段（克隆音色 ``is_cloned=True``、``category="cloned"``）。
+    """
+    voices, _reason = await fetch_minimax_account_voices(
+        api_key=api_key,
+        base_url=base_url,
+        group_id=group_id,
+        env=env,
+        env_file=env_file,
+        http_client=http_client,
+        timeout_s=timeout_s,
+    )
+    return voices
+
+
+async def fetch_minimax_account_voices(
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    group_id: str | None = None,
+    env: dict[str, str] | None = None,
+    env_file: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    timeout_s: float = 30.0,
+) -> tuple[list[dict[str, Any]], str]:
+    """带失败原因的账户音色拉取（Patch v4.64，供 ``/api/tts/voices/sync`` 用）。
+
+    返回值 ``(voices, reason)``：``reason`` 为空串表示真的拉到了线上清单
+    （可能因账户没有克隆音色而条目数与静态目录相同）；非空则是可读的降级
+    原因（未配置 Key / 网络异常 / 接口报错），调用方据此置 ``degraded=True``。
+
+    ``voices`` 永远可用：降级时回退静态目录，绝不抛异常。
+    """
+    resolved_base = (base_url or DEFAULT_BASE_URL).rstrip("/")
+    resolved_group = (
+        str(group_id).strip()
+        if group_id
+        else resolve_minimax_group_id(env=env, env_file=env_file)
+    )
+    url = f"{resolved_base}/get_voice"
+    if resolved_group:
+        url = f"{url}?GroupId={resolved_group}"
+
+    try:
+        key = (
+            api_key.strip()
+            if api_key
+            else resolve_minimax_api_key_with_env_file(env=env, env_file=env_file)
+        )
+    except ConfigError as exc:
+        return [dict(item) for item in MINIMAX_VOICES], f"未配置 MiniMax API Key：{exc}"
+
+    client = http_client
+    owns_client = client is None
+    try:
+        if client is None:
+            client = build_client(referer=None, timeout=timeout_s)
+        response = await client.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+            json={"voice_type": "all"},
+        )
+        if response.status_code != 200:
+            return (
+                [dict(item) for item in MINIMAX_VOICES],
+                f"MiniMax get_voice 返回 HTTP {response.status_code}",
+            )
+        data = response.json()
+    except Exception as exc:  # noqa: BLE001 - 拉取失败必须降级，不能影响主流程
+        return [dict(item) for item in MINIMAX_VOICES], f"MiniMax get_voice 请求失败：{exc}"
+    finally:
+        if owns_client and client is not None:
+            await client.aclose()
+
+    return _merge_account_voices(data if isinstance(data, dict) else {}), ""

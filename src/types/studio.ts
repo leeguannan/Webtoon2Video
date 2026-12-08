@@ -499,6 +499,8 @@ export interface VoiceOption {
   label: string;
   sample_url: string;
   sample_ready: boolean;
+  /** Patch v4.64：MiniMax 账户克隆音色（`POST /api/tts/voices/sync` 同步而来）。 */
+  is_cloned?: boolean;
 }
 
 /** GET /api/series/{id}/tts-config 的完整响应。 */
@@ -511,7 +513,7 @@ export interface SeriesTtsConfigResponse extends SeriesTtsConfig {
     traits: string;
   }>;
   voices: VoiceOption[];
-  /** Patch v3.4 Patch 16：MiniMax 28 音色（与百炼清单分开，避免混用）。 */
+  /** Patch v3.4 Patch 16：MiniMax 音色（与百炼清单分开，避免混用）。 */
   minimax_voices?: VoiceOption[];
 }
 

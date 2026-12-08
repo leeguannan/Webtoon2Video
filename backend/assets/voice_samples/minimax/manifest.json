@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-18T01:12:29+00:00",
+  "generated_at": "2026-12-08T03:37:04+00:00",
   "provider": "minimax",
   "text": "夜色落在窗台上，故事才刚刚开始。你听见了吗，风声里藏着的那句话。",
   "instruction": "用自然、平稳、有代入感的语气朗读，不要夸张表演。",
@@ -231,7 +231,7 @@
     },
     "Chinese (Mandarin)_Sweet_Lady": {
       "voice_id": "Chinese (Mandarin)_Sweet_Lady",
-      "display_name": "甜美女声",
+      "display_name": "甜美淑女",
       "gender": "female",
       "style": "甜美端庄",
       "recommended_for": "淑女角色",
@@ -255,6 +255,276 @@
       "recommended_for": "长辈女性角色",
       "file": "Chinese__Mandarin__Kind-hearted_Elder.wav",
       "duration_ms": 10464
+    },
+    "Chinese (Mandarin)_Sincere_Adult": {
+      "voice_id": "Chinese (Mandarin)_Sincere_Adult",
+      "display_name": "真诚青年",
+      "gender": "male",
+      "style": "诚恳平实",
+      "recommended_for": "温情/日常向主旁白",
+      "file": "Chinese__Mandarin__Sincere_Adult.wav",
+      "duration_ms": 6026
+    },
+    "Chinese (Mandarin)_Lyrical_Voice": {
+      "voice_id": "Chinese (Mandarin)_Lyrical_Voice",
+      "display_name": "抒情男声",
+      "gender": "male",
+      "style": "抒情舒缓",
+      "recommended_for": "回忆/情感段落旁白",
+      "file": "Chinese__Mandarin__Lyrical_Voice.wav",
+      "duration_ms": 6819
+    },
+    "Chinese (Mandarin)_HK_Flight_Attendant": {
+      "voice_id": "Chinese (Mandarin)_HK_Flight_Attendant",
+      "display_name": "港普空姐",
+      "gender": "female",
+      "style": "港味轻快",
+      "recommended_for": "都市轻喜剧旁白",
+      "file": "Chinese__Mandarin__HK_Flight_Attendant.wav",
+      "duration_ms": 6231
+    },
+    "Chinese (Mandarin)_Gentle_Youth": {
+      "voice_id": "Chinese (Mandarin)_Gentle_Youth",
+      "display_name": "温润青年",
+      "gender": "male",
+      "style": "温和清润",
+      "recommended_for": "温柔男主/邻家哥哥",
+      "file": "Chinese__Mandarin__Gentle_Youth.wav",
+      "duration_ms": 5739
+    },
+    "Chinese (Mandarin)_Southern_Young_Man": {
+      "voice_id": "Chinese (Mandarin)_Southern_Young_Man",
+      "display_name": "南方小哥",
+      "gender": "male",
+      "style": "南方口音轻快",
+      "recommended_for": "市井/生活流男配",
+      "file": "Chinese__Mandarin__Southern_Young_Man.wav",
+      "duration_ms": 5872
+    },
+    "Chinese (Mandarin)_Straightforward_Boy": {
+      "voice_id": "Chinese (Mandarin)_Straightforward_Boy",
+      "display_name": "率真弟弟",
+      "gender": "male",
+      "style": "直率爽朗",
+      "recommended_for": "热血少年/直球弟弟",
+      "file": "Chinese__Mandarin__Straightforward_Boy.wav",
+      "duration_ms": 6721
+    },
+    "Chinese (Mandarin)_Stubborn_Friend": {
+      "voice_id": "Chinese (Mandarin)_Stubborn_Friend",
+      "display_name": "嘴硬竹马",
+      "gender": "male",
+      "style": "别扭嘴硬",
+      "recommended_for": "傲娇竹马/暗恋男二",
+      "file": "Chinese__Mandarin__Stubborn_Friend.wav",
+      "duration_ms": 6391
+    },
+    "male-qn-daxuesheng-jingpin": {
+      "voice_id": "male-qn-daxuesheng-jingpin",
+      "display_name": "青年大学生-精品",
+      "gender": "male",
+      "style": "高品质学生气",
+      "recommended_for": "重要校园男角",
+      "file": "male-qn-daxuesheng-jingpin.wav",
+      "duration_ms": 7140
+    },
+    "junlang_nanyou": {
+      "voice_id": "junlang_nanyou",
+      "display_name": "俊朗男友",
+      "gender": "male",
+      "style": "低沉温柔",
+      "recommended_for": "深情人夫/霸总柔声",
+      "file": "junlang_nanyou.wav",
+      "duration_ms": 6078
+    },
+    "lengdan_xiongzhang": {
+      "voice_id": "lengdan_xiongzhang",
+      "display_name": "冷淡学长",
+      "gender": "male",
+      "style": "寡淡克制",
+      "recommended_for": "高冷学长/禁欲系",
+      "file": "lengdan_xiongzhang.wav",
+      "duration_ms": 5892
+    },
+    "chunzhen_xuedi": {
+      "voice_id": "chunzhen_xuedi",
+      "display_name": "纯真学弟",
+      "gender": "male",
+      "style": "干净纯真",
+      "recommended_for": "校园弟弟/白月光",
+      "file": "chunzhen_xuedi.wav",
+      "duration_ms": 6034
+    },
+    "badao_shaoye": {
+      "voice_id": "badao_shaoye",
+      "display_name": "霸道少爷",
+      "gender": "male",
+      "style": "张扬跋扈",
+      "recommended_for": "纨绔反派/霸道少爷",
+      "file": "badao_shaoye.wav",
+      "duration_ms": 8115
+    },
+    "bingjiao_didi": {
+      "voice_id": "bingjiao_didi",
+      "display_name": "病娇弟弟",
+      "gender": "male",
+      "style": "阴沉偏执",
+      "recommended_for": "病娇反派/黑化男角",
+      "file": "bingjiao_didi.wav",
+      "duration_ms": 6017
+    },
+    "Robot_Armor": {
+      "voice_id": "Robot_Armor",
+      "display_name": "机械战甲",
+      "gender": "male",
+      "style": "电子金属感",
+      "recommended_for": "科幻/机械角色",
+      "file": "Robot_Armor.wav",
+      "duration_ms": 6099
+    },
+    "clever_boy": {
+      "voice_id": "clever_boy",
+      "display_name": "聪明男童",
+      "gender": "male",
+      "style": "机灵清脆",
+      "recommended_for": "幼童/聪慧少年",
+      "file": "clever_boy.wav",
+      "duration_ms": 6466
+    },
+    "cute_boy": {
+      "voice_id": "cute_boy",
+      "display_name": "可爱男童",
+      "gender": "male",
+      "style": "软糯奶音",
+      "recommended_for": "幼童/萌娃角色",
+      "file": "cute_boy.wav",
+      "duration_ms": 8510
+    },
+    "cartoon_pig": {
+      "voice_id": "cartoon_pig",
+      "display_name": "卡通猪小琪",
+      "gender": "male",
+      "style": "卡通夸张",
+      "recommended_for": "搞笑/动物角色",
+      "file": "cartoon_pig.wav",
+      "duration_ms": 6626
+    },
+    "Chinese (Mandarin)_Crisp_Girl": {
+      "voice_id": "Chinese (Mandarin)_Crisp_Girl",
+      "display_name": "清脆少女",
+      "gender": "female",
+      "style": "清亮干脆",
+      "recommended_for": "元气女主/活泼少女",
+      "file": "Chinese__Mandarin__Crisp_Girl.wav",
+      "duration_ms": 7359
+    },
+    "Chinese (Mandarin)_Soft_Girl": {
+      "voice_id": "Chinese (Mandarin)_Soft_Girl",
+      "display_name": "软软女孩",
+      "gender": "female",
+      "style": "绵软轻柔",
+      "recommended_for": "柔弱女主/小白花",
+      "file": "Chinese__Mandarin__Soft_Girl.wav",
+      "duration_ms": 6364
+    },
+    "Chinese (Mandarin)_Cute_Spirit": {
+      "voice_id": "Chinese (Mandarin)_Cute_Spirit",
+      "display_name": "憨憨萌兽",
+      "gender": "female",
+      "style": "萌系撒娇",
+      "recommended_for": "萌宠/精灵系角色",
+      "file": "Chinese__Mandarin__Cute_Spirit.wav",
+      "duration_ms": 7461
+    },
+    "Chinese (Mandarin)_Kind-hearted_Antie": {
+      "voice_id": "Chinese (Mandarin)_Kind-hearted_Antie",
+      "display_name": "热心大婶",
+      "gender": "female",
+      "style": "热络爽利",
+      "recommended_for": "市井长辈/热心邻居",
+      "file": "Chinese__Mandarin__Kind-hearted_Antie.wav",
+      "duration_ms": 6341
+    },
+    "Arrogant_Miss": {
+      "voice_id": "Arrogant_Miss",
+      "display_name": "嚣张小姐",
+      "gender": "female",
+      "style": "骄纵尖利",
+      "recommended_for": "千金反派/恶役女配",
+      "file": "Arrogant_Miss.wav",
+      "duration_ms": 5847
+    },
+    "danya_xuejie": {
+      "voice_id": "danya_xuejie",
+      "display_name": "淡雅学姐",
+      "gender": "female",
+      "style": "恬淡从容",
+      "recommended_for": "学姐/白月光女角",
+      "file": "danya_xuejie.wav",
+      "duration_ms": 7368
+    },
+    "diadia_xuemei": {
+      "voice_id": "diadia_xuemei",
+      "display_name": "嗲嗲学妹",
+      "gender": "female",
+      "style": "甜嗲撒娇",
+      "recommended_for": "甜妹/黏人学妹",
+      "file": "diadia_xuemei.wav",
+      "duration_ms": 6427
+    },
+    "qiaopi_mengmei": {
+      "voice_id": "qiaopi_mengmei",
+      "display_name": "俏皮萌妹",
+      "gender": "female",
+      "style": "俏皮跳脱",
+      "recommended_for": "活泼女配/闺蜜担当",
+      "file": "qiaopi_mengmei.wav",
+      "duration_ms": 7504
+    },
+    "tianxin_xiaoling": {
+      "voice_id": "tianxin_xiaoling",
+      "display_name": "甜心小玲",
+      "gender": "female",
+      "style": "甜糯元气",
+      "recommended_for": "元气女主/初恋感",
+      "file": "tianxin_xiaoling.wav",
+      "duration_ms": 6397
+    },
+    "wumei_yujie": {
+      "voice_id": "wumei_yujie",
+      "display_name": "妩媚御姐",
+      "gender": "female",
+      "style": "撩人低哑",
+      "recommended_for": "美艳反派/神秘御姐",
+      "file": "wumei_yujie.wav",
+      "duration_ms": 6208
+    },
+    "female-chengshu": {
+      "voice_id": "female-chengshu",
+      "display_name": "成熟女性",
+      "gender": "female",
+      "style": "沉稳知性",
+      "recommended_for": "职场女性/母亲角色",
+      "file": "female-chengshu.wav",
+      "duration_ms": 6518
+    },
+    "female-chengshu-jingpin": {
+      "voice_id": "female-chengshu-jingpin",
+      "display_name": "成熟女性-精品",
+      "gender": "female",
+      "style": "高品质知性",
+      "recommended_for": "重要成年女角",
+      "file": "female-chengshu-jingpin.wav",
+      "duration_ms": 6881
+    },
+    "lovely_girl": {
+      "voice_id": "lovely_girl",
+      "display_name": "萌萌女童",
+      "gender": "female",
+      "style": "奶音软萌",
+      "recommended_for": "幼童/萌娃女角",
+      "file": "lovely_girl.wav",
+      "duration_ms": 7706
     }
   }
 }
