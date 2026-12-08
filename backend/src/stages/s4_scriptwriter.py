@@ -139,6 +139,7 @@ from stages.s4_parts.s4_memory_sync import (
     _pick_speaker_role,
     _is_spoken_quote_segment,
     split_mixed_quote_beats,
+    sanitize_spoiler_dialogue_leads,
 )  # noqa: F401
 
 from stages.s4_parts.s4_pacing import (
@@ -291,6 +292,7 @@ _FACADE_EXPORTS = (
     _pick_speaker_role,
     _is_spoken_quote_segment,
     split_mixed_quote_beats,
+    sanitize_spoiler_dialogue_leads,
     PACE_LEAD_IN_MAX_MS,
     PACE_SCENE_END_MS,
     PACE_TURN_MS,
@@ -2268,6 +2270,12 @@ async def write_episode_script(
             merged_beats, characters=context.characters
         )
         merged_beats = apply_dialogue_speaker_inheritance(merged_beats)
+        # Patch v4.65：清掉「旁白引导提前总结紧随其后台词」的剧透型引导句
+        # （「角色A道歉道：」+「“对不起！”」→「角色A说道：」+「“对不起！”」）。
+        # 必须放在拆分与说话人继承**之后**：它要看到拆分好的相邻 Beat 才能判断
+        # 「后面紧跟的是不是角色台词」；也必须放在顺位校验**之前**，让校验看到
+        # 最终文本。清洗只改 narration_text，不碰 speaker_role / tts_text。
+        merged_beats = sanitize_spoiler_dialogue_leads(merged_beats)
         for index, beat in enumerate(merged_beats, start=1):
             beat["beat_id"] = f"b{index}"
 
@@ -2429,6 +2437,8 @@ async def write_episode_script(
                 merged_beats, characters=context.characters
             )
             merged_beats = apply_dialogue_speaker_inheritance(merged_beats)
+            # Patch v4.65：补写分支同样清掉剧透型旁白引导（与主流程一致）。
+            merged_beats = sanitize_spoiler_dialogue_leads(merged_beats)
             # Patch v4.39：补写是「整幕重讲」，补进来的句子必须回到本幕的
             # 位置上，否则会挂在别的幕的句子中间（画面是对的、位置是错的）。
             merged_beats = _renumber_beats(

@@ -1002,6 +1002,348 @@ def _is_spoken_quote_segment(
     return False
 
 
+#: Patch v4.65：旁白引导句里「把紧随其后的台词内容提前总结掉」的言说动词词根。
+#:
+#: 这些动词**不是在说「怎么说话」，而是在说「说了什么」**：``道歉道`` 等于
+#: 先告诉观众这句话是道歉，观众再听到台词时就没有任何悬念；``反驳他`` 更是
+#: 直接给出了立场。清单按「跨题材通用」收集，覆盖都市 / 古风 / 玄幻 / 悬疑 /
+#: 校园 / 喜剧各题材的常见总结型言说动词，**不含任何单部作品或角色的特判**。
+#:
+#: 刻意不收进这份清单的（它们写的是表演，不是内容，一律原样保留）：
+#: ``说`` / ``道`` / ``开口`` / ``问`` / ``答`` / ``喊`` / ``骂`` / ``笑`` / ``叹``
+#: 这类中性开口词，以及 ``平静说道`` / ``低声说`` / ``冷笑一声`` / ``咬牙开口``
+#: 这类「怎么说的」的神态语气描写。
+_SPOILER_LEAD_VERBS: tuple[str, ...] = (
+    # 情绪 / 态度总结
+    "道歉",
+    "认错",
+    "道谢",
+    "致谢",
+    "赔礼",
+    "赔罪",
+    "安慰",
+    "劝慰",
+    "安抚",
+    "宽慰",
+    "求饶",
+    "恳求",
+    "哀求",
+    "央求",
+    "祈求",
+    "乞求",
+    "抱怨",
+    "埋怨",
+    "吐槽",
+    # 立场 / 结论总结
+    "反驳",
+    "回怼",
+    "拒绝",
+    "婉拒",
+    "回绝",
+    "推辞",
+    "谢绝",
+    "答应",
+    "应允",
+    "同意",
+    "允诺",
+    "许诺",
+    "承诺",
+    "承认",
+    "坦白",
+    "招认",
+    "供认",
+    "辩解",
+    "申辩",
+    "解释",
+    "说明",
+    "澄清",
+    "交代",
+    # 施加 / 判断总结
+    "劝阻",
+    "威胁",
+    "恐吓",
+    "警告",
+    "警示",
+    "告诫",
+    "质问",
+    "追问",
+    "审问",
+    "盘问",
+    "逼问",
+    "命令",
+    "下令",
+    "吩咐",
+    "指示",
+    "嘲讽",
+    "讽刺",
+    "讥讽",
+    "挖苦",
+    "奚落",
+    "揭穿",
+    "揭露",
+    "戳穿",
+    "拆穿",
+    "挑衅",
+    "挑拨",
+    "试探",
+    "激将",
+    # 信息传递 / 总结陈词
+    "汇报",
+    "禀报",
+    "禀告",
+    "上报",
+    "通报",
+    "总结",
+    "宣布",
+    "宣告",
+    "宣称",
+)
+
+
+#: 总结动词后允许出现的「言说后缀」。
+#:
+#: ``道歉`` 后面可以是 ``道`` / ``说`` / ``开口`` / ``回应``，也可以什么都不接
+#: 直接冒号（``男子反驳他：``）；因此这里全部可选，由正则回溯自行挑选。
+_SPOILER_LEAD_SPEECH_SUFFIXES: tuple[str, ...] = (
+    "开口说道",
+    "开口道",
+    "开口",
+    "回应道",
+    "回应",
+    "说道",
+    "答道",
+    "说",
+    "道",
+)
+
+
+#: 介词对象短语里的「对象」代词。
+#:
+#: 代词做宾语时**一定是介词的对象**，不可能是一个名词内部的一个字，
+#: 因此可以无条件整段吞掉；而称谓名词做宾语有歧义（``对手`` 的 ``对`` 不是
+#: 介词），必须另加前置条件，见 :func:`_trim_preposition_object`。
+_SPOILER_LEAD_PRONOUNS: tuple[str, ...] = (
+    "他们",
+    "她们",
+    "它们",
+    "对方",
+    "众人",
+    "大家",
+    "所有人",
+    "那人",
+    "此人",
+    "他",
+    "她",
+    "它",
+)
+
+
+#: 介词对象短语的介词（``向她认错`` / ``对众人解释`` / ``朝对方警告``）。
+_SPOILER_LEAD_PREPOSITIONS = "向对朝冲跟与和"
+
+
+def _build_spoiler_lead_re() -> re.Pattern[str]:
+    """构造「总结动词 + 可选宾语 + 可选言说后缀 + 顿号式冒号」的句尾正则。
+
+    * ``verb``：:data:`_SPOILER_LEAD_VERBS` 里的总结动词，按长度降序以保证最长匹配；
+    * ``pron2``：动词后的宾语（``反驳他`` 的 ``他``），同样按长度降序；
+    * ``speech``：可选的言说后缀（``道`` / ``说`` / ``开口`` …），全部可选，
+      所以 ``男子反驳他：`` 这种不带后缀的写法也能命中。
+
+    介词对象短语（``向她`` / ``对众人``）**不放进正则**，因为「介词」这两个字
+    本身可能是名词的一部分（``对手`` / ``同学`` / ``同事``），纯正则无法区分。
+    这里先剥掉，交给 :func:`_trim_preposition_object` 按「对象是不是代词」
+    二次判定。组与组之间允许一个 ``了``（``答应了他：``）。
+    """
+    verbs = "|".join(sorted(_SPOILER_LEAD_VERBS, key=len, reverse=True))
+    pronouns = "|".join(sorted(_SPOILER_LEAD_PRONOUNS, key=len, reverse=True))
+    suffixes = "|".join(sorted(_SPOILER_LEAD_SPEECH_SUFFIXES, key=len, reverse=True))
+    pattern = (
+        r"^(?P<body>.*?)"
+        rf"(?P<verb>{verbs})"
+        r"了?"
+        rf"(?P<pron2>{pronouns})?"
+        rf"(?P<speech>{suffixes})?"
+        r"[：:]$"
+    )
+    return re.compile(pattern)
+
+
+#: 句末标点：介词对象短语依附于前面的动作描写时，body 会以这些标点收尾。
+_LEAD_CLAUSE_BREAKS: tuple[str, ...] = ("，", "。", "！", "？", "、", "；", "…", ",", "!", "?", ";")
+
+
+def _trim_preposition_object(body: str) -> str:
+    """把依附在总结动词前的「介词 + 对象」整段收敛掉。
+
+    只删动词会留下 ``向她道：`` 这种残缺句，所以介词短语必须一起吞。但
+    「介词」字本身可能只是名词的一部分（``对手`` 的 ``对``），因此分情况：
+
+    * **宾语是代词**（``向她`` / ``对众人`` / ``朝对方``）：代词不可能出现在名词
+      内部，无条件吞掉。``少年低头向她认错`` → ``少年低头``。
+    * **宾语是称谓名词**（``向母亲`` / ``对掌柜``）：有歧义，只有当介词之前
+      已经存在一句完整描写并以标点收尾时才认定它是介词短语。
+      ``他转身，对母亲解释`` → ``他转身，``；``女孩向母亲`` 的 ``女孩`` 没有
+      标点收尾，按名词成分保留，收敛成 ``女孩向母亲说道：``（语法仍然通顺）。
+
+    :param body: 正则里位于总结动词之前的残句。
+    :return: 剥掉介词短语之后的残句。
+    """
+    # ① 介词 + 代词：代词不可能出现在名词内部，无条件整段吞掉。
+    pronouns = sorted(_SPOILER_LEAD_PRONOUNS, key=len, reverse=True)
+    for pronoun in pronouns:
+        for prep in _SPOILER_LEAD_PREPOSITIONS:
+            suffix = f"{prep}{pronoun}"
+            if body.endswith(suffix):
+                return body[: -len(suffix)]
+    # ② 介词 + 称谓名词：有歧义（``对手`` 的 ``对`` 不是介词），
+    #    只有介词之前已是一句完整描写、并以标点收尾时才认定它是介词短语。
+    for prep in _SPOILER_LEAD_PREPOSITIONS:
+        pos = body.rfind(prep)
+        if pos < 0:
+            continue
+        prefix = body[:pos]
+        if not prefix or prefix[-1] not in _LEAD_CLAUSE_BREAKS:
+            continue
+        if len(body) - pos - 1 > 4:
+            continue
+        return prefix
+    return body
+
+
+#: 「总结动词 + 宾语 + 言说后缀 + 中文冒号」的句尾匹配器。
+_SPOILER_LEAD_RE = _build_spoiler_lead_re()
+
+
+#: 引导句末尾若已经自带这些开口收尾，替换时不再追加 ``说道``（避免叠词）。
+_LEAD_TAIL_OPENINGS: tuple[str, ...] = (
+    "说道",
+    "说着",
+    "说",
+    "道",
+    "开口",
+    "回应",
+    "喊道",
+    "喊",
+    "叫道",
+    "叫",
+    "问道",
+    "问",
+    "答道",
+    "答",
+)
+
+
+#: 中性开口词：清洗掉总结动词之后补上的通用收尾。
+_SPOILER_LEAD_NEUTRAL_TAIL = "说道"
+
+#: 引导句没有任何主语（整句只剩「介词 + 对象 + 总结动词」）时的兜底收尾。
+#:
+#: ``对众人解释道：`` 整体吞掉介词短语后若直接补 ``说道``，会剩一个光秃秃的
+#: ``说道：`` 开口，念出来像没说完的话；补 ``开口道`` 才是能独立成句的中性引导。
+_SPOILER_LEAD_BARE_TAIL = "开口道"
+
+
+def _strip_spoiler_lead(narration_text: str) -> str:
+    """把一句剧透型旁白引导收敛成中性引导；不命中时原样返回。
+
+    ``少女攥紧衣角，低声解释道：`` → ``少女攥紧衣角，低声说道：``
+    ``男子反驳他：``           → ``男子说道：``
+    ``少年低头向她认错道：``     → ``少年低头说道：``
+    ``对众人解释道：``          → ``开口道：``
+
+    「介词 + 对象」整体收敛掉，是**语法安全**的要求：只删动词会剩下
+    ``向她道：`` 这种残缺句，把介词短语也一起吞掉才是通顺的中文。
+    前面的主语与身体动作 / 神态描写（``少女攥紧衣角，低声``）一律保留。
+    """
+    match = _SPOILER_LEAD_RE.match(narration_text)
+    if not match:
+        return narration_text
+    body = _trim_preposition_object(match.group("body") or "")
+    if not body.strip():
+        # 整句只有「介词 + 对象 + 总结动词」或「总结动词」本身，没有主语，
+        # 退到能独立成句的中性引导，不留「说道：」这种半截话。
+        return f"{_SPOILER_LEAD_BARE_TAIL}："
+    tail = ""
+    if not any(body.endswith(opening) for opening in _LEAD_TAIL_OPENINGS):
+        # 上一个字是逗号 / 句号这类标点时补主语更自然：``他转身，`` → ``他转身，说道：``
+        tail = _SPOILER_LEAD_NEUTRAL_TAIL
+    return f"{body}{tail}："
+
+
+def _is_character_dialogue_beat(beat: Any) -> bool:
+    """这条 Beat 是不是「角色当场开口说的台词」。
+
+    拆分链路（Patch v3.2 Patch 12）之后，台词 Beat 满足两条：``speaker_role``
+    不是旁白，且正文里带中文双引号。两条都要，缺一条就按「不是角色台词」处理，
+    宁可漏清洗也不误伤纯叙述句。
+    """
+    role = _beat_field(beat, "speaker_role").strip().lower()
+    if not role or role in _NARRATOR_ROLES:
+        return False
+    return _QUOTED_SPEECH_RE.search(_beat_field(beat, "narration_text")) is not None
+
+
+def sanitize_spoiler_dialogue_leads(
+    beats: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """清掉「旁白引导句提前总结 / 剧透紧随其后台词」的写法。
+
+    Patch v4.65：Stage 4 的通用提示词已经禁止这类写法，但模型仍会写出
+    ``角色A道歉道：`` 紧接 ``“对不起！”`` 这种「先下结论再念台词」的引导句。
+    提示词是软约束，这里是**确定性兜底**：命中就收敛成中性开口词，让台词
+    自己交代立场。
+
+    触发条件（四条全部满足才动，缺一不可）：
+
+    1. 本 Beat 的 ``speaker_role`` 属于旁白（:data:`_NARRATOR_ROLES`）；
+    2. ``narration_text`` 以中文冒号 ``：``（或半角 ``:``）收尾；
+    3. 句尾命中 :data:`_SPOILER_LEAD_VERBS` 里的总结型言说动词
+       （可带介词对象短语、宾语、言说后缀），这是高置信特征；
+    4. **紧接着的下一条 Beat 是角色台词**（:func:`_is_character_dialogue_beat`）。
+
+    只改 ``narration_text``。**不动** ``speaker_role`` / ``speaker_gender`` /
+    ``pause_after_ms`` / ``tts_text``——说话人归属由对话拆分与说话人继承链路
+    决定，清洗发生在它之后、顺位校验之前，不能反过来影响它。Patch v4.50 规定
+    Stage 4 保持 ``tts_text=None``，这里也不派生送音文本。
+
+    不处理的情况（原样返回，一个字都不改）：
+
+    * 不带冒号收尾的叙述句（``他拒绝了对方的提议。``——没有对白气泡的纯叙事）；
+    * 后面不紧跟角色台词的引导句（下一句是旁白 / 已经是最后一条）；
+    * 中性开口词与神态语气描写（``平静说道：`` / ``低声说：`` / ``冷笑一声：``
+      / ``怒骂：`` / ``咬牙开口：``）——它们说的是「怎么说的」，不是「说了什么」；
+    * 长尾句式 ``角色A向对方解释了事情的来龙去脉：“……”``：宾语是自由描写，
+      正则无法在不误伤的前提下覆盖，交给提示词层禁止（见
+      ``prompts/story_draft.md`` 铁律一点九）。
+
+    :param beats: 已完成「拆分 → 去重 → 话轮状态机 → 说话人继承」的 Beat 序列。
+    :return: 新列表（Beat 为浅拷贝），顺序与 ``beat_id`` 不变。
+    """
+    if not beats:
+        return []
+    result: list[dict[str, Any]] = []
+    for index, raw in enumerate(beats):
+        if not isinstance(raw, dict):
+            continue
+        beat = dict(raw)
+        narration = coerce_str(beat.get("narration_text"))
+        role = coerce_str(beat.get("speaker_role")).strip().lower()
+        if (
+            narration
+            and role in _NARRATOR_ROLES
+            and narration.rstrip().endswith(("：", ":"))
+            and _SPOILER_LEAD_RE.match(narration.strip())
+            and index + 1 < len(beats)
+            and _is_character_dialogue_beat(beats[index + 1])
+        ):
+            cleaned = _strip_spoiler_lead(narration.strip())
+            if cleaned != narration:
+                beat["narration_text"] = cleaned
+        result.append(beat)
+    return result
+
+
 
 def split_mixed_quote_beats(
     beats: Sequence[dict[str, Any]],
