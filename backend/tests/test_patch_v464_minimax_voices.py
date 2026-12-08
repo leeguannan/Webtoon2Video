@@ -9,7 +9,9 @@
    克隆音色合并进 ``GET /api/tts/voices`` 与作品配音面板；剔除外语音色；
    未同步时默认接口保持离线确定性；API Key 缺失 / 网络异常时 ``degraded=True``
    且不抛 500；
-4. **样例覆盖**：``manifest.json`` 覆盖全量静态音色且 ``.wav`` 可读。
+4. **样例覆盖**：``manifest.json`` 覆盖全量静态音色且 ``.wav`` 可读；
+5. **收口契约**：``base_resp.status_code`` 校验（HTTP 200 里的错误码）、
+   同步结果的降级保留与工作区持久化、坏缓存文件容错。
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from providers.tts_minimax import (
     MINIMAX_VOICES,
     MINIMAX_VOICE_IDS,
     fetch_minimax_account_voices,
+    fetch_minimax_voices,
     is_mandarin_system_voice,
 )
 from web.server import create_app
@@ -543,3 +546,256 @@ def test_sample_manifest_duration_metadata_present() -> None:
 def test_tts_media_route_exposes_sync_handler() -> None:
     """路由模块确实导出了同步处理函数（防止被误删）。"""
     assert hasattr(tts_media_route, "sync_tts_voices")
+
+
+# --------------------------------------------------------------------------
+# 6. v4.64 收口：base_resp 状态码校验 / 同步结果持久化
+# --------------------------------------------------------------------------
+def _get_voice_error_payload(code: int, message: str) -> dict[str, Any]:
+    """构造 HTTP 200 但 ``base_resp`` 报错的响应体（MiniMax 的常见形态）。"""
+    return {
+        "system_voice": [],
+        "voice_cloning": [],
+        "voice_generation": [],
+        "base_resp": {"status_code": code, "status_msg": message},
+    }
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "expected_hint"),
+    [
+        (1004, "authentication failed", "鉴权失败"),
+        (1002, "rate limit exceeded(RPM)", "限流"),
+        (2049, "invalid group id", "GroupId"),
+        (1008, "insufficient balance", "余额不足"),
+        (9999, "something odd", "未知错误码"),
+    ],
+)
+@respx.mock
+def test_fetch_account_voices_reads_base_resp_code(
+    code: int, message: str, expected_hint: str
+) -> None:
+    """HTTP 200 但 ``base_resp.status_code != 0`` 时，必须给出可读的降级原因。
+
+    这是模块顶部自己写下的约定：「MiniMax 常在 HTTP 200 的 JSON 里返回错误码，
+    必须读 ``base_resp.status_code``」——只判 HTTP 状态码会把鉴权失败误报成
+    「账户暂无克隆音色」。
+    """
+    respx.post(GET_VOICE_URL).mock(
+        return_value=httpx.Response(200, json=_get_voice_error_payload(code, message))
+    )
+    voices, reason = asyncio_run(fetch_minimax_account_voices(api_key="sk-test"))
+
+    assert reason, "HTTP 200 但 base_resp 报错必须返回非空 reason"
+    assert expected_hint in reason
+    assert str(code) in reason
+    assert message in reason
+    # 降级时回退静态目录，绝不抛异常。
+    assert len(voices) == EXPECTED_MANDARIN_VOICES
+
+
+@respx.mock
+def test_fetch_account_voices_rejects_non_dict_payload() -> None:
+    """响应不是 JSON 对象时降级，并说明结构异常。"""
+    respx.post(GET_VOICE_URL).mock(return_value=httpx.Response(200, json=[1, 2, 3]))
+    voices, reason = asyncio_run(fetch_minimax_account_voices(api_key="sk-test"))
+
+    assert "结构异常" in reason
+    assert len(voices) == EXPECTED_MANDARIN_VOICES
+
+
+@respx.mock
+def test_fetch_account_voices_rejects_unparsable_code() -> None:
+    """``status_code`` 不是数字时降级，不因脏字段崩掉。"""
+    payload = _get_voice_payload()
+    payload["base_resp"] = {"status_code": "not-a-number", "status_msg": "?"}
+    respx.post(GET_VOICE_URL).mock(return_value=httpx.Response(200, json=payload))
+
+    voices, reason = asyncio_run(fetch_minimax_account_voices(api_key="sk-test"))
+
+    assert "无法解析" in reason
+    assert len(voices) == EXPECTED_MANDARIN_VOICES
+
+
+def test_fetch_minimax_voices_signature_unchanged() -> None:
+    """``fetch_minimax_voices`` 仍只返回列表（降级回退静态目录）。"""
+    voices = asyncio_run(fetch_minimax_voices(api_key="sk-test"))
+    assert isinstance(voices, list)
+    assert len(voices) == EXPECTED_MANDARIN_VOICES
+
+
+def _fake_clone(voice_id: str) -> dict[str, Any]:
+    """构造一条克隆音色条目。"""
+    return {
+        "id": voice_id,
+        "name": f"克隆 {voice_id}",
+        "gender": "female",
+        "style": "温柔女声",
+        "recommended_for": "女主角专属",
+        "category": "cloned",
+        "is_cloned": True,
+    }
+
+
+def test_sync_endpoint_reports_base_resp_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``base_resp`` 报错时接口 ``degraded=True`` 且带上具体原因。"""
+    monkeypatch.setattr(
+        tts_minimax, "resolve_minimax_api_key_with_env_file", lambda *a, **k: "sk-test"
+    )
+
+    async def _fake(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]:
+        return (
+            [dict(item) for item in MINIMAX_VOICES],
+            "MiniMax get_voice 返回错误码 1004：鉴权失败（API Key 无效或无权访问该接口）；"
+            "authentication failed",
+        )
+
+    monkeypatch.setattr(tts_minimax, "fetch_minimax_account_voices", _fake)
+
+    config = AppConfig(workspace=WorkspaceConfig(root=tmp_path))
+    with TestClient(create_app(config)) as client:
+        payload = client.post("/api/tts/voices/sync").json()
+
+    assert payload["degraded"] is True
+    assert "鉴权失败" in payload["reason"]
+    assert "1004" in payload["reason"]
+    assert len(payload["minimax_voices"]) == EXPECTED_MANDARIN_VOICES
+
+
+def test_sync_keeps_previous_clones_when_degraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一次临时失败不得清空上次同步到的克隆音色（内存 + 磁盘都保留）。"""
+    monkeypatch.setattr(
+        tts_minimax, "resolve_minimax_api_key_with_env_file", lambda *a, **k: "sk-test"
+    )
+
+    async def _ok(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]:
+        return [_fake_clone("my_clone_keep")], ""
+
+    async def _fail(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]:
+        return (
+            [dict(item) for item in MINIMAX_VOICES],
+            "MiniMax get_voice 返回错误码 1002：触发限流（RPM 超限，请稍后重试）",
+        )
+
+    config = AppConfig(workspace=WorkspaceConfig(root=tmp_path))
+    with TestClient(create_app(config)) as client:
+        monkeypatch.setattr(tts_minimax, "fetch_minimax_account_voices", _ok)
+        first = client.post("/api/tts/voices/sync").json()
+        assert first["degraded"] is False
+        assert first["cloned_count"] == 1
+
+        cache_file = tmp_path / "minimax_synced_voices.json"
+        assert cache_file.is_file()
+        persisted_before = cache_file.read_text(encoding="utf-8")
+
+        monkeypatch.setattr(tts_minimax, "fetch_minimax_account_voices", _fail)
+        second = client.post("/api/tts/voices/sync").json()
+        voices = client.get("/api/tts/voices").json()
+
+    assert second["degraded"] is True
+    assert "限流" in second["reason"]
+    # 降级不覆盖缓存、也不重写磁盘。
+    assert second["synced_count"] == 1
+    assert cache_file.read_text(encoding="utf-8") == persisted_before
+    ids = {item["voice_id"] for item in voices["minimax_voices"]}
+    assert "my_clone_keep" in ids
+
+
+def test_sync_persists_and_survives_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """成功后原子落盘；新建 ``create_app`` 实例无需再点同步即可读到克隆音色。"""
+    monkeypatch.setattr(
+        tts_minimax, "resolve_minimax_api_key_with_env_file", lambda *a, **k: "sk-test"
+    )
+
+    async def _ok(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], str]:
+        return [_fake_clone("my_clone_restart")], ""
+
+    monkeypatch.setattr(tts_minimax, "fetch_minimax_account_voices", _ok)
+
+    config = AppConfig(workspace=WorkspaceConfig(root=tmp_path))
+    with TestClient(create_app(config)) as client:
+        client.post("/api/tts/voices/sync")
+
+    cache_file = tmp_path / "minimax_synced_voices.json"
+    assert cache_file.is_file()
+    stored = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert stored["version"] == 1
+    assert [item["id"] for item in stored["voices"]] == ["my_clone_restart"]
+
+    # 模拟进程重启：清空内存态后重新建 app，应自动从工作区恢复。
+    server_module.clear_synced_minimax_voices()
+    with TestClient(create_app(config)) as client:
+        payload = client.get("/api/tts/voices").json()
+        sync_needed = client.post("/api/tts/voices/sync")
+
+    ids = {item["voice_id"] for item in payload["minimax_voices"]}
+    assert "my_clone_restart" in ids
+    assert len(payload["minimax_voices"]) == EXPECTED_MANDARIN_VOICES + 1
+    assert sync_needed.status_code == 200
+
+
+def test_cache_file_lives_in_workspace_not_repo(tmp_path: Path) -> None:
+    """落盘路径必须在工作区内，绝不能写进会被 git 跟踪的 backend/assets。"""
+    path = server_module.synced_minimax_voices_path(tmp_path)
+    assert path == tmp_path / "minimax_synced_voices.json"
+    server_module.persist_synced_minimax_voices(tmp_path, [_fake_clone("x")])
+    assert path.is_file()
+
+    repo_assets = Path(__file__).resolve().parent.parent / "assets"
+    assert repo_assets not in path.parents
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "{not json at all",
+        "[]",
+        '{"voices": "not-a-list"}',
+        '{"version": 1, "voices": [1, 2, 3]}',
+        "",
+    ],
+)
+def test_broken_cache_file_is_ignored_on_startup(
+    raw: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """坏 JSON / 结构异常静默跳过，启动照常成功且只剩静态目录。"""
+    (tmp_path / "minimax_synced_voices.json").write_text(raw, encoding="utf-8")
+    config = AppConfig(workspace=WorkspaceConfig(root=tmp_path))
+
+    with TestClient(create_app(config)) as client:
+        response = client.get("/api/tts/voices")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload["minimax_voices"]) == EXPECTED_MANDARIN_VOICES
+
+
+def test_dirty_cache_entries_are_filtered_on_load(tmp_path: Path) -> None:
+    """缓存里的空 ID / 重复 ID / 静态已收录 ID 在加载时被白名单清理。
+
+    口径与 :func:`web.server.update_synced_minimax_voices` 一致：空 ID 与静态
+    已收录条目**丢弃**，重复 ID 只保留**第一条**。
+    """
+    dirty = {
+        "version": 1,
+        "voices": [
+            {"id": "", "name": "空 ID"},
+            {"id": "Chinese (Mandarin)_Radio_Host", "name": "静态已收录"},
+            _fake_clone("dup_id"),
+            _fake_clone("dup_id"),
+            _fake_clone("kept_id"),
+        ],
+    }
+    (tmp_path / "minimax_synced_voices.json").write_text(
+        json.dumps(dirty, ensure_ascii=False), encoding="utf-8"
+    )
+
+    loaded = server_module.load_synced_minimax_voices(tmp_path)
+
+    assert [item["id"] for item in loaded] == ["dup_id", "kept_id"]

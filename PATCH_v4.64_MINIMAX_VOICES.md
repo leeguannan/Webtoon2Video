@@ -76,6 +76,7 @@
 - `age_group` 读取条目自带值，缺省回退 `"adult"`（不再把童声硬编码成 adult）。
 - `is_cloned` 正常输出；克隆音色无本地 `.wav` 时 `sample_ready=False`，前端只禁用试听，不报错。
 - 新增缓存辅助：`get_synced_minimax_voices()` / `update_synced_minimax_voices()` / `clear_synced_minimax_voices()`：写入时丢弃空 ID、重复 ID 与静态已收录 ID。
+- （收口补强见第九节）同步结果由「仅存进程内」升级为工作区落盘 + 启动恢复。
 
 ### 3.3 新增动态同步接口（`backend/src/web/routes/tts_media.py`）
 
@@ -83,7 +84,9 @@
 
 1. 调用 `fetch_minimax_account_voices()` 拉取最新音色；
 2. 过滤：`category == "cloned"` 的克隆音色全收；`category == "system"` 且 `is_mandarin_system_voice()` 通过的新增普通话系统音色也收（外语 / 粤语一律挡掉）；
-3. 写进程内缓存并返回 `minimax_voices` / `synced_count` / `cloned_count` / `extra_system_count` / `degraded` / `reason`；未配置 Key 或网络异常时 `degraded=True` 且保留静态目录，**绝不抛 500**。
+3. 写缓存并返回 `minimax_voices` / `synced_count` / `cloned_count` / `extra_system_count` / `degraded` / `reason`；未配置 Key 或网络异常时 `degraded=True` 且保留静态目录，**绝不抛 500**。
+
+> **收口修订（第九节）**：这里的「先写缓存」原始实现有缺陷——降级时会用空列表清空上次同步结果，且 `base_resp` 错误码未被识别。第九节给出修正后的顺序（先判降级、成功才写）与工作区落盘。
 
 `GET /api/tts/voices` 保持**零外网请求**（docstring 已注明），只返回静态目录与已缓存同步结果的合并视图。
 
@@ -163,7 +166,7 @@
 | :--- | :--- |
 | 静态目录核验 | 58 条、ID 唯一、8 / 25 / 25、三组交集全 0、`DEFAULT_VOICE` 在列 |
 | 普通话判定 | 线上判 58 条，与静态集合完全一致，误判 0、漏判 0 |
-| 真机 `POST /api/tts/voices/sync` | `200`，`degraded=False`，`synced_count=0`（账户无克隆音色，静态已全收录） |
+| 真机 `POST /api/tts/voices/sync` | `200`，`degraded=False`，`synced_count=0`（账户无克隆音色，静态已全收录）；收口后的同一接口见第 9.5 节 |
 | 真机 `GET /api/tts/voices` | `200`，58 条 |
 | 试听样例 | 新生成 30、跳过 28、失败 0 |
 | `ruff` | All checks passed! |
@@ -185,7 +188,126 @@
 
 **已知边界**
 
-- 同步结果**只存进程内**，后端重启后清空，需重新点击同步；这是「常规 GET 不联网」的必然代价。
+- 同步结果落盘在 `workspace_root / "minimax_synced_voices.json"`（见第九节），重启后自动恢复；「常规 GET 不联网」的约束不因此改变，恢复只读本地文件。
 - 账户克隆音色没有本地试听样例，`sample_ready=False`，前端只禁用试听按钮。
 - 若 MiniMax 上线新的普通话音色，需先加进静态目录（或依赖同步接口的 `extra_system_count`），静态目录仍是默认候选池。
 - 58 条以 2026-12-08 真机返回为准；官方上下线时以线上真实可用集合维护。
+
+---
+
+## 九、收口（v4.64 补丁第三轮：同步链路的两个真缺陷）
+
+第三轮验收时在同步链路上发现两处会被用户真机撞到的问题，本补丁一并收口。
+
+### 9.1 问题一：只判 HTTP 状态码，把鉴权失败误报成「账户暂无克隆音色」
+
+`backend/src/providers/tts_minimax.py` 顶部自己写过约定：
+
+> MiniMax 常在 HTTP 200 的 JSON 里返回错误码，必须读 `base_resp.status_code`
+
+但 `fetch_minimax_account_voices()` 此前只判 `response.status_code != 200`，于是 Key 无效 / 触发限流 / GroupId 对不上时，HTTP 仍是 200，代码一路走到 `_merge_account_voices({})`，返回**空列表 + 空 reason**；`POST /api/tts/voices/sync` 于是回 `degraded=False, synced_count=0`，前端显示「已同步：账户暂无克隆音色」——**错误原因被吞掉，用户以为是自己没建克隆音色**。
+
+修法（`fetch_minimax_account_voices()` 解析 JSON 之后、合并之前）：
+
+| 判定 | 返回值 |
+| :--- | :--- |
+| `data` 不是 dict | `([...MINIMAX_VOICES], "MiniMax get_voice 响应结构异常（期望 JSON 对象，实得 list）")` |
+| `base_resp.status_code` 无法转 int | `([...MINIMAX_VOICES], "MiniMax get_voice 返回无法解析的 status_code：'not-a-number'")` |
+| `status_code != 0` | `([...MINIMAX_VOICES], _voice_sync_failure_reason(code, status_msg))` |
+| `status_code == 0` | `(_merge_account_voices(data), "")` |
+
+新增 `_VOICE_SYNC_CODE_REASONS`：
+
+| 码 | 文案 |
+| :--- | :--- |
+| `1000` / `1024` / `1039` | 服务繁忙（MiniMax 上游临时故障，请稍后重试） |
+| `1002` | 触发限流（RPM 超限，请稍后重试） |
+| `1004` | 鉴权失败（API Key 无效或无权访问该接口） |
+| `1008` | 账户余额不足（请在 MiniMax 控制台充值，或更换 API Key） |
+| `2049` | 鉴权失败（API Key 或 GroupId 不匹配） |
+| 其他 | 接口返回未知错误码 |
+
+输出形如 `MiniMax get_voice 返回错误码 1004：鉴权失败（API Key 无效或无权访问该接口）；authentication failed`（尾部保留上游 `status_msg` 原文）。
+
+**刻意不复用 `_FATAL_CODE_REASONS`**：那张合成用的码表含 `2013` / `2054`（voice_id 非法/不存在），一次 `get_voice` 失败若套用它，会显示「当前音色非法」这种与实际原因牛头不对马嘴的提示。
+
+`fetch_minimax_voices()` 签名与行为不变——仍返回 list、降级回退静态目录。
+
+### 9.2 问题二：一次断网就清空上次同步到的克隆音色
+
+原 `sync_tts_voices` 是**先写缓存、后判降级**：
+
+```python
+merged_extras = update_synced_minimax_voices(extras)   # extras 在降级时是 []
+...
+"degraded": bool(reason),
+```
+
+降级时 `extras` 是空列表，`update_synced_minimax_voices([])` 等于把上次同步到的克隆音色**整批清掉**；用户临时断个网，重启后克隆音色就消失了，得重新点一次同步（还得当时网络正常）。
+
+修法：
+
+1. 把 `update_synced_minimax_voices()` 移到 `if reason:` 之后——降级分支直接 `get_synced_minimax_voices()` 取保留值返回，`synced_count` 报的是**保留下来的条数**，内存与磁盘都不碰；
+2. 成功分支才合并 + `persist_synced_minimax_voices()`。
+
+### 9.3 同步结果持久化到工作区
+
+新增于 `backend/src/web/server.py`：
+
+- `SYNCED_MINIMAX_VOICES_FILENAME = "minimax_synced_voices.json"`
+- `synced_minimax_voices_path(workspace_root)` → `workspace_root / "minimax_synced_voices.json"`
+- `load_synced_minimax_voices(workspace_root)` → 启动时恢复
+- `persist_synced_minimax_voices(workspace_root, voices)` → 原子写盘
+
+落盘位置与容错口径：
+
+- **位置**：运行时工作区 `workspace_root`，不是 `backend/assets/`。`workspace/` 已在 `.gitignore:26` 忽略，`git check-ignore -v workspace/minimax_synced_voices.json` 确认命中；克隆与部署都不会把用户账户的克隆音色带进仓库。
+- **写入**：`core.io_utils.write_json_atomic(path, {"version": 1, "voices": [...]}, newline=True)`；`OSError` 只回一行 `stderr` 日志，不让接口 500（同步本身已成功，磁盘只读最多意味着「重启后要再点一次同步」）。
+- **加载**：`(OSError, ValueError)`、JSON 非 dict、`voices` 非 list **一律静默**返回当前缓存；条目过滤 `isinstance(item, dict)` 后仍要过 `update_synced_minimax_voices` 白名单（空 ID / 静态已收录丢弃、重复 ID 只留第一条）。
+- **生命周期**：`create_app` 在 `workspace_root.mkdir` 之后执行 `clear_synced_minimax_voices()` + `load_synced_minimax_voices(workspace_root)`——文件不存在就保持空缓存，跨测试不互相污染，`clear_synced_minimax_voices()` 仍可用于单测隔离。
+- **不变量**：`GET /api/tts/voices`、`GET /api/config`、`GET /api/series/{id}/tts-config` 仍**零外网**，只读内存 + 本地文件。
+
+### 9.4 新增测试（`backend/tests/test_patch_v464_minimax_voices.py` 第 6 段，42 → 60 条）
+
+| 用例 | 覆盖点 |
+| :--- | :--- |
+| `test_fetch_account_voices_reads_base_resp_code` | 参数化 1004 / 1002 / 2049 / 1008 / 9999：reason 同时含中文提示、码值、上游原文，且回退 58 条 |
+| `test_fetch_account_voices_rejects_non_dict_payload` | `[1,2,3]` → reason 含「结构异常」 |
+| `test_fetch_account_voices_rejects_unparsable_code` | `status_code="not-a-number"` → reason 含「无法解析」，不抛异常 |
+| `test_fetch_minimax_voices_signature_unchanged` | 薄封装仍返回 list、仍是 58 条 |
+| `test_sync_endpoint_reports_base_resp_failure` | 接口层 `degraded=True` 且带具体原因，不再误报「暂无克隆音色」 |
+| `test_sync_keeps_previous_clones_when_degraded` | 先成功后限流：磁盘文件**字节不变**、`my_clone_keep` 仍在 |
+| `test_sync_persists_and_survives_restart` | 成功后 `{"version":1,...}` 落盘；清空内存后重建 `create_app` 自动恢复 |
+| `test_cache_file_lives_in_workspace_not_repo` | 路径在 `tmp_path` 下，且不在仓库 `backend/assets` |
+| `test_broken_cache_file_is_ignored_on_startup` | 参数化 5 种坏内容（截断 JSON / `[]` / `voices` 为字符串 / 条目非 dict / 空文件）→ 启动成功、只剩静态 58 条 |
+| `test_dirty_cache_entries_are_filtered_on_load` | 空 ID 与静态已收录丢弃，重复 ID 只留第一条 |
+
+全部离线，不联网、不下载权重。
+
+### 9.5 收口验收真实输出（2026-12-08）
+
+      cd backend && /opt/homebrew/bin/ruff check src tests scripts/init_voice_samples.py
+      All checks passed!
+
+      cd backend && .venv/bin/python -m pytest tests/test_patch_v464_minimax_voices.py
+      60 passed in 1.74s
+
+      cd backend && .venv/bin/python -m pytest tests/test_patch_v34_minimax_tts.py tests/test_patch_v42_voice_override.py
+      72 passed in 1.36s
+
+      cd backend && .venv/bin/python -m pytest -n auto -m "not slow"
+      1749 passed in 25.91s
+
+      cd backend && .venv/bin/python -m pytest -n auto --dist loadfile
+      1791 passed in 79.45s (0:01:19)
+
+      npx tsc --noEmit   → 退出码 0
+      npm run build      → ✓ 1690 modules transformed / built in 311ms
+
+改动范围 4 个文件：`tts_minimax.py +56`、`server.py +62`、`tts_media.py +27`、测试 `+258`；`git status` 无未跟踪文件。
+
+### 9.6 收口部分的回滚边界
+
+1. **只回滚持久化**：删掉 `persist_synced_minimax_voices()` 调用与 `create_app` 里的 `load_synced_minimax_voices()`，回到「只存进程内」，`base_resp` 校验不受影响。
+2. **只回滚 base_resp 校验**：`fetch_minimax_account_voices()` 尾部恢复 `return _merge_account_voices(data), ""`，持久化不受影响（只是又会误报「暂无克隆音色」）。
+3. **清空已同步结果**：删 `workspace_root / "minimax_synced_voices.json"` 并重启，或调 `clear_synced_minimax_voices()`。

@@ -133,11 +133,39 @@ _FATAL_CODE_REASONS: dict[int, str] = {
 }
 
 
+#: ``base_resp.status_code`` → 账户音色同步（``get_voice``）失败的中文原因。
+#:
+#: Patch v4.64 收口：刻意与 :data:`_FATAL_CODE_REASONS` 分开命名——两者错误码
+#: 集合并不相同。合成的码表里有 ``2013`` / ``2054``（voice_id 非法/不存在），
+#: 这两个码只在合成时才有意义；一次 ``get_voice`` 失败若复用它们，会把「音色
+#: ID 非法」这种牛头不对马嘴的提示显示给用户。
+_VOICE_SYNC_CODE_REASONS: dict[int, str] = {
+    1000: "服务繁忙（MiniMax 上游临时故障，请稍后重试）",
+    1002: "触发限流（RPM 超限，请稍后重试）",
+    1004: "鉴权失败（API Key 无效或无权访问该接口）",
+    1008: "账户余额不足（请在 MiniMax 控制台充值，或更换 API Key）",
+    1024: "服务繁忙（MiniMax 上游临时故障，请稍后重试）",
+    1039: "服务繁忙（MiniMax 上游临时故障，请稍后重试）",
+    2049: "鉴权失败（API Key 或 GroupId 不匹配）",
+}
+
+
 def _fatal_message(code: int, message: str, voice: str) -> str:
     """把不可重试错误码翻译成可读文案（含出错音色）。"""
     reason = _FATAL_CODE_REASONS.get(code, "请求被拒绝")
     detail = message.strip() or "服务端未返回原因"
     return f"MiniMax TTS {reason} (status_code={code})，当前音色 {voice}：{detail}"
+
+
+def _voice_sync_failure_reason(code: int, message: str) -> str:
+    """把 ``get_voice`` 的 ``base_resp`` 错误码翻译成面向用户的中文原因。
+
+    MiniMax 常在 HTTP 200 的 JSON 里返回错误码（见模块顶部约定），因此这里
+    必须按 ``base_resp.status_code`` 判定，不能只看 HTTP 状态码。
+    """
+    reason = _VOICE_SYNC_CODE_REASONS.get(code, "接口返回未知错误码")
+    detail = message.strip() or "服务端未返回原因"
+    return f"MiniMax get_voice 返回错误码 {code}：{reason}；{detail}"
 
 
 # ---------------------------------------------------------------------------
@@ -1597,4 +1625,30 @@ async def fetch_minimax_account_voices(
         if owns_client and client is not None:
             await client.aclose()
 
-    return _merge_account_voices(data if isinstance(data, dict) else {}), ""
+    # Patch v4.64 收口：MiniMax 常在 HTTP 200 的 JSON 里返回错误码（见模块
+    # 顶部约定），必须解析 ``base_resp.status_code`` 才能识别鉴权失败 / 限流，
+    # 否则会误报「已同步：账户暂无克隆音色」。
+    if not isinstance(data, dict):
+        return (
+            [dict(item) for item in MINIMAX_VOICES],
+            f"MiniMax get_voice 响应结构异常（期望 JSON 对象，实得 {type(data).__name__}）",
+        )
+
+    base_resp = data.get("base_resp")
+    base_resp = base_resp if isinstance(base_resp, dict) else {}
+    try:
+        code = int(base_resp.get("status_code") or 0)
+    except (TypeError, ValueError):
+        return (
+            [dict(item) for item in MINIMAX_VOICES],
+            f"MiniMax get_voice 返回无法解析的 status_code："
+            f"{base_resp.get('status_code')!r}",
+        )
+    if code != 0:
+        message = str(base_resp.get("status_msg") or "")
+        return (
+            [dict(item) for item in MINIMAX_VOICES],
+            _voice_sync_failure_reason(code, message),
+        )
+
+    return _merge_account_voices(data), ""

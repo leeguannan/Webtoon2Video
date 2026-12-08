@@ -59,6 +59,8 @@ from web.server import (  # noqa: F401  门面：复用 server.py 的模块级�
     merge_voice_cast,
     minimax_voice_options_payload,
     provider_voice_sample_candidates,
+    get_synced_minimax_voices,
+    persist_synced_minimax_voices,
     update_synced_minimax_voices,
     s3b_scenes,
     s5_tts,
@@ -95,6 +97,11 @@ async def sync_tts_voices(request: Request) -> dict[str, Any]:
 
     合并进进程内缓存并返回。未配置 API Key 或网络异常时 ``degraded=True``
     且保留静态目录，**绝不抛 500**。
+
+    Patch v4.64 收口：``degraded=True`` 时**不重置**已有同步结果——一次临时
+    断网不该把上次同步到的克隆音色清空；只有真机接口正常返回
+    （``degraded=False``）才覆盖内存缓存并原子写盘到工作区，重启后无需再点
+    一次同步。
     """
     from providers import tts_minimax as _tts_minimax
 
@@ -119,14 +126,30 @@ async def sync_tts_voices(request: Request) -> dict[str, Any]:
             continue
         extras.append(item)
 
+    if reason:
+        # 降级：接口没给出可信结果，**先于**任何写入返回——安静地保留上一次
+        # 成功同步的内存缓存与磁盘文件，只把本次失败原因回给前端。
+        kept = get_synced_minimax_voices()
+        return {
+            "minimax_voices": minimax_voice_options_payload(),
+            "synced_count": len(kept),
+            "cloned_count": cloned_count,
+            "extra_system_count": extra_system_count,
+            "degraded": True,
+            "reason": reason,
+        }
+
     merged_extras = update_synced_minimax_voices(extras)
+    persist_synced_minimax_voices(
+        request.app.state.config.workspace_root(), merged_extras
+    )
     return {
         "minimax_voices": minimax_voice_options_payload(),
         "synced_count": len(merged_extras),
         "cloned_count": cloned_count,
         "extra_system_count": extra_system_count,
-        "degraded": bool(reason),
-        "reason": reason,
+        "degraded": False,
+        "reason": "",
     }
 
 

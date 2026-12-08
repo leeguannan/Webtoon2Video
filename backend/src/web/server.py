@@ -482,6 +482,63 @@ def clear_synced_minimax_voices() -> None:
     _SYNCED_MINIMAX_VOICES.clear()
 
 
+#: Patch v4.64 收口：账户音色同步结果的持久化文件名。
+#:
+#: 刻意放在**运行时工作区**（``workspace_root``）而不是 ``backend/assets/``：
+#: ``workspace/`` 已在 ``.gitignore`` 里忽略，克隆与部署都不会把用户账户的
+#: 克隆音色带进仓库。
+SYNCED_MINIMAX_VOICES_FILENAME = "minimax_synced_voices.json"
+
+
+def synced_minimax_voices_path(workspace_root: Path | str) -> Path:
+    """同步缓存的落盘位置（``workspace_root / minimax_synced_voices.json``）。"""
+    return Path(workspace_root) / SYNCED_MINIMAX_VOICES_FILENAME
+
+
+def load_synced_minimax_voices(workspace_root: Path | str) -> list[dict[str, Any]]:
+    """从工作区加载上次同步结果（Patch v4.64 收口）。
+
+    容错口径：文件缺失、JSON 损坏、结构异常、条目类型不对时**一律静默**
+    返回当前缓存，绝不让启动阶段因为一个脏文件崩掉。真正写入仍要过一次
+    :func:`update_synced_minimax_voices` 的白名单（空 ID / 重复 / 静态目录
+    已收录的条目一律丢弃），因此脏数据不会被带进音色列表。
+    """
+    path = synced_minimax_voices_path(workspace_root)
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return get_synced_minimax_voices()
+    if not isinstance(data, dict):
+        return get_synced_minimax_voices()
+    voices = data.get("voices")
+    if not isinstance(voices, list):
+        return get_synced_minimax_voices()
+    cleaned = [item for item in voices if isinstance(item, dict)]
+    return update_synced_minimax_voices(cleaned)
+
+
+def persist_synced_minimax_voices(
+    workspace_root: Path | str,
+    voices: list[dict[str, Any]],
+) -> Path:
+    """把同步结果原子写盘到工作区（Patch v4.64 收口）。
+
+    写入失败只记日志、不抛异常：同步本身已成功，磁盘只读或空间不足不该让
+    接口 500，最多是「重启后需要重新点一次同步」。
+    """
+    path = synced_minimax_voices_path(workspace_root)
+    try:
+        write_json_atomic(
+            path,
+            {"version": 1, "voices": [dict(item) for item in voices]},
+            newline=True,
+        )
+    except OSError as exc:
+        print(f"[server] 写入 MiniMax 同步音色缓存失败（忽略）：{exc}", file=sys.stderr)
+    return path
+
+
 def _iter_minimax_voice_sources() -> list[dict[str, Any]]:
     """静态目录 + 已同步动态音色的合并视图（静态条目在前且权威）。"""
     sources: list[dict[str, Any]] = [dict(item) for item in MINIMAX_VOICES]
@@ -2147,6 +2204,11 @@ def create_app(
         )
     workspace_root = resolved.workspace_root()
     workspace_root.mkdir(parents=True, exist_ok=True)
+
+    # Patch v4.64 收口：启动时恢复上一次成功同步的音色（克隆音色）结果。
+    # 脏文件 / 结构异常静默忽略；文件不存在则保持空缓存，避免跨测试污染。
+    clear_synced_minimax_voices()
+    load_synced_minimax_voices(workspace_root)
 
     job_runner = runner or JobRunner(
         resolved, client_factory=client_factory, tts_factory=tts_factory
