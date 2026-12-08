@@ -1,11 +1,11 @@
 # 全量补丁索引（PATCH_INDEX）
 
-> 本索引覆盖仓库根目录全部 **66 份**补丁规格书（即 66 个 `PATCH_v*.md`，不含本索引文件），按版本号升序列出。
+> 本索引覆盖仓库根目录全部 **67 份**补丁规格书（即 67 个 `PATCH_v*.md`，不含本索引文件），按版本号升序列出。
 > **代码提交**列给的是该补丁主体代码落地的 commit（多个提交以 `+` 连接）；
 > 早期版本若代码与文档同批提交，取文档入库提交。逐补丁的完整实现细节、验收断言与回滚边界见各自文档正文。
 >
-> 当前基线：`bdaebbb`（main，第一轮整理闭环）+ v4.59 结构重构 + v4.60 表现力增强 + v4.61~v4.63 音效库真实素材化与官方扩展包分发 + v4.64 MiniMax 普通话 58 音色补齐与账户克隆音色同步（`test_patch_v464_minimax_voices.py` 60 条）+ v4.65 Stage 4 旁白引导禁剧透（`test_patch_v465_no_spoiler_lead.py` 138 条）。全量回归口径见 [`AGENTS.md`](AGENTS.md)：
-> **1929 条** pytest 用例（94 个测试文件），其中 `slow` **42 条**。
+> 当前基线：`bdaebbb`（main，第一轮整理闭环）+ v4.59 结构重构 + v4.60 表现力增强 + v4.61~v4.63 音效库真实素材化与官方扩展包分发 + v4.64 MiniMax 普通话 58 音色补齐与账户克隆音色同步（`test_patch_v464_minimax_voices.py` 60 条）+ v4.65 Stage 4 旁白引导禁剧透（`test_patch_v465_no_spoiler_lead.py` 138 条）+ v4.66 Stage 4 旁白文风全面纠偏（`test_patch_v466_colloquial_narration.py` 109 条）。全量回归口径见 [`AGENTS.md`](AGENTS.md)：
+> **2038 条** pytest 用例（95 个测试文件），其中 `slow` **42 条**。
 
 | 版本 | 补丁文档 | 代码提交 | 核心能力 | 对应测试 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -77,6 +77,7 @@
 | **v4.63** | [PATCH_v4.63_SFX_PACK_DISTRIBUTION.md](PATCH_v4.63_SFX_PACK_DISTRIBUTION.md) | `git log --grep="PATCH v4.63"` | **官方扩展音包纳入版本分发**：44 条 ElevenLabs 扩充音效迁入 `assets/sfx/pack_elevenlabs/`（随仓库分发，`custom/` 与 `custom_sfx.json` 继续忽略）+ `pack_manifest.json`（`default_hidden` 随仓库生效、本机 `unhidden` 可压回）+ 素材查找三级链 `custom/ > sfx/ > pack/` + `source_type` 新增 `elevenlabs`（不再误报 `freesound_cc0`）+ `--dest pack` 与 `--dest builtin` 自动摘除过期 CC0 溯源 | `test_patch_v463_sfx_pack.py（23）` |
 | **v4.64** | [PATCH_v4.64_MINIMAX_VOICES.md](PATCH_v4.64_MINIMAX_VOICES.md) | `git log --grep="PATCH v4.64"` | **MiniMax 普通话 58 音色全量补齐 + 账户克隆音色动态同步**：真机 `POST /v1/get_voice` 核准 327 条系统音色、按「排除外语/粤语前缀 + 排除英文彩蛋」口径筛出 58 条普通话（原 28 条只收录一半，新增 30 条含 4 条童声 `age_group="child"`）+ 新增 `POST /api/tts/voices/sync` 与两个前端「同步账户/克隆音色」入口（`SeriesTtsPanel` / `ConfigDictView`，共用 `VoiceSyncButton`）+ `GET /api/tts/voices` 保持**零外网请求**（同步结果缓存 + 工作区落盘，见第九节）+ 未配置 Key / 网络异常一律 `degraded=True` 且保留静态目录绝不 500 + 修掉 `gender === 'male' ? '男' : '女'` 把 unknown 误显示成女；默认模型 `speech-2.8-hd` / 默认音色 `Chinese (Mandarin)_Radio_Host` / 既有 28 条 ID 一字不改；**收口（第九节）**：补 `base_resp.status_code` 校验（1004 鉴权 / 1002 限流 / 2049 GroupId 不再误报「暂无克隆音色」）+ 降级不再清空上次同步结果 + 同步结果原子落盘 `workspace_root/minimax_synced_voices.json` 并启动恢复 | `test_patch_v464_minimax_voices.py（60）/ test_patch_v34_minimax_tts.py（64，断言改为引用清单长度）` |
 | **v4.65** | [PATCH_v4.65_NO_SPOILER_LEAD.md](PATCH_v4.65_NO_SPOILER_LEAD.md) | `git log --grep="PATCH v4.65"` | **Stage 4 旁白引导句禁剧透（跨题材通用）**：三份全局 Prompt `story_draft.md` / `script_story_draft.md` / `script_narrate.md` 同步补齐【旁白引导禁剧透原则】（引导句只写「谁 + 画面可见动作/眼神/神态/语气 + 中性开口词」，禁止「道歉道 / 反驳他 / 拒绝道 / 质问说」这类**台词内容总结型**言说动词，并给出极简中性引导 / 动作神态 + 中性开口词 / 省略冗余引导三种推荐写法）+ `s4_memory_sync.py` 新增确定性兜底 `sanitize_spoiler_dialogue_leads()`（四条件全满足才触发：旁白 + 冒号收尾 + 命中约 90 词根黑名单 + 下一条确为角色引号台词；**介词对象短语拆分两步处理**，`少年低头向她认错道：` → `少年低头说道：` 不留病句；无主语退到 `开口道：`）+ 接入 `s4_scriptwriter.py` 主流程与补写分支（拆分→去重→话轮状态机→说话人继承→**本清洗**→顺位校验）；不动 `calibrate.md`（4B 铁律 1 禁改 `narration_text`）；无新增配置项、零回归 | `test_patch_v465_no_spoiler_lead.py（138）` |
+| **v4.66** | [PATCH_v4.66_COLLOQUIAL_NARRATION.md](PATCH_v4.66_COLLOQUIAL_NARRATION.md) | `git log --grep="PATCH v4.66"` | **Stage 4 旁白文风全面纠偏：所有题材都「说人话」（跨题材通用）**：先修正上游 Prompt 里**本身就在诱导缩写**的四处旧措辞——`script_story_draft.md` 的「读起来像小说梗概」改为「像真人面对面用口语讲故事（自然连贯，不要写成压缩梗概或电报短句）」、`story_draft.md` 铁律三澄清「收紧收的是重复剧情与无意义废话，不是砍句子的零件」、`script_narrate.md` 明确「10~45 字是宽裕上限参考，撞上限就拆两条 Beat，绝不砍虚词硬塞」、`styles/action_combat.md` 补充「短促是指动作切换干脆，不是压成四字名词块」；再在 `story_draft.md`【铁律二点五】/ `script_story_draft.md` / `script_narrate.md`【铁律一点五】三份全局 Prompt 立下【口语说人话】四条铁律（说人话 + 禁四字名词块与无谓语缩写开场 + 禁半文言电报式省略 + 与 v4.65 禁剧透协同），正反例全部跨题材通用（`黄昏巷弄。`→`黄昏时分，小巷子里……`；`只问一句:`→`开口问到:`），并补**短情绪句豁免**（`门忽然开了。`/`他愣住了。` 照常写）；`styles/drama_suspense.md` 另补「留白是慢，不是省」；传入层在 `s4_storyboard_scope.py` 的幕表与幕指令两处就地标注「地点仅作分幕定位参考，禁止直接照抄当解说句开头」——**这是「照抄 4~12 字 `location` 标签」的根因路径**（`scene_split.md:34` → `s3b_scenes.py:298` `第 N 幕 · {location}` → 幕表/幕指令 → Prompt）；`s4_memory_sync.py` 新增 `_is_telegraphic_fragment()`（文言过渡词整句 + 照抄地点标签，地点**由调用方传入绝不硬编码**，靠 40 个口语标记零误伤）/ `flag_telegraphic_fragments()`（只体检不改写）/ `sanitize_telegraphic_leads()`（仅对 6 条无主语电报引导整句锚定收敛，严格限定在已拆分引导 Beat 且后跟角色台词）；接入 `s4_scriptwriter.py` 主流程与补写分支（紧跟 v4.65 清洗之后），碎片只打 `WARNING` **不阻断**；字数预算核查确认 `compute_story_word_budget()` 单幕下限 600 字无压窄；无新增配置项、零回归 | `test_patch_v466_colloquial_narration.py（109）` |
 
 ---
 
@@ -92,7 +93,7 @@ cd backend && .venv/bin/python -m pytest tests/test_patch_v458_vision_identity_g
 
 4. **测试文件命名约定**：绝大多数补丁对应 `backend/tests/test_patch_v<版本号去点>_<主题>.py`；
    少数纯前端补丁（v4.33 / v4.34 / v4.35）没有后端用例，靠 `npx tsc --noEmit` + `npm run build` 把关。
-5. **纯结构重构补丁**（v4.59）不新增用例，它的验收就是「既有 1595 条一条不少、一条不改 import 全绿」；
+5. **纯结构重构补丁**（v4.59）不新增用例，它的验收就是「既有全部用例一条不少、一条不改 import 全绿」；
    该版文档第四节列出了为跟随代码搬迁而改动的 3 个前端源码文本断言。
 
 ## 相关文档

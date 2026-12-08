@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from core.character_unify import (
@@ -1343,6 +1343,211 @@ def sanitize_spoiler_dialogue_leads(
         result.append(beat)
     return result
 
+
+#: 文言过渡 / 省略词：出现在句首或句尾即认为是电报式缩写，属高置信特征。
+_TELEGRAPH_CLASSICAL_CUES: tuple[str, ...] = (
+    "片刻后",
+    "良久",
+    "旋即",
+    "言罢",
+    "须臾",
+    "俄顷",
+    "见状遂行",
+    "遂行",
+    "俄而",
+)
+
+#: 口语标记：出现任意一个就说明这句有主谓 / 口语结构，立即放过。
+#:
+#: 表里每个字都必须是「名词块里几乎不会出现」的虚词或常用动词，
+#: 否则会把 ``她没说话。`` ``他愣住了。`` 这类正常短句误判成电报。
+_TELEGRAPH_VERBAL_MARKERS: tuple[str, ...] = (
+    "了",
+    "着",
+    "过",
+    "的",
+    "地",
+    "得",
+    "是",
+    "在",
+    "把",
+    "被",
+    "让",
+    "给",
+    "就",
+    "都",
+    "很",
+    "又",
+    "还",
+    "也",
+    "不",
+    "没",
+    "忽然",
+    "突然",
+    "一下",
+    "这",
+    "那",
+    "他",
+    "她",
+    "它",
+    "我",
+    "你",
+    "谁",
+    "来",
+    "去",
+    "走",
+    "说",
+    "看",
+    "想",
+    "要",
+    "会",
+    "能",
+)
+
+#: 句末标点：比对地点标签前先剥掉。
+_TELEGRAPH_SENTENCE_ENDS = "。！？；，…、"
+
+#: 无主语的「只问一句：」式引导。**只在旁白引导句上**兜底收敛。
+_TELEGRAPH_FRAGMENT_LEAD_RE = re.compile(
+    r"^(只问一句|只问两句|只说一句|只答一句|只回一句|仅答二字)[：:]$"
+)
+
+#: 这类电子引导收敛后补的开口词（表里没有的用语统一退到兜底）。
+_TELEGRAPH_LEAD_OPENINGS: dict[str, str] = {
+    "只问一句": "开口问道",
+    "只问两句": "开口问道",
+    "只说一句": "开口说道",
+    "只答一句": "开口答道",
+    "只回一句": "开口回道",
+    "仅答二字": "开口答道",
+}
+
+#: 表里没有的电报引导，统一补这个能独立成句的中性开头。
+_TELEGRAPH_LEAD_FALLBACK = "开口道"
+
+#: 纯中文地点标签的字数范围（``scene_split.md`` 定义 ``location`` 为 4~12 字，
+#: 这里放宽下限到 2，兼容「天台」「病房」这类短标签）。
+_LOCATION_LABEL_MIN_CHARS = 2
+_LOCATION_LABEL_MAX_CHARS = 12
+
+#: 「时间前缀 + 地点标签」里允许的时间前缀最大字数。
+_TELEGRAPH_LOCATION_PREFIX_MAX_CHARS = 4
+
+#: 纯中文判定：地点标签必须是整串汉字。
+_HAN_TEXT_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+
+
+def _is_telegraphic_fragment(
+    narration_text: str, locations: Iterable[str] = ()
+) -> bool:
+    """这句旁白是不是「照抄地点标签 / 文言电报」的碎片。
+
+    Patch v4.66：提示词层已禁止，这里是**不修改任何 Beat** 的体检判定，
+    只用于告警日志。判定刻意收紧，宁可放过也不误伤：
+
+    1. **文言过渡词**：整句就是 ``片刻后。`` ``良久。`` 这类（高置信）；
+    2. **照抄分幕地点标签**：整句 = 若干个时间前缀字 + 某个真实
+       ``location``（``黄昏巷弄。`` / ``深夜医院。``），且前缀里没有任何
+       口语标记。地点列表由调用方从当前分幕表传入，**不写死任何作品地名**。
+
+    正常的短情绪句 ``门忽然开了。`` / ``他愣住了。`` / ``她没说话。``
+    要么含口语标记、要么不是地点标签，一律不命中。
+    """
+    text = narration_text.strip()
+    if not text:
+        return False
+    body = text.rstrip(_TELEGRAPH_SENTENCE_ENDS)
+    if not body:
+        return False
+
+    # 1) 文言过渡词：整句（剥标点后）就是这个词本身。
+    if body in _TELEGRAPH_CLASSICAL_CUES:
+        return True
+
+    # 2) 照抄地点标签。要求点列表里有真实地点，绝不凭空猜地名。
+    if any(marker in body for marker in _TELEGRAPH_VERBAL_MARKERS):
+        return False
+    for raw_location in locations:
+        label = raw_location.strip()
+        if not label or not _HAN_TEXT_RE.match(label):
+            continue
+        if not (_LOCATION_LABEL_MIN_CHARS <= len(label) <= _LOCATION_LABEL_MAX_CHARS):
+            continue
+        if body == label:
+            return True
+        if not body.endswith(label):
+            continue
+        prefix = body[: -len(label)]
+        if len(prefix) <= _TELEGRAPH_LOCATION_PREFIX_MAX_CHARS:
+            return True
+    return False
+
+
+def flag_telegraphic_fragments(
+    beats: Sequence[dict[str, Any]],
+    *,
+    locations: Iterable[str] = (),
+) -> list[tuple[int, str]]:
+    """挑出「口语电报碎片」用于告警，**不修改任何 Beat**。
+
+    Patch v4.66：提示词层的口语化铁律是概率性约束，模型偶尔仍会写
+    ``黄昏巷弄。`` 这种照抄地点标签的碎片。这里只做**不阻断主流程**的
+    体检，返回 ``(index, narration_text)``，由调用方决定怎么记日志——
+    不在这里收敛，因为地名 / 时间的正确口语化写法必须由模型重写，
+    确定性替换只会产出机械句式。
+
+    :param beats: 已完成拆分与清洗的 Beat 序列。
+    :param locations: 当前分幕的 ``location`` 列表（判定「照抄标签」用）。
+    :return: 命中碎片的下标与原文（按顺序）。
+    """
+    labels = [str(item) for item in locations if str(item or "").strip()]
+    hits: list[tuple[int, str]] = []
+    for index, raw in enumerate(beats):
+        if not isinstance(raw, dict):
+            continue
+        narration = coerce_str(raw.get("narration_text"))
+        if narration and _is_telegraphic_fragment(narration, labels):
+            hits.append((index, narration))
+    return hits
+
+
+def sanitize_telegraphic_leads(
+    beats: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """把「只问一句：」「仅答二字：」这类无主语电报引导收敛成口语开头。
+
+    Patch v4.66：这类写法有两个毛病——**没有主语**（不知道是谁在问），
+    而且**提前数出台词的内容量**（「只问一句」等于剧透"下一句很短"）。
+    提示词层已经禁止，这里是确定性兜底。触发条件比
+    :func:`sanitize_spoiler_dialogue_leads` **更严**，只在能 100% 确定
+    「这是一句引导、且后面紧跟角色台词」时才动：
+
+    1. 本 Beat 的 ``speaker_role`` 属于旁白；
+    2. ``narration_text`` **整句**就是黑名单里的电报引导（整句匹配，非子串）；
+    3. 紧接着的下一条 Beat 是角色引号台词。
+
+    只改 ``narration_text``，其余字段原样带过。返回新列表（Beat 浅拷贝）。
+    """
+    if not beats:
+        return []
+    result: list[dict[str, Any]] = []
+    for index, raw in enumerate(beats):
+        if not isinstance(raw, dict):
+            continue
+        beat = dict(raw)
+        narration = coerce_str(beat.get("narration_text")).strip()
+        role = coerce_str(beat.get("speaker_role")).strip().lower()
+        match = _TELEGRAPH_FRAGMENT_LEAD_RE.match(narration)
+        if (
+            match
+            and role in _NARRATOR_ROLES
+            and index + 1 < len(beats)
+            and _is_character_dialogue_beat(beats[index + 1])
+        ):
+            opening = _TELEGRAPH_LEAD_OPENINGS.get(match.group(1), _TELEGRAPH_LEAD_FALLBACK)
+            beat["narration_text"] = f"{opening}："
+        result.append(beat)
+    return result
 
 
 def split_mixed_quote_beats(

@@ -128,6 +128,11 @@ def _storyboard_constraints_block(
     lines = [
         f"【分幕约束】本话已切分为 {len(active_scenes)} 个镜头组，"
         "章节数量与顺序必须与下表严格一一对应（第 i 章 = 第 i 幕）：",
+        # Patch v4.66：幕标题形如「第 1 幕 · 病房」，location 是 4~12 字的地点标签。
+        # 模型会把它当成现成的「时间 + 地点」开场照抄，写出「黄昏巷弄。」这类
+        # 无谓语的电报句，所以必须显式声明它只是定位参考。
+        "（下列幕标题里的地点只是**分幕定位参考**，禁止直接照抄当解说句开头；"
+        "时间、地点要按口语说完整，例如「都已经到了深夜，医院的走廊里……」）",
     ]
     for index, scene in enumerate(active_scenes, start=1):
         panel_ids = list(scene.panel_ids or [])
@@ -158,6 +163,13 @@ def _scene_directives_block(scene: StoryboardScene | None) -> str:
     if scene is None:
         return "（本幕没有额外约束，按故事节奏自行拆拍）"
     lines = [f"本幕标题：{scene.title or '未命名幕'}"]
+    # Patch v4.66：幕标题带地点标签（「第 1 幕 · 病房」）。模型很容易把它当作
+    # 现成的开场白照抄，产出「深夜医院。」这种无谓语的电报句；这里贴在中性位置上
+    # 声明它只作定位参考。（地点本身仍在 title 里，不改 title 的生成口径。）
+    lines.append(
+        "（幕标题只作分幕地点参考，禁止直接照抄当解说句；"
+        "时间、地点要按口语说完整，例如「都已经到了深夜，医院的走廊里……」）"
+    )
     if scene.user_note:
         lines.append(f"必讲要点：{scene.user_note}")
     if scene.locked_quotes:

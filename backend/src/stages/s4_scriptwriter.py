@@ -140,6 +140,8 @@ from stages.s4_parts.s4_memory_sync import (
     _is_spoken_quote_segment,
     split_mixed_quote_beats,
     sanitize_spoiler_dialogue_leads,
+    sanitize_telegraphic_leads,
+    flag_telegraphic_fragments,
 )  # noqa: F401
 
 from stages.s4_parts.s4_pacing import (
@@ -293,6 +295,8 @@ _FACADE_EXPORTS = (
     _is_spoken_quote_segment,
     split_mixed_quote_beats,
     sanitize_spoiler_dialogue_leads,
+    sanitize_telegraphic_leads,
+    flag_telegraphic_fragments,
     PACE_LEAD_IN_MAX_MS,
     PACE_SCENE_END_MS,
     PACE_TURN_MS,
@@ -1703,6 +1707,62 @@ def _slice_chapter_prose(
     return chapter.model_copy(update={"story_prose": sliced})
 
 
+def _scene_location_labels(scenes: Sequence[StoryboardScene] | None) -> list[str]:
+    """收集当前分幕的真实地点标签，供 Patch v4.66 的口语碎片体检使用。
+
+    地点来自编导在分幕里填的 ``location``，以及幕标题 ``第 1 幕 · 病房``
+    里 ``·`` 之后的部分。**不写死任何作品地名**——没有地点就返回空列表，
+    体检函数会自然不命中「照抄标签」这一条。
+    """
+    labels: list[str] = []
+    for scene in scenes or ():
+        location = coerce_str(getattr(scene, "location", ""))
+        if location.strip():
+            labels.append(location.strip())
+        title = coerce_str(getattr(scene, "title", ""))
+        for separator in ("·", "・", "丨", "|"):
+            if separator in title:
+                tail = title.split(separator, 1)[1].strip()
+                if tail:
+                    labels.append(tail)
+                break
+    return labels
+
+
+def _warn_telegraphic_fragments(
+    beats: Sequence[dict[str, Any]],
+    scenes: Sequence[StoryboardScene] | None,
+    attempt: int | None,
+) -> list[tuple[int, str]]:
+    """Patch v4.66：体检「口语电报碎片」，只报警不改写。
+
+    提示词层已经立下口语铁律（时间 / 地点必须说完整，禁止照抄 4~12 字
+    ``location`` 标签，禁止半文言过渡词）。这里做一道**不阻断主流程**的
+    体检：命中就把原文打进 ``WARNING`` 日志，方便在线上快速定位
+    提示词是否又滑回电报文风——但绝不在这里做确定性改写，因为把
+    ``黄昏巷弄。`` 换成什么完整句子必须由模型决定，硬拼只会产出
+    机械句式（也违背「不写死作品词表」的约束）。
+
+    :param beats: 已完成拆分 / 清洗的 Beat 序列。
+    :param scenes: 当前分幕（取 ``location`` / 幕标题尾段作为地点参考）。
+    :param attempt: 第几轮校验（日志用；补写分支传 ``None``）。
+    :return: 命中的 ``(index, narration_text)`` 列表（便于测试与统计）。
+    """
+    labels = _scene_location_labels(scenes)
+    hits = flag_telegraphic_fragments(beats, locations=labels)
+    if not hits:
+        return hits
+    round_text = "补写" if attempt is None else f"第 {attempt + 1} 轮"
+    logger.warning(
+        "[stage4][v4.66] %s检出 %d 条口语电报碎片（地点标签照抄 / 文言过渡词），"
+        "提示词需继续纠偏：%s",
+        round_text,
+        len(hits),
+        "；".join(f"#{index + 1} {text}" for index, text in hits),
+    )
+    return hits
+
+
 def _strip_pinyin_from_beats(beats: Sequence[dict]) -> None:
     """兜底：从 ``tts_text`` 里剥掉拼音。
 
@@ -2276,6 +2336,12 @@ async def write_episode_script(
         # 「后面紧跟的是不是角色台词」；也必须放在顺位校验**之前**，让校验看到
         # 最终文本。清洗只改 narration_text，不碰 speaker_role / tts_text。
         merged_beats = sanitize_spoiler_dialogue_leads(merged_beats)
+        # Patch v4.66：把「只问一句：」「仅答二字：」这类无主语电报引导收敛成
+        # 口语开头。判定极窄——必须是整句引导 + 后面紧跟角色台词，不动正常句子。
+        merged_beats = sanitize_telegraphic_leads(merged_beats)
+        _warn_telegraphic_fragments(
+            merged_beats, active_scenes if scene_mode else None, attempt
+        )
         for index, beat in enumerate(merged_beats, start=1):
             beat["beat_id"] = f"b{index}"
 
@@ -2439,6 +2505,11 @@ async def write_episode_script(
             merged_beats = apply_dialogue_speaker_inheritance(merged_beats)
             # Patch v4.65：补写分支同样清掉剧透型旁白引导（与主流程一致）。
             merged_beats = sanitize_spoiler_dialogue_leads(merged_beats)
+            # Patch v4.66：补写分支同样收敛电报引导（与主流程一致）。
+            merged_beats = sanitize_telegraphic_leads(merged_beats)
+            _warn_telegraphic_fragments(
+                merged_beats, active_scenes if scene_mode else None, None
+            )
             # Patch v4.39：补写是「整幕重讲」，补进来的句子必须回到本幕的
             # 位置上，否则会挂在别的幕的句子中间（画面是对的、位置是错的）。
             merged_beats = _renumber_beats(
