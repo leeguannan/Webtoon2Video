@@ -9,6 +9,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 
 from typing import Any, Iterator, Literal
+
+from core.publish_copy import export_publish_copy_text, load_publish_copy
 from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
     EpisodeRenderOptions,
     EpisodeResetRequest,
@@ -21,6 +23,7 @@ from web.server import (  # noqa: F401  门面：复用 server.py 的模块级�
     MemoryGateError,
     Path,
     Query,
+    Response,
     RUN_MODES,
     RerunRequest,
     STAGE_IDS,
@@ -367,8 +370,24 @@ async def export_episode(
         path = episode_dir / "04_script" / "script_readable.md"
         filename = path.name
         media_type = "text/markdown; charset=utf-8"
+    elif format == "publish":
+        # Patch v4.67：发布文案是动态拼装的（标题 + 简介 + #标签），不落第二份文件，
+        # 直接按保存的那份 publish_copy.json 导出纯文本。
+        publish_copy = load_publish_copy(episode_dir)
+        if publish_copy is None:
+            raise HTTPException(status_code=404, detail="尚未生成发布文案")
+        filename = f"publish_copy_{episode_id}.txt"
+        return Response(
+            content=export_publish_copy_text(publish_copy),
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"'
+            },
+        )
     else:
-        raise HTTPException(status_code=400, detail="format 只支持 mp4 / ass / script")
+        raise HTTPException(
+            status_code=400, detail="format 只支持 mp4 / ass / script / publish"
+        )
     if not path.is_file():
         raise HTTPException(status_code=404, detail=f"文件尚未生成：{path.name}")
     return FileResponse(

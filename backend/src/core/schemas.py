@@ -602,6 +602,31 @@ class RenderTimeline(BaseModel):
     subtitle_ass_path: str | None = None
 
 
+class EpisodePublishCopy(BaseModel):
+    """Patch v4.67：单话「AI 发布文案」（标题 / 介绍文案 / 发布标签）。
+
+    这是**发布阶段**的交付物，**不参与渲染链路**：Stage 4~7 的任何产物都不依赖它。
+    缺档 / 坏档一律安全降级为 ``None``，绝不阻断话次列表与详情读取。
+
+    字段：
+
+    * ``title`` —— 概括本话核心冲突 / 转折 / 看点的发布标题（12~26 字）；
+    * ``summary`` —— 含开头钩子与结尾关注钩子的介绍文案（60~140 字）；
+    * ``tags`` —— 发布标签（纯词条、不含前导 ``#``），**严格不少于 4 个**；
+    * ``generated_at`` —— 生成时间（ISO 8601 字符串）；
+    * ``model`` —— 生成时实际使用的模型名；
+    * ``edited_by_user`` —— 人工在前端编辑并保存后置 ``True``；
+      重跑 Stage 4 触发的自动生成遇到它就跳过，**绝不覆盖人工稿**。
+    """
+
+    title: str = ""
+    summary: str = ""
+    tags: list[str] = Field(default_factory=list)
+    generated_at: str = ""
+    model: str = ""
+    edited_by_user: bool = False
+
+
 def save_model(model: BaseModel, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(model.model_dump_json(indent=2), encoding="utf-8")

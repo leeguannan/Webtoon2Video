@@ -1346,7 +1346,7 @@ export default function App() {
 
   const handleExportEpisode = async (
     episodeId: string,
-    format: 'mp4' | 'ass' | 'script',
+    format: 'mp4' | 'ass' | 'script' | 'publish',
     quality?: RenderQuality | 'auto'
   ) => {
     const fallback =
@@ -1354,6 +1354,8 @@ export default function App() {
         ? `${episodeId}.mp4`
         : format === 'ass'
         ? `${episodeId}.ass`
+        : format === 'publish'
+        ? `publish_copy_${episodeId}.txt`
         : `${episodeId}_script.md`;
     // Patch v4.52：quality 决定下载正式版还是审片草稿版（auto = 后端挑最新一版）。
     const qualityParam = quality ?? 'auto';
@@ -2090,6 +2092,7 @@ export default function App() {
               onRegenerateBeatTts={handleRegenerateBeatTts}
               sfxLibraryItems={sfxLibrary?.items ?? []}
               onMemoryCommitted={() => void refreshSeries(activeSeries.series_id)}
+              onPublishCopyCommitted={() => void refreshSeries(activeSeries.series_id)}
               onNavigateEpisode={setActiveEpisodeId}
             />
           )}

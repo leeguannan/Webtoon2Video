@@ -14,6 +14,7 @@ import type {
   EpisodeMemoryDraft,
   EpisodeMemoryDraftResponse,
   EpisodeMemoryDraftUpdate,
+  EpisodePublishCopy,
   MemoryAuditReport,
   MemoryConfirmPayload,
   ScriptBeat,
@@ -423,4 +424,49 @@ export async function confirmEpisodeMemory(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+/** Patch v4.67：单话「AI 发布文案」的接口响应（三个端点共用同一形状）。 */
+export interface EpisodePublishCopyResponse {
+  episode_id: string;
+  /** 尚未生成过时为 null。 */
+  publish_copy: EpisodePublishCopy | null;
+}
+
+/** 读取单话已保存的发布文案（没生成过时 publish_copy 为 null）。 */
+export async function fetchEpisodePublishCopy(
+  episodeId: string,
+): Promise<EpisodePublishCopyResponse> {
+  return request<EpisodePublishCopyResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/publish-copy`,
+  );
+}
+
+/**
+ * 触发 AI 生成发布文案。
+ *
+ * 缺 Stage 4 剧本时后端返回 400，上游模型不可用返回 503，模型调用失败返回 502，
+ * 错误文案都在响应体 ``detail`` 里（由 ``request`` 统一抛出为 Error.message）。
+ */
+export async function generateEpisodePublishCopy(
+  episodeId: string,
+): Promise<EpisodePublishCopyResponse> {
+  return request<EpisodePublishCopyResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/publish-copy/generate`,
+    { method: 'POST' },
+  );
+}
+
+/** 保存人工编辑后的发布文案；标签清洗后不足 4 个时后端返回 400。 */
+export async function saveEpisodePublishCopy(
+  episodeId: string,
+  payload: { title: string; summary: string; tags: string[] },
+): Promise<EpisodePublishCopyResponse> {
+  return request<EpisodePublishCopyResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/publish-copy`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  );
 }

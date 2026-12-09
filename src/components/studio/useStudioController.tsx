@@ -174,7 +174,7 @@ export interface EpisodeStudioViewProps {
    */
   onExportEpisode: (
     episodeId: string,
-    format: 'mp4' | 'ass' | 'script',
+    format: 'mp4' | 'ass' | 'script' | 'publish',
     quality?: RenderQuality | 'auto'
   ) => void;
   /** Patch v4.11：一键清理过程文件（只留成片），返回是否成功。 */
@@ -188,6 +188,8 @@ export interface EpisodeStudioViewProps {
   ) => Promise<BeatRegenerateTTSResponse | null>;
   /** Patch v4.57：记忆确认入库 / 重新归纳后刷新系列与话次数据。 */
   onMemoryCommitted?: () => void;
+  /** Patch v4.67：发布文案生成 / 保存后刷新系列与话次数据。 */
+  onPublishCopyCommitted?: () => void;
   /** Patch v4.57：确认卡「下一话」快捷跳转。 */
   onNavigateEpisode?: (episodeId: string) => void;
 }
@@ -221,6 +223,7 @@ export function useStudioController(props: EpisodeStudioViewProps) {
     onCleanupIntermediates,
     onRegenerateBeatTts,
     onMemoryCommitted,
+    onPublishCopyCommitted,
     onNavigateEpisode,
   } = props;
 
@@ -4336,6 +4339,7 @@ export function useStudioController(props: EpisodeStudioViewProps) {
     onCleanupIntermediates,
     onRegenerateBeatTts,
     onMemoryCommitted,
+    onPublishCopyCommitted,
     onNavigateEpisode,
     pipelineForceOpen,
     regenerateEnabled,

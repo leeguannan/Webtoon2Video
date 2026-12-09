@@ -34,6 +34,7 @@ from core.manifest import (
     infer_stage_status,
 )
 from core.memory_draft import resolve_episode_memory_status
+from core.publish_copy import load_publish_copy
 from core.schemas import (
     CharacterProfile,
     NarrationScript,
@@ -239,6 +240,8 @@ class WorkspaceView:
                 if item["status"] == "done":
                     current_stage = item["id"]
         logs = list(state.logs) if state else []
+        # Patch v4.67：发布文案读档容错（缺档 / 坏档 = None，不抛异常）。
+        publish_copy = load_publish_copy(episode_dir)
 
         return {
             "episode_no": episode_no,
@@ -271,6 +274,11 @@ class WorkspaceView:
             ),
             "blocked_by_episode_no": (
                 getattr(state, "blocked_by_episode_no", None) if state else None
+            ),
+            # Patch v4.67：单话「AI 发布文案」（发布标题 / 介绍文案 / 发布标签）。
+            # 缺档或坏档一律 None —— 绝不阻断话次列表与详情读取。
+            "publish_copy": (
+                publish_copy.model_dump() if publish_copy is not None else None
             ),
             "logs": logs,
         }

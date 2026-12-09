@@ -185,6 +185,7 @@ from web.schemas import (
     PanelDialoguePatch as PanelDialoguePatch,
     PanelFlagRequest as PanelFlagRequest,
     PronunciationRulesRequest as PronunciationRulesRequest,
+    PublishCopyUpdateRequest as PublishCopyUpdateRequest,
     RerunRequest as RerunRequest,
     ScriptUpdateRequest as ScriptUpdateRequest,
     SeriesCreateRequest as SeriesCreateRequest,
@@ -222,6 +223,7 @@ __all__ = [
     "Iterator",
     "JobError",
     "MemoryGateError",
+    "PublishCopyUpdateRequest",
     "Query",
     "Response",
     "SFX_CUSTOM_KEY_RE",
@@ -2370,6 +2372,7 @@ def create_app(
     app.state.reload_config = _reload_config
     from web.routes import jobs_export as _routes_jobs_export
     from web.routes import memory as _routes_memory
+    from web.routes import publish as _routes_publish
     from web.routes import script as _routes_script
     from web.routes import series as _routes_series
     from web.routes import storyboard as _routes_storyboard
@@ -2382,6 +2385,8 @@ def create_app(
         _routes_tts_media,
         _routes_memory,
         _routes_jobs_export,
+        # Patch v4.67：单话「AI 发布文案」读写路由（GET / POST generate / PUT）。
+        _routes_publish,
     ):
         app.include_router(_route_module.router)
 

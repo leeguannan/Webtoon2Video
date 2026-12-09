@@ -10,6 +10,7 @@ import type {
   CharacterProfile,
   EpisodeDigest,
   EpisodeItem,
+  EpisodePublishCopy,
   EpisodeRenderStatus,
   PlotThread,
   VoiceOption,
@@ -136,6 +137,8 @@ export type RawEpisode = {
   memory_status?: EpisodeItem['memory_status'];
   memory_audit_summary?: EpisodeItem['memory_audit_summary'];
   blocked_by_episode_no?: number | null;
+  /** Patch v4.67：单话「AI 发布文案」（尚未生成过时为 null）。 */
+  publish_copy?: EpisodePublishCopy | null;
 };
 
 export type RawSeries = {
@@ -287,6 +290,33 @@ export function seriesIdOf(episodeId: string): string {
   return idx > 0 ? episodeId.slice(0, idx) : episodeId;
 }
 
+/**
+ * Patch v4.67：后端话次里的 ``publish_copy`` 安全归一。
+ *
+ * 缺档（null / undefined）、坏形状（不是对象、字段类型不对）一律降级成
+ * ``null`` 或字段默认值，**绝不抛异常**——发布文案只是发布阶段的附加产物，
+ * 不该因为它坏了就把整张话次列表拖垮。
+ */
+export function toPublishCopy(raw: unknown): EpisodePublishCopy | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const data = raw as Partial<EpisodePublishCopy>;
+  const title = typeof data.title === 'string' ? data.title : '';
+  const summary = typeof data.summary === 'string' ? data.summary : '';
+  const tags = Array.isArray(data.tags)
+    ? data.tags.filter((item): item is string => typeof item === 'string')
+    : [];
+  // 三项内容全空 = 这一话其实还没有文案，按「未生成」处理。
+  if (!title && !summary && tags.length === 0) return null;
+  return {
+    title,
+    summary,
+    tags,
+    generated_at: typeof data.generated_at === 'string' ? data.generated_at : '',
+    model: typeof data.model === 'string' ? data.model : '',
+    edited_by_user: data.edited_by_user === true,
+  };
+}
+
 export function toSeriesItem(raw: RawSeries, prev?: SeriesItem): SeriesItem {
   const prevEpisodes = prev?.episodes ?? [];
   const episodes: EpisodeItem[] = (raw.episodes ?? []).map((item) => {
@@ -314,6 +344,8 @@ export function toSeriesItem(raw: RawSeries, prev?: SeriesItem): SeriesItem {
       memory_status: item.memory_status,
       memory_audit_summary: item.memory_audit_summary,
       blocked_by_episode_no: item.blocked_by_episode_no,
+      // Patch v4.67：发布文案缺档 / 坏档一律降级为 null，绝不抛异常。
+      publish_copy: toPublishCopy(item.publish_copy),
     };
     const old = prevEpisodes.find((ep) => ep.episode_id === next.episode_id);
     if (!old) return next;

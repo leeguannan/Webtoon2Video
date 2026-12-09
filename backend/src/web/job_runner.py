@@ -32,6 +32,14 @@ from core.config import (
 from core.manifest import STAGE_DIR_NAMES, ManifestManager
 from core.memory import StoryBibleManager
 from core.memory_draft import resolve_episode_memory_status
+from core.publish_copy import (
+    PublishCopyError,
+    build_episode_script_context,
+    build_series_context,
+    generate_publish_copy,
+    load_publish_copy,
+    save_publish_copy,
+)
 from core.schemas import NarrationScript, VisionWindowOutput, load_model, save_model
 from core.style_profiles import resolve_series_style_profile
 from stages import (
@@ -1029,6 +1037,22 @@ class JobRunner:
                     "保留 S4 原始剧本",
                     file=sys.stderr,
                 )
+            # Patch v4.67：S4 出稿后顺手生成一次「AI 发布文案」（标题 / 简介 / 标签）。
+            # 生成失败**只告警**，绝不把 S4 任务带崩；人工编辑过的稿子不会被覆盖。
+            try:
+                await _auto_generate_publish_copy(
+                    config=self.config,
+                    series_dir=series_dir,
+                    episode=episode,
+                    llm_client=llm_client,
+                    series_title=series_title,
+                )
+            except Exception as exc:  # noqa: BLE001 - 发布文案异常不阻塞 S4
+                print(
+                    f"[job_runner] 告警：AI 发布文案未能自动生成"
+                    f"（{type(exc).__name__}: {exc}）",
+                    file=sys.stderr,
+                )
 
         await self.gate(state.series_id).run(episode.episode_no, _run)
 
@@ -1220,3 +1244,45 @@ def _default_llm(config: AppConfig) -> Any:
     from providers.llm_bailian import BailianClient
 
     return BailianClient(config=config)
+
+
+async def _auto_generate_publish_copy(
+    *,
+    config: Any,
+    series_dir: Path,
+    episode: Any,
+    llm_client: Any,
+    series_title: str,
+) -> None:
+    """S4 出稿后 best-effort 生成一次「AI 发布文案」（Patch v4.67）。
+
+    规则：
+
+    * 已有人工编辑稿（``edited_by_user=True``）**绝不覆盖**；
+    * 没配文案模型 / 本话还没有 Stage 4 剧本 → 直接跳过（不浪费调用）；
+    * 模型输出不合法 → 抛 :class:`PublishCopyError`，由调用方兜底记日志，
+      **绝不让发布文案把 Stage 4 任务带崩**。
+    """
+    episode_dir = series_dir / "episodes" / f"ep_{episode.episode_no:03d}"
+    existing = load_publish_copy(episode_dir)
+    if existing is not None and existing.edited_by_user:
+        return
+    models = getattr(config, "models", None)
+    model = str(getattr(models, "script", "") or "").strip()
+    if not model:
+        model = str(getattr(models, "story_model", "") or "").strip()
+    if not model:
+        return
+    try:
+        episode_script = build_episode_script_context(episode_dir)
+    except PublishCopyError:
+        return
+    publish_copy = await generate_publish_copy(
+        llm_client,
+        model=model,
+        series_title=series_title,
+        episode_no=int(episode.episode_no),
+        series_context=build_series_context(series_dir, series_title=series_title),
+        episode_script=episode_script,
+    )
+    save_publish_copy(episode_dir, publish_copy)

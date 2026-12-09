@@ -606,6 +606,37 @@ export interface EpisodeRenderStatus {
   } | null;
 }
 
+/**
+ * Patch v4.67：单话「AI 发布文案」（发布标题 / 介绍文案 / 发布标签）。
+ *
+ * 这是**发布阶段**的交付物，**不参与渲染链路**：Stage 4~7 的任何产物都不依赖它。
+ * 缺档 / 坏档一律安全降级为 ``null``，绝不阻断话次列表与详情读取。
+ *
+ * 字段：
+ *
+ * * ``title`` —— 发布标题（12~26 字）；
+ * * ``summary`` —— 含开头钩子与结尾关注钩子的介绍文案；
+ * * ``tags`` —— 发布标签（纯词条、不含前导 ``#``），**严格不少于 4 个**；
+ * * ``generated_at`` —— 生成时间（ISO 8601 字符串）；
+ * * ``model`` —— 生成时实际使用的模型名；
+ * * ``edited_by_user`` —— 人工在前端编辑并保存后置 ``True``；
+ *   后端自动生成遇到它就跳过，**绝不覆盖人工稿**。
+ */
+export interface EpisodePublishCopy {
+  /** 发布标题。 */
+  title: string;
+  /** 介绍文案（含开头钩子 + 结尾关注钩子）。 */
+  summary: string;
+  /** 发布标签：纯词条、不含前导 ``#``。 */
+  tags: string[];
+  /** 生成时间（ISO 8601 字符串）。 */
+  generated_at: string;
+  /** 生成时使用的模型名。 */
+  model: string;
+  /** 人工保存过 = true；后端自动生成不会覆盖人工稿。 */
+  edited_by_user: boolean;
+}
+
 export interface EpisodeItem {
   episode_no: number;
   episode_id: string;
@@ -637,6 +668,8 @@ export interface EpisodeItem {
   memory_audit_summary?: MemoryAuditSummary | null;
   /** Patch v4.57：被记忆闸门拦截时的阻断话次（否则为 null）。 */
   blocked_by_episode_no?: number | null;
+  /** Patch v4.67：单话「AI 发布文案」（尚未生成过时为 null）。 */
+  publish_copy: EpisodePublishCopy | null;
 }
 
 /**

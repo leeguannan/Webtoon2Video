@@ -351,6 +351,7 @@ const EpisodeStudioViewImpl: React.FC<EpisodeStudioViewProps> = (props) => {
       isVideoReady: s.isVideoReady,
       localOutputPath: s.localOutputPath,
       onExportEpisode: s.onExportEpisode,
+      onPublishCopyCommitted: s.onPublishCopyCommitted,
       onRerunFromStage: s.onRerunFromStage,
       playableQuality: s.playableQuality,
       previewMode: s.previewMode,
@@ -365,7 +366,7 @@ const EpisodeStudioViewImpl: React.FC<EpisodeStudioViewProps> = (props) => {
       videoCacheKey: s.videoCacheKey,
       videoTimeMs: s.videoTimeMs,
     }),
-    [s.activeSubtitle, s.activeTab, s.currentVideoSegment, s.draftBeats, s.episode, s.getMotionStyle, s.handleStageRerunClick, s.hasDraftVideo, s.hasFinalVideo, s.isDraftStage, s.isPlayingVideo, s.isVideoReady, s.localOutputPath, s.onExportEpisode, s.onRerunFromStage, s.playableQuality, s.previewMode, s.previewModeTouchedRef, s.rerunningStage, s.resolveDraftOutStart, s.rules, s.setIsPlayingVideo, s.setPreviewMode, s.setVideoTimeMs, s.totalSimDurationMs, s.videoCacheKey, s.videoTimeMs, s.stageProgressRatio],
+    [s.activeSubtitle, s.activeTab, s.currentVideoSegment, s.draftBeats, s.episode, s.getMotionStyle, s.handleStageRerunClick, s.hasDraftVideo, s.hasFinalVideo, s.isDraftStage, s.isPlayingVideo, s.isVideoReady, s.localOutputPath, s.onExportEpisode, s.onPublishCopyCommitted, s.onRerunFromStage, s.playableQuality, s.previewMode, s.previewModeTouchedRef, s.rerunningStage, s.resolveDraftOutStart, s.rules, s.setIsPlayingVideo, s.setPreviewMode, s.setVideoTimeMs, s.totalSimDurationMs, s.videoCacheKey, s.videoTimeMs, s.stageProgressRatio],
   );
 
   const characterSyncModalProps = useMemo(

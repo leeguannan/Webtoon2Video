@@ -87,6 +87,7 @@ import {
 } from '../VoicePicker';
 import { StoryboardEditor } from '../StoryboardEditor';
 import { TtsTagPicker } from '../TtsTagPicker';
+import { PublishCopyPanel } from './PublishCopyPanel';
 import BgmLibraryDrawer from '../BgmLibraryDrawer';
 import { MemoryConfirmCard } from '../MemoryConfirmCard';
 
@@ -108,6 +109,7 @@ export type PreviewTabProps = Pick<
   | 'isVideoReady'
   | 'localOutputPath'
   | 'onExportEpisode'
+  | 'onPublishCopyCommitted'
   | 'onRerunFromStage'
   | 'playableQuality'
   | 'previewMode'
@@ -125,7 +127,7 @@ export type PreviewTabProps = Pick<
 >;
 
 const PreviewTabImpl: React.FC<PreviewTabProps> = (props) => {
-  const { activeSubtitle, activeTab, currentVideoSegment, draftBeats, episode, getMotionStyle, handleStageRerunClick, hasDraftVideo, hasFinalVideo, isDraftStage, isPlayingVideo, isVideoReady, localOutputPath, onExportEpisode, onRerunFromStage, playableQuality, previewMode, previewModeTouchedRef, rerunningStage, resolveDraftOutStart, rules, setIsPlayingVideo, setPreviewMode, setVideoTimeMs, totalSimDurationMs, videoCacheKey, videoTimeMs, stageProgressRatio } = props;
+  const { activeSubtitle, activeTab, currentVideoSegment, draftBeats, episode, getMotionStyle, handleStageRerunClick, hasDraftVideo, hasFinalVideo, isDraftStage, isPlayingVideo, isVideoReady, localOutputPath, onExportEpisode, onPublishCopyCommitted, onRerunFromStage, playableQuality, previewMode, previewModeTouchedRef, rerunningStage, resolveDraftOutStart, rules, setIsPlayingVideo, setPreviewMode, setVideoTimeMs, totalSimDurationMs, videoCacheKey, videoTimeMs, stageProgressRatio } = props;
   return (
     <>
             {/* TAB 4: Video Dynamic Previewer —— Patch v4.52：真片审核台 */}
@@ -478,6 +480,13 @@ const PreviewTabImpl: React.FC<PreviewTabProps> = (props) => {
                       </button>
                     </div>
                   </div>
+
+                  {/* Patch v4.67：单话「AI 发布文案」面板（发布阶段交付物，与渲染链路无关） */}
+                  <PublishCopyPanel
+                    episode={episode}
+                    onCommitted={onPublishCopyCommitted}
+                    onExportPublishText={(episodeId) => onExportEpisode(episodeId, 'publish')}
+                  />
 
                   <div className="p-4 border border-slate-200 rounded-xl space-y-3">
                     <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">

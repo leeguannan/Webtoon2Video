@@ -63,14 +63,14 @@ backend/.venv/bin/python -m pytest backend/tests
 
 ## 测试跑法（分级）
 
-后端共 **1672** 条用例（90 个测试文件，实测 2026-12-04）。默认 `pytest` 行为保持兼容（串行跑全部，含重型 ffmpeg），
+后端共 **2059** 条用例（96 个测试文件，实测 2026-12-09）。默认 `pytest` 行为保持兼容（串行跑全部，含重型 ffmpeg），
 但开发期建议按下表分档执行：
 
 | 档位 | 命令 | 用例数 | 用途 |
 | :--- | :--- | :--- | :--- |
-| 快速回归 | `pytest -n auto -m "not slow"` | 1624 | 日常小改动：纯单测 + API，跳过重型 ffmpeg |
+| 快速回归 | `pytest -n auto -m "not slow"` | 2017 | 日常小改动：纯单测 + API，跳过重型 ffmpeg |
 | 定向验证 | `pytest tests/test_patch_v412_single_beat_tts.py` | 18 | 单句重配 TTS 等指定模块的精确验证 |
-| 全量兜底 | `pytest -n auto --dist loadfile` | 1672 | 改动 s5/s6/s7 媒体链路，或准备提交前必跑 |
+| 全量兜底 | `pytest -n auto --dist loadfile` | 2059 | 改动 s5/s6/s7 媒体链路，或准备提交前必跑 |
 
 > `-n auto` 依赖 `pytest-xdist`（已列入 `[project.optional-dependencies].dev`）。
 > 全量档建议加 `--dist loadfile`：同一文件的用例固定在同一个 worker，
@@ -89,7 +89,7 @@ markers = [
 只有真正 spawn 外部媒体进程做**视频编码 / 长链路渲染 / 完整 E2E** 的用例才标 `slow`；
 纯 mock、纯 Python、纯 `TestClient` 的用例一律不标，因此快速回归档的覆盖率与全量一致。
 
-当前 **38** 条 `slow` 用例分布：
+当前 **42** 条 `slow` 用例（下表是 2026-12-04 的 38 条快照，新增量见 `git log`）：
 
 | 文件 | 条数 | 用例 |
 | :--- | :--- | :--- |
@@ -533,7 +533,10 @@ cd backend
 | `PUT /api/episodes/{eid}/script` | 保存人工修改的 beats（可选顺带从 Stage 5 重跑） |
 | `PATCH /api/episodes/{eid}/panels/{pid}` | 标记/取消 `is_transition_blank` |
 | `GET /api/episodes/{eid}/events` | SSE 实时日志与阶段状态 |
-| `GET /api/episodes/{eid}/export?format=mp4\|ass\|script` | 单话成片/字幕/文稿下载 |
+| `GET /api/episodes/{eid}/export?format=mp4\|ass\|script\|publish` | 单话成片/字幕/文稿/发布文案下载 |
+| `GET /api/episodes/{eid}/publish-copy` | 读取本话 AI 发布文案（标题/简介/标签，未生成时为 `null`） |
+| `POST /api/episodes/{eid}/publish-copy/generate` | 随时生成/重新生成发布文案（缺 Stage 4 剧本 400；模型输出非法 502） |
+| `PUT /api/episodes/{eid}/publish-copy` | 保存人工编辑的发布文案（标签不足 4 个 → 400；成功后置 `edited_by_user=true`） |
 | `GET /api/series/{sid}/export-zip` | 已完成话次的 9:16 成片流式打包 |
 | `GET/PUT /api/config` | 百炼模型与合成参数 |
 | `GET/PUT /api/pronunciation-rules` | 全局/作品级多音字纠偏词典 |

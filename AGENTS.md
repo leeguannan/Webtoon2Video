@@ -10,9 +10,10 @@
 
 | 关注点 | 去哪改 |
 | :--- | :--- |
-| HTTP 端点（按业务域） | `backend/src/web/routes/*.py`（series / storyboard / script / tts_media / memory / jobs_export） |
+| HTTP 端点（按业务域） | `backend/src/web/routes/*.py`（series / storyboard / script / tts_media / memory / jobs_export / publish） |
 | 请求体定义 | `backend/src/web/schemas.py` |
 | 作品/话次列表怎么拼 | `backend/src/web/workspace_views.py`（`WorkspaceView`） |
+| 单话「AI 发布文案」（生成/清洗/落盘/导出） | `backend/src/core/publish_copy.py`（业务模块）+ `backend/src/web/routes/publish.py`（端点）+ `backend/prompts/publish_copy.md`（Prompt） |
 | Stage 4 镜头组范围 / 节奏 / 动效 / 记忆同步 | `backend/src/stages/s4_parts/*.py` |
 | Stage 7 滤镜 / 音频混音 / 段缓存 | `backend/src/stages/s7_parts/*.py` |
 | 审核台子组件与状态 | `src/components/studio/`（`useStudioController.tsx` 是状态中枢） |
@@ -26,7 +27,7 @@
 
 ## 测试跑法（最重要）
 
-后端共 **2038** 条 pytest 用例（95 个测试文件，实测 2026-12-08），`pytest-xdist` 已装在 `backend/.venv`。
+后端共 **2059** 条 pytest 用例（96 个测试文件，实测 2026-12-09），`pytest-xdist` 已装在 `backend/.venv`。
 **开发期默认只跑快档，交付前再跑一次全量。**
 
 ```bash
@@ -48,7 +49,7 @@ cd backend
   视频编码 `libx264` 为 0 次——这些调用测的正是「裁剪后真实时长」，砍掉会丢断言，故保留。
 - `--dist loadfile` 让同一文件的用例固定在一个 worker，module 级 fixture 不重复执行，
   全量档比默认 `--dist load` 快约 1/3。
-- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 2038 条。
+- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 2059 条。
 
 前端检查：
 
@@ -63,13 +64,13 @@ npm run build           # 构建
 cd backend && /opt/homebrew/bin/ruff check src tests
 ```
 
-### 耗时对比（Apple M3 / 8 核，2026-12-08 实测 2038 条）
+### 耗时对比（Apple M3 / 8 核，2026-12-09 实测 2059 条）
 
 | 场景 | 用例数 | 耗时 |
 | :--- | :--- | :--- |
-| 全量串行 `pytest` | 2038 | 约 1m50s |
-| 快档 `pytest -n auto -m "not slow"` | 1996 | 20~27s（实测 20s） |
-| 全量并发 `pytest -n auto --dist loadfile` | 2038 | 40~80s（实测 55s） |
+| 全量串行 `pytest` | 2059 | 约 1m50s |
+| 快档 `pytest -n auto -m "not slow"` | 2017 | 15~27s（实测 15s） |
+| 全量并发 `pytest -n auto --dist loadfile` | 2059 | 40~80s（实测 55s） |
 
 > 历史基准（v4.4x 时期、880 条时代）：全量串行 5m59s → 58s，全量并发 46s，
 > `--dist loadfile` 再快 1/3 到 30s。用例数翻倍后绝对值上升，但相对收益一致。
@@ -88,5 +89,12 @@ cd backend && /opt/homebrew/bin/ruff check src tests
   `backend/src/stages/s4_parts/s4_memory_sync.py`（`sanitize_telegraphic_leads` / `flag_telegraphic_fragments`）。
   改 Prompt 文案前先跑 `tests/test_patch_v466_colloquial_narration.py`，它与 v4.65 / v4.44 / v4.50 的
   文本断言互相牵制（例如 `styles/drama_suspense.md` 不得出现 `连招` / `蒙太奇` / `8~18 字`）。
+- **发布文案必须跨题材通用**（v4.67 起）：AI 发布文案只基于**本话已定稿剧本**提炼，
+  严禁剧透底牌与后话、严禁编造剧本外人物；严禁写死任何单部作品、角色名或固定流派标签
+  （兜底词池只能用形态词与通用情绪词）；发布标签恒定 `>= 4` 个。
+  改这块的入口：`backend/prompts/publish_copy.md`（写作规范）、`backend/src/core/publish_copy.py`
+  （`normalize_tags` / `ensure_minimum_tags` / `normalize_publish_copy`）、`backend/src/web/routes/publish.py`
+  （三端点）；改 Prompt 文案前先跑 `tests/test_patch_v467_publish_copy.py`，它断言 Prompt 不含
+  书名号包裹的作品名、不含电报式压缩词，且任何脏模型输出都能补齐到 4 个标签。
 - 提交 / 推送必须由用户显式下令；不要自行 commit 或 push。
 - 测试、ruff、tsc、build 任一不过，不算完成。

@@ -347,6 +347,18 @@ class SfxUpdateRequest(BaseModel):
     envelope_profile: str | None = None
 
 
+class PublishCopyUpdateRequest(BaseModel):
+    """``PUT /api/episodes/{episode_id}/publish-copy`` 请求体（Patch v4.67）。
+
+    前端把人工编辑后的发布标题 / 介绍文案 / 发布标签原样提交；
+    标签会在服务端做去重与清洗，**不足 4 个直接 400 拒收**。
+    """
+
+    title: str = ""
+    summary: str = ""
+    tags: list[str] = Field(default_factory=list)
+
+
 class _VisionPayload(BaseModel):
     """Stage 3 面板结果的最小读取模型。"""
 
