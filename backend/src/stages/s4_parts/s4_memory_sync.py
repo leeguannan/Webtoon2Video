@@ -1013,6 +1013,59 @@ def _is_spoken_quote_segment(
 #: ``说`` / ``道`` / ``开口`` / ``问`` / ``答`` / ``喊`` / ``骂`` / ``笑`` / ``叹``
 #: 这类中性开口词，以及 ``平静说道`` / ``低声说`` / ``冷笑一声`` / ``咬牙开口``
 #: 这类「怎么说的」的神态语气描写。
+#: Patch v4.68：v4.65 词表漏掉的**高频交际意图动词**。
+#:
+#: v4.65 只收到「道歉 / 反驳 / 威胁」这类成语式总结词，模型改写成
+#: ``角色A请求对方先离开`` / ``角色B催促道：`` 就绕过了兜底。这里补齐
+#: 各题材通用（言情 / 悬疑 / 动作 / 校园 / 古风 / 玄幻）的交际意图动词，
+#: 同样**不含任何单部作品或角色的特判**。
+#:
+#: 刻意不收：``说`` / ``道`` / ``问`` / ``答`` / ``喊`` / ``叫`` / ``喊``
+#: 这类中性开口词，以及 ``低声问`` / ``沉声答`` 这类「怎么说的」语气描写。
+_SPOILER_PARAPHRASE_EXTRA_VERBS: tuple[str, ...] = (
+    # 请求 / 吩咐
+    "请求",
+    "要求",
+    "催促",
+    "叮嘱",
+    "嘱咐",
+    "拜托",
+    "挽留",
+    # 劝告 / 指责
+    "劝说",
+    "劝告",
+    "指责",
+    "责备",
+    "责怪",
+    "斥责",
+    "训斥",
+    "怒斥",
+    # 提醒 / 求援
+    "提醒",
+    "求救",
+    "求助",
+    # 情感表白 / 告别 / 承诺
+    "表白",
+    "告白",
+    "告别",
+    "道别",
+    "夸奖",
+    "称赞",
+    "发誓",
+    "起誓",
+    "保证",
+    # 探询 / 态度表达
+    "询问",
+    "打听",
+    "反问",
+    "抗议",
+    "提议",
+    "建议",
+    "嘲笑",
+    "感叹",
+)
+
+
 _SPOILER_LEAD_VERBS: tuple[str, ...] = (
     # 情绪 / 态度总结
     "道歉",
@@ -1098,6 +1151,10 @@ _SPOILER_LEAD_VERBS: tuple[str, ...] = (
     "宣告",
     "宣称",
 )
+
+#: Patch v4.68：把漏词的交际意图动词并进主词表——v4.65 的冒号兜底同样要覆盖
+#: ``角色A催促道：`` / ``少年挽留道：`` 这类写法，否则新旧两条链路各认一半。
+_SPOILER_LEAD_VERBS = _SPOILER_LEAD_VERBS + _SPOILER_PARAPHRASE_EXTRA_VERBS
 
 
 #: 总结动词后允许出现的「言说后缀」。
@@ -1339,6 +1396,506 @@ def sanitize_spoiler_dialogue_leads(
         ):
             cleaned = _strip_spoiler_lead(narration.strip())
             if cleaned != narration:
+                beat["narration_text"] = cleaned
+        result.append(beat)
+    return result
+
+
+#: Patch v4.68：句末标点里属于「陈述式先行转述」的收尾（。！？ 都可能是句号陈述句）。
+_SPOILER_PARAPHRASE_SENTENCE_ENDS: tuple[str, ...] = ("。", "！", "？", "!", "?")
+
+#: Patch v4.68：小句分隔符（用于定位「句尾最后一个小句」）。
+_SPOILER_PARAPHRASE_CLAUSE_ENDS = _LEAD_CLAUSE_BREAKS
+
+#: Patch v4.68：做代词宾语判定的指代听话人的词（长词优先）。
+_SPOILER_PARAPHRASE_PRONOUN_OBJECTS: tuple[str, ...] = (
+    "所有人",
+    "他们",
+    "她们",
+    "对方",
+    "众人",
+    "大家",
+    "他",
+    "她",
+)
+
+#: Patch v4.68：「否定 / 未果 / 未发生」语义标记——命中就绝对放行，绝不裁剪。
+#:
+#: 它们修饰剧透动词时说明这句话讲的是「没说出来 / 没发生」，不是把台词
+#: 内容提前总结掉，裁剪只会把正常叙事改坏。
+_SPOILER_PARAPHRASE_NEGATIONS: tuple[str, ...] = (
+    "没有",
+    "没能",
+    "未能",
+    "没",
+    "未",
+    "不敢",
+    "不想",
+    "不愿",
+    "懒得",
+    "却没",
+    "并没",
+    "并不",
+    "不曾",
+    "未曾",
+)
+
+#: Patch v4.68：整句级别的「未果」标记——出现在小句里就直接放行整句。
+_SPOILER_PARAPHRASE_CLAUSE_NEGATIONS: tuple[str, ...] = (
+    "话到嘴边",
+    "咽了回去",
+    "没说出口",
+    "欲言又止",
+    "没人相信",
+    "没人愿意",
+    "无人相信",
+    "本想",
+)
+
+#: Patch v4.68：中性开口词——小句里有它、且没有总结动词，就认定为「只说表演」。
+_SPOILER_PARAPHRASE_NEUTRAL_MARKERS: tuple[str, ...] = (
+    "开口说道",
+    "说",
+    "道",
+    "开口",
+    "回应",
+    "喊",
+    "叫",
+    "问",
+    "答",
+    "讲",
+)
+
+#: Patch v4.68：裁剪后悬空在「副词 / 语气修饰词」上的句尾——补中性开口词收口。
+_SPOILER_PARAPHRASE_DANGLING_TAILS: tuple[str, ...] = (
+    "小声",
+    "低声",
+    "大声",
+    "高声",
+    "轻声",
+    "柔声",
+    "沉声",
+    "冷声",
+    "颤声",
+    "哑声",
+    "厉声",
+    "哽咽",
+    "哭着",
+    "笑着",
+    "冷冷",
+    "淡淡",
+    "缓缓",
+    "慢慢",
+    "轻轻",
+    "认真",
+    "平静",
+    "沉默",
+    "咬着牙",
+    "咬着唇",
+    "深吸一口气",
+)
+
+#: Patch v4.68：做「实词重合」判定时要剔除的代词 / 虚词。
+#:
+#: 这些词几乎出现在任何一句话里（``对方`` / ``自己`` / ``知道``），拿它们当
+#: 「与下一句台词内容相同」的证据会把正常叙事全部误判成剧透。
+_SPOILER_PARAPHRASE_STOP_TOKENS: tuple[str, ...] = (
+    "所有人",
+    "对方",
+    "众人",
+    "大家",
+    "自己",
+    "这里",
+    "那里",
+    "什么",
+    "怎么",
+    "一下",
+    "知道",
+    "他们",
+    "她们",
+    "我们",
+    "你们",
+    "他",
+    "她",
+    "它",
+    "我",
+    "你",
+    "的",
+    "了",
+    "着",
+    "过",
+    "是",
+    "在",
+    "就",
+    "都",
+    "也",
+    "又",
+    "还",
+    "很",
+    "不",
+    "没",
+    "把",
+    "被",
+    "让",
+    "给",
+    "和",
+    "与",
+    "跟",
+    "对",
+    "向",
+    "朝",
+    "冲",
+    "这",
+    "那",
+    "个",
+    "些",
+)
+
+
+def _split_last_clause(text: str) -> tuple[str, str]:
+    """把一句话拆成「前缀（含分隔符） + 最后一个小句」。"""
+    cut = -1
+    for index in range(len(text) - 1, -1, -1):
+        if text[index] in _SPOILER_PARAPHRASE_CLAUSE_ENDS:
+            cut = index
+            break
+    if cut < 0:
+        return "", text
+    return text[: cut + 1], text[cut + 1 :]
+
+
+def _spoiler_verb_positions(clause: str) -> list[tuple[int, str]]:
+    """列出小句里每个总结动词出现的位置（按位置升序、同位置长词优先）。"""
+    hits: list[tuple[int, str]] = []
+    for verb in _SPOILER_LEAD_VERBS:
+        start = 0
+        while True:
+            pos = clause.find(verb, start)
+            if pos < 0:
+                break
+            hits.append((pos, verb))
+            start = pos + 1
+    hits.sort(key=lambda item: (item[0], -len(item[1])))
+    return hits
+
+
+def _content_ngrams(text: str, max_len: int = 6) -> set[str]:
+    """取一段文本的 2~6 字「实词 n 元组」（先剔除代词与虚词）。"""
+    cleaned = text
+    for token in sorted(
+        _SPOILER_PARAPHRASE_STOP_TOKENS, key=len, reverse=True
+    ):
+        cleaned = cleaned.replace(token, "\n")
+    separators = "".join(_SPOILER_PARAPHRASE_CLAUSE_ENDS + ("：", ":", "”", "“"))
+    grams: set[str] = set()
+    for segment in cleaned.split("\n"):
+        segment = segment.strip(separators)
+        if len(segment) < 2:
+            continue
+        for size in range(2, min(max_len, len(segment)) + 1):
+            for start in range(0, len(segment) - size + 1):
+                grams.add(segment[start : start + size])
+    return grams
+
+
+def _shares_content_with_line(rest: str, next_text: str) -> bool:
+    """条件 A：剧透尾巴与下一条台词存在 >= 2 字的实词重合。"""
+    if not rest or not next_text:
+        return False
+    return bool(_content_ngrams(rest) & _content_ngrams(next_text))
+
+
+def _spoiler_rest_is_high_confidence(
+    rest: str, next_text: str, verb: str = ""
+) -> bool:
+    """判断「总结动词之后那段尾巴」是不是高置信的台词内容转述。
+
+    只认两类，宁可漏也不误伤：
+
+    * 条件 B：总结动词直接带代词宾语 + 2 字以上谓语 / 祈使从句
+      （``请求对方先离开`` / ``警告他别靠近``），或直接带 ``说/道/称/表示/自己``
+      + 从句（``道歉说自己不是故意的``）；
+    * 条件 A：尾巴与下一条台词有 >= 2 字的实词重合（``先离开`` / ``原谅``）。
+
+    ``他拒绝了对方的提议。`` 这类「动词 + 了 + 代词 + 的 + 名词」会被两条条件
+    同时挡下：代词后面紧跟 ``的`` 不算从句，名词短语又与下一句无重合。
+    """
+    rest = rest.strip("".join(_SPOILER_PARAPHRASE_CLAUSE_ENDS + ("：", ":", " ”", "“")))
+    rest = rest.strip()
+    if not rest:
+        return False
+    # 条件 B①：代词宾语 + 谓语 / 从句。代词后紧跟「的 + 名词」是无剧透的名词短语，放过。
+    for pronoun in _SPOILER_PARAPHRASE_PRONOUN_OBJECTS:
+        if rest.startswith(pronoun):
+            tail = rest[len(pronoun) :]
+            if len(tail) >= 2 and not tail.startswith("的"):
+                return True
+            if len(tail) < 2:
+                # ``少年挽留她`` / ``角色A安抚她``：词表里的动词全是「说了什么」的
+                # 总结词（挽留 / 安抚 / 警告 …），不存在对应的物理动作；宾语说完
+                # 就收尾，说明这句话已经把台词的诉求讲完了。带从句的另按下面判。
+                return True
+    # 条件 B②：总结动词直接带「说 / 道 / 称 / 表示 / 自己 + 从句」。
+    for cue in ("说", "道", "称", "表示", "自己"):
+        if rest.startswith(cue):
+            tail = rest[len(cue) :]
+            if len(tail) >= 2 and not tail.startswith(("的", "了")):
+                return True
+    # 条件 A：与下一句台词有实词重合。
+    return _shares_content_with_line(rest, next_text)
+
+
+def _spoiler_tail_start(clause: str, next_text: str) -> int:
+    """返回小句里「剧透尾巴」的起始下标；没有高置信命中返回 ``-1``。"""
+    if any(marker in clause for marker in _SPOILER_PARAPHRASE_CLAUSE_NEGATIONS):
+        return -1
+    for pos, verb in _spoiler_verb_positions(clause):
+        if pos and clause[pos - 1] in "的地得":
+            # ``他拒绝了对方的提议`` / ``她的解释`` / ``这个决定``——动词在这里
+            # 作名词用（被定语修饰），不是「把台词内容总结一遍」，必须放过。
+            continue
+        window = clause[max(0, pos - 4) : pos]
+        if any(negation in window for negation in _SPOILER_PARAPHRASE_NEGATIONS):
+            continue
+        rest = clause[pos + len(verb) :]
+        saw_aspect = rest.startswith(("了", "过"))
+        if saw_aspect:
+            rest = rest[1:]
+        if not rest.strip() and not saw_aspect:
+            # ``角色A安抚她，低声说：``——总结动词（连同宾语）直接收尾，没有从句，
+            # 但「安抚/警告/挽留」这类词本身就在预告台词的性质，仍属剧透引导。
+            # 带 ``了`` / ``过`` 的（``他终于承认了。``）更像完成态叙事，放过。
+            return pos
+        if _spoiler_rest_is_high_confidence(rest, next_text, verb):
+            return pos
+    return -1
+
+
+def _is_neutral_lead_clause(clause: str) -> bool:
+    """小句是不是「只写表演」的中性引导（``低声说`` / ``开口道``）。"""
+    body = clause.strip().rstrip("：:")
+    if not body:
+        return False
+    if _spoiler_verb_positions(body):
+        return False
+    return any(marker in body for marker in _SPOILER_PARAPHRASE_NEUTRAL_MARKERS)
+
+
+#: 真正的谓语标记：出现任意一个就说明这个小句在讲「做了什么」，
+#: 不能把它当纯主语再补 ``开口道``。刻意**不含代词**——``她`` / ``他`` 只是主语。
+_SUBJECT_ONLY_PREDICATE_MARKERS: tuple[str, ...] = (
+    "着",
+    "了",
+    "过",
+    "把",
+    "被",
+    "让",
+    "给",
+    "在",
+    "是",
+    "说",
+    "看",
+    "想",
+    "要",
+    "会",
+    "能",
+    "来",
+    "去",
+    "走",
+    "站",
+    "坐",
+    "躺",
+    "低",
+    "抬",
+    "转",
+    "回",
+    "拿",
+    "放",
+    "抓",
+    "拉",
+    "推",
+    "开",
+    "关",
+    "笑",
+    "哭",
+    "叹",
+)
+
+
+def _is_subject_only(body: str) -> bool:
+    """这段前缀是不是「只有主语、没有谓语」（``角色A`` / ``她`` / ``少年``）。"""
+    if not body or any(body.endswith(t) for t in _SPOILER_PARAPHRASE_DANGLING_TAILS):
+        return False
+    return not any(marker in body for marker in _SUBJECT_ONLY_PREDICATE_MARKERS)
+
+
+def _classify_lead_prefix(prefix: str) -> str:
+    """裁剪后剩下的前缀属于哪一类：``empty`` / ``subject`` / ``dangling`` / ``actions``。"""
+    body = prefix.strip().rstrip("".join(_SPOILER_PARAPHRASE_CLAUSE_ENDS))
+    if not body:
+        return "empty"
+    if any(body.endswith(tail) for tail in _SPOILER_PARAPHRASE_DANGLING_TAILS):
+        return "dangling"
+    if body.endswith("地"):
+        return "dangling"
+    if len(body) <= 5 and _is_subject_only(body):
+        # 整句只剩一个短主语（``角色A`` / ``她`` / ``道振``）：
+        # 后面直接接开口词会只剩半截话，必须补 ``开口道`` 才念得通。
+        return "subject"
+    return "actions"
+
+
+def _close_spoiler_paraphrase_prefix(prefix: str, ending: str) -> str:
+    """把裁剪后的前缀收口成一句能独立念的中文。"""
+    body = _trim_preposition_object(
+        prefix.strip().rstrip("".join(_SPOILER_PARAPHRASE_CLAUSE_ENDS))
+    ).strip()
+    kind = _classify_lead_prefix(body)
+    if kind == "empty":
+        return f"{_SPOILER_LEAD_BARE_TAIL}："
+    if kind == "subject":
+        return f"{body}{_SPOILER_LEAD_BARE_TAIL}："
+    if kind == "dangling":
+        return f"{body}{_SPOILER_LEAD_NEUTRAL_TAIL}："
+    return f"{body}{ending or '。'}"
+
+
+def _strip_spoiler_paraphrase(narration_text: str, next_text: str) -> str:
+    """把「先行转述台词的旁白」收敛成「只写画面」；不命中时原样返回。
+
+    Patch v4.68 的两类绕过 v4.65 的写法：
+
+    * **句号陈述句**：``角色A已经窜到墙边抱着脑袋，背对着所有人请求对方先离开。``
+      → ``角色A已经窜到墙边抱着脑袋，背对着所有人。``
+    * **冒号前嵌套剧透子句**：``角色A请求对方先离开，低声说：``
+      → ``角色A低声说：``
+    """
+    text = narration_text.strip()
+    if not text:
+        return narration_text
+    # ① 冒号收尾：小句本身是中性引导，剧透藏在它前面的那个小句里。
+    if text.endswith(("：", ":")):
+        body = text.rstrip("：:").rstrip()
+        head, last_clause = _split_last_clause(body)
+        if not _is_neutral_lead_clause(last_clause):
+            return narration_text
+        head_core = head
+        separator = ""
+        while head_core and head_core[-1] in _SPOILER_PARAPHRASE_CLAUSE_ENDS:
+            separator = head_core[-1] + separator
+            head_core = head_core[:-1]
+        if not head_core:
+            return narration_text
+        _head_pre, head_last = _split_last_clause(head_core)
+        # 剧透子句不一定紧贴着开口词（``少年挽留她，声音发抖，低声说：``），
+        # 但也不许无限往前找：最多回看两小句，且每一句都要过高置信判定。
+        pos = _spoiler_tail_start(head_last, next_text)
+        clause_start = len(head_core) - len(head_last)
+        scan_prefix = head_core[:clause_start]
+        for _ in range(3):
+            if pos >= 0 or not scan_prefix:
+                break
+            _outer, prev_clause = _split_last_clause(
+                scan_prefix.rstrip("".join(_SPOILER_PARAPHRASE_CLAUSE_ENDS))
+            )
+            if not prev_clause:
+                break
+            prev_pos = _spoiler_tail_start(prev_clause, next_text)
+            if prev_pos >= 0:
+                pos = len(scan_prefix.rstrip("".join(_SPOILER_PARAPHRASE_CLAUSE_ENDS))) - len(
+                    prev_clause
+                ) + prev_pos
+                clause_start = 0
+                break
+            scan_prefix = _outer
+        if pos < 0:
+            return narration_text
+        kept_head = head_core[:clause_start] + head_core[clause_start:][:pos]
+        # 动词前的介词短语是它的状语（``女孩红着脸向他表白`` 的 ``向他``），
+        # 只删动词会剩下「女孩红着脸向他」这种半截话，必须一起吞。
+        raw_prefix = _trim_preposition_object(
+            kept_head.strip().rstrip("".join(_SPOILER_PARAPHRASE_CLAUSE_ENDS))
+        ).strip()
+        neutral_clause = last_clause.strip()
+        kind = _classify_lead_prefix(raw_prefix)
+        if kind == "empty" or (kind == "dangling" and separator):
+            # 前面整句都在转述台词，或只剩一个没说完的状语：让中性开口词自己成句。
+            return f"{neutral_clause}："
+        if kind == "subject":
+            # ``角色A`` 这种短主语直接接到开口词前，不再补逗号/「开口道」。
+            return f"{raw_prefix}{neutral_clause}："
+        if raw_prefix.endswith(_SPOILER_PARAPHRASE_CLAUSE_ENDS):
+            return f"{raw_prefix}{neutral_clause}："
+        joiner = separator or "，"
+        return f"{raw_prefix}{joiner}{neutral_clause}："
+    # ② 句号 / 感叹号收尾：剧透藏在最后一个陈述小句里。
+    if text[-1] not in _SPOILER_PARAPHRASE_SENTENCE_ENDS:
+        return narration_text
+    ending = text[-1]
+    body = text[:-1]
+    head, last_clause = _split_last_clause(body)
+    pos = _spoiler_tail_start(last_clause, next_text)
+    if pos < 0:
+        return narration_text
+    prefix = _close_spoiler_paraphrase_prefix(head + last_clause[:pos], ending)
+    return prefix
+
+
+def sanitize_spoiler_dialogue_paraphrases(
+    beats: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """清掉「旁白先把台词内容转述一遍、下一句才念原话」的剧透写法。
+
+    Patch v4.68：v4.65 只拦「总结动词 + 冒号」的引导句，模型改用下面两种写法
+    就绕过了兜底——
+
+    * ``角色A已经窜到墙边抱着脑袋，背对着所有人请求对方先离开。`` 紧接
+      ``“你可以……先离开这里吗……”``（句号陈述句 + 动作带出对白意图）；
+    * ``角色A请求对方先离开，低声说：`` 紧接 ``“能先离开吗？”``
+      （剧透子句 + 逗号 + 中性引导）。
+
+    这条链路与 :func:`sanitize_spoiler_dialogue_leads` 互补：v4.65 管「冒号收尾
+    的总结动词」，v4.68 管「句尾的转述从句」与「冒号前的嵌套剧透」。
+
+    触发条件（全部满足才动）：
+
+    1. 本 Beat 的 ``speaker_role`` 属于旁白（:data:`_NARRATOR_ROLES`）；
+    2. **紧邻的下一条 Beat 是角色台词**（:func:`_is_character_dialogue_beat`）；
+    3. 句尾小句命中高置信剧透尾巴（见 :func:`_spoiler_rest_is_high_confidence`）。
+
+    绝对放行（原样返回，一个字都不改）：
+
+    * 否定 / 未果 / 未发生的句子（``他本想解释，却话到嘴边没说出口。``）；
+    * ``动词 + 了/过 + 代词 + 的 + 名词短语`` 这类无剧透从句且与下一句无实词重合
+      （``他拒绝了对方的提议。`` / ``少年沉默了很久，终于承认了自己的失败。``）；
+    * 纯物理动作句、后面不跟台词的句子、以及 v4.65 全部纯叙事基线例句；
+    * 角色自己说的话（``speaker_role`` 非旁白）。
+
+    只改 ``narration_text``。**不动** ``speaker_role`` / ``speaker_gender`` /
+    ``target_panel_ids`` / ``motion`` / ``pause_after_ms`` / ``tts_text``，
+    Beat 数量与顺序也不变。
+
+    :param beats: 已完成「拆分 → 去重 → 话轮状态机 → 说话人继承」的 Beat 序列。
+    :return: 新列表（Beat 为浅拷贝），顺序与 ``beat_id`` 不变。
+    """
+    if not beats:
+        return []
+    result: list[dict[str, Any]] = []
+    for index, raw in enumerate(beats):
+        if not isinstance(raw, dict):
+            continue
+        beat = dict(raw)
+        narration = coerce_str(beat.get("narration_text")).strip()
+        role = coerce_str(beat.get("speaker_role")).strip().lower()
+        if (
+            narration
+            and role in _NARRATOR_ROLES
+            and index + 1 < len(beats)
+            and _is_character_dialogue_beat(beats[index + 1])
+        ):
+            next_text = _beat_field(beats[index + 1], "narration_text")
+            cleaned = _strip_spoiler_paraphrase(narration, next_text)
+            if cleaned and cleaned != narration:
                 beat["narration_text"] = cleaned
         result.append(beat)
     return result

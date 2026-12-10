@@ -140,6 +140,7 @@ from stages.s4_parts.s4_memory_sync import (
     _is_spoken_quote_segment,
     split_mixed_quote_beats,
     sanitize_spoiler_dialogue_leads,
+    sanitize_spoiler_dialogue_paraphrases,
     sanitize_telegraphic_leads,
     flag_telegraphic_fragments,
 )  # noqa: F401
@@ -295,6 +296,7 @@ _FACADE_EXPORTS = (
     _is_spoken_quote_segment,
     split_mixed_quote_beats,
     sanitize_spoiler_dialogue_leads,
+    sanitize_spoiler_dialogue_paraphrases,
     sanitize_telegraphic_leads,
     flag_telegraphic_fragments,
     PACE_LEAD_IN_MAX_MS,
@@ -2336,6 +2338,10 @@ async def write_episode_script(
         # 「后面紧跟的是不是角色台词」；也必须放在顺位校验**之前**，让校验看到
         # 最终文本。清洗只改 narration_text，不碰 speaker_role / tts_text。
         merged_beats = sanitize_spoiler_dialogue_leads(merged_beats)
+        # Patch v4.68：v4.65 只管「总结动词 + 冒号」，模型改用「句号陈述句转述台词
+        # 意图」或「剧透子句 + 逗号 + 中性引导」绕过；这里补上确定性命中-
+        # 裁剪链路（放行否定/未果句与纯叙事句，绝不动非 narration_text 字段）。
+        merged_beats = sanitize_spoiler_dialogue_paraphrases(merged_beats)
         # Patch v4.66：把「只问一句：」「仅答二字：」这类无主语电报引导收敛成
         # 口语开头。判定极窄——必须是整句引导 + 后面紧跟角色台词，不动正常句子。
         merged_beats = sanitize_telegraphic_leads(merged_beats)
@@ -2505,6 +2511,8 @@ async def write_episode_script(
             merged_beats = apply_dialogue_speaker_inheritance(merged_beats)
             # Patch v4.65：补写分支同样清掉剧透型旁白引导（与主流程一致）。
             merged_beats = sanitize_spoiler_dialogue_leads(merged_beats)
+            # Patch v4.68：补写分支同样补上转述型剧透清洗（与主流程一致）。
+            merged_beats = sanitize_spoiler_dialogue_paraphrases(merged_beats)
             # Patch v4.66：补写分支同样收敛电报引导（与主流程一致）。
             merged_beats = sanitize_telegraphic_leads(merged_beats)
             _warn_telegraphic_fragments(
