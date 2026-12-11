@@ -25,7 +25,7 @@ import httpx
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
-from core.http_client import make_local_url
+from core.http_client import headers_for_url, make_local_url
 from core.schemas import EpisodeCatalogItem, SeriesCatalog, SeriesIndexItem
 
 #: 单次抓取最多翻多少页（防御死循环）。
@@ -132,24 +132,63 @@ def _slug_from_url(url: str) -> str:
     parsed = urlparse(url)
     parts = [part for part in parsed.path.split("/") if part]
     parts = [part for part in parts if part.lower() not in {"en", "zh", "kr", "ja"}]
-    if parts and parts[-1].lower() in {"list", "viewer"}:
+    if parts and parts[-1].lower() in {"list", "viewer", "detail"}:
         parts = parts[:-1]
     slug = parts[-1] if parts else ""
     return re.sub(r"[^0-9a-zA-Z]+", "_", slug).strip("_").lower()
 
 
+def _naver_title_id(url: str) -> str | None:
+    """取 Naver Webtoon 的 ``titleId``（数字型）；不是 Naver URL 返回 ``None``。"""
+    if "naver" not in (urlparse(url).hostname or "").lower():
+        return None
+    query = parse_qs(urlparse(url).query)
+    raw = (query.get("titleId") or [""])[0].strip()
+    return raw if raw.isdigit() else None
+
+
+def normalize_catalog_url(url: str) -> str:
+    """把 Naver Webtoon 的任意入口 URL 归一化成移动版升序列表页。
+
+    桌面版 ``comic.naver.com`` 是前端 SPA，只有移动版是完整 SSR HTML；而用户可能
+    直接粘贴详情页 / 观看页（``/webtoon/detail?titleId=812381&no=1``），因此凡是
+    Naver 站点且带数字型 ``titleId`` 的 URL，统一改写成::
+
+        https://m.comic.naver.com/webtoon/list?titleId={titleId}&sortOrder=ASC
+
+    ``sortOrder=ASC`` 保证从第 1 话起按顺序拉取。非 Naver URL（含
+    ``webtoons.com`` 与 ``local://``）原样返回，不改变任何既有行为。
+    """
+    if not url:
+        return url
+    title_id = _naver_title_id(url)
+    if title_id is None:
+        return url
+    return (
+        "https://m.comic.naver.com/webtoon/list"
+        f"?titleId={title_id}&sortOrder=ASC"
+    )
+
+
 def series_id_from_url(list_url: str) -> str:
-    """由目录页 URL 推导 ``series_id``（形如 ``wt_88201``）。"""
+    """由目录页 URL 推导 ``series_id``（WEBTOON 形如 ``wt_88201``，Naver 形如 ``nv_812381``）。"""
     query = parse_qs(urlparse(list_url).query)
     title_no = (query.get("title_no") or [""])[0]
     if title_no.isdigit():
         return f"wt_{title_no}"
+    naver_title_id = _naver_title_id(list_url)
+    if naver_title_id is not None:
+        return f"nv_{naver_title_id}"
     slug = _slug_from_url(list_url)
     return f"wt_{slug}" if slug else "wt_unknown"
 
 
 def series_title_from_url(list_url: str) -> str:
     """由目录页 URL 推导作品标题（slug 首字母大写）。"""
+    naver_title_id = _naver_title_id(list_url)
+    if naver_title_id is not None:
+        # 兜底标题：抓取到目录页后会被网页标题（如「귀비나리」）覆盖。
+        return f"Naver Webtoon {naver_title_id}"
     slug = _slug_from_url(list_url)
     if not slug:
         return "未命名作品"
@@ -159,9 +198,24 @@ def series_title_from_url(list_url: str) -> str:
 # --------------------------------------------------------------------------
 # 目录页解析
 # --------------------------------------------------------------------------
-_TITLE_SELECTORS = (".subj", ".episode_title", ".tit", ".title", "strong", "p")
-_DATE_SELECTORS = (".date", ".date_wrap", ".subj_date", ".info .date", "time")
-_EPISODE_LINK_MARKERS = ("/viewer", "episode_no=")
+_TITLE_SELECTORS = (
+    ".subj",
+    ".episode_title",
+    ".title .name",
+    ".tit",
+    ".title",
+    "strong",
+    "p",
+)
+_DATE_SELECTORS = (
+    ".date",
+    ".date_wrap",
+    ".subj_date",
+    ".info .date",
+    ".txt_date",
+    "time",
+)
+_EPISODE_LINK_MARKERS = ("/viewer", "episode_no=", "/webtoon/detail", "/detail?")
 
 
 def _is_episode_link(href: str) -> bool:
@@ -171,9 +225,10 @@ def _is_episode_link(href: str) -> bool:
 def _episode_no_from_url(href: str) -> int | None:
     parsed = urlparse(href)
     query = parse_qs(parsed.query)
-    raw = (query.get("episode_no") or [""])[0]
-    if raw.isdigit():
-        return int(raw)
+    for key in ("episode_no", "no"):
+        raw = (query.get(key) or [""])[0]
+        if raw.isdigit():
+            return int(raw)
     match = re.search(r"/ep-(\d+)", parsed.path)
     if match:
         return int(match.group(1))
@@ -187,12 +242,14 @@ def _episode_no_from_text(text: str) -> int | None:
     return None
 
 
-#: 目录页里「一条话次」的容器选择器（真实站点 + 旧版站点）。
+#: 目录页里「一条话次」的容器选择器（真实站点 + 旧版站点 + Naver 移动版）。
 _EPISODE_ITEM_SELECTORS = (
     "li._episodeItem",
     "li.detail_list_item",
     "ul.detail_list > li",
     "tr.detail_list_item",
+    "ul.section_episode_list > li.item",
+    "ul.section_episode_list > li",
 )
 
 
@@ -210,12 +267,15 @@ def _episode_item_containers(soup: BeautifulSoup) -> list[Tag]:
 
 
 def _episode_no_from_attr(container: Tag) -> int | None:
-    """从 ``data-episode-no`` 属性取话次 ID（真实站点最可靠的来源）。"""
-    raw = (container.get("data-episode-no") or "").strip()
-    if raw.isdigit():
-        return int(raw)
-    raw = (container.get("data-episodeid") or "").strip()
-    return int(raw) if raw.isdigit() else None
+    """从 ``data-episode-no`` 等属性取话次 ID（真实站点最可靠的来源）。
+
+    Naver 移动版目录用 ``data-no``（话次序号）/ ``data-volume-no``（卷内序号）。
+    """
+    for attribute in ("data-episode-no", "data-episodeid", "data-no", "data-volume-no"):
+        raw = (container.get(attribute) or "").strip()
+        if raw.isdigit():
+            return int(raw)
+    return None
 
 
 def _container_of(anchor: Tag) -> Tag:
@@ -255,7 +315,17 @@ def _is_locked(container: Tag) -> bool:
     if container.select_one("[class*='lock' i]") is not None:
         return True
     text = container.get_text(" ", strip=True).lower()
-    return any(marker in text for marker in ("preview", "locked", "members only"))
+    return any(
+        marker in text
+        for marker in (
+            "preview",
+            "locked",
+            "members only",
+            # Naver 韩文收费 / 锁话标识。
+            "유료만화",
+            "쿠키",
+        )
+    )
 
 
 class CatalogParser:
@@ -276,6 +346,9 @@ class CatalogParser:
             if not text:
                 continue
             text = re.split(r"\s*[|｜]\s*WEBTOON", text, flags=re.IGNORECASE)[0].strip()
+            # Naver 标题形如「귀비나리 :: 네이버웹툰」/「귀비나리 - 네이버웹툰」，剥掉平台后缀。
+            text = re.split(r"\s*::\s*", text)[0].strip()
+            text = re.split(r"\s+(?:[-–]\s*)?네이버\s*웹툰$", text)[0].strip()
             if text:
                 return text
         return ""
@@ -296,12 +369,30 @@ class CatalogParser:
         for tag in soup.find_all(True):
             if tag.name == "a":
                 href = (tag.get("href") or "").strip()
+                parent_item = tag.find_parent("li")
+                if item_ids and (parent_item is None or id(parent_item) not in item_ids):
+                    continue
+                if _is_placeholder_href(href):
+                    # 付费预告话：链接是 ``#``，只能靠容器上的 data-no 认话号。
+                    if (
+                        parent_item is None
+                        or not _is_locked(parent_item)
+                        or _episode_no_from_attr(parent_item) is None
+                    ):
+                        continue
+                    container = _container_of(tag)
+                    _record_episode(
+                        items,
+                        container,
+                        tag,
+                        list_url=list_url,
+                        series_id=series_id,
+                        episode_no=_episode_no_from_attr(parent_item),
+                        href="",
+                    )
+                    continue
                 if not _is_episode_link(href):
                     continue
-                if item_ids:
-                    parent_item = tag.find_parent("li")
-                    if parent_item is None or id(parent_item) not in item_ids:
-                        continue
                 container = _container_of(tag)
                 episode_no = _episode_no_from_attr(container)
                 if episode_no is None:
@@ -317,15 +408,14 @@ class CatalogParser:
                     offset += 1
                 elif current_range is not None and current_range.contains(episode_no):
                     offset = episode_no - current_range.start + 1
-                if episode_no in items:
-                    continue
-                items[episode_no] = EpisodeCatalogItem(
+                _record_episode(
+                    items,
+                    container,
+                    tag,
+                    list_url=list_url,
+                    series_id=series_id,
                     episode_no=episode_no,
-                    episode_id=f"{series_id}_ep_{episode_no:03d}",
-                    title=_extract_title(container, tag),
-                    viewer_url=urljoin(list_url, href),
-                    publish_date=_extract_date(container),
-                    is_locked=_is_locked(container),
+                    href=href,
                 )
                 continue
 
@@ -350,16 +440,23 @@ class CatalogParser:
         soup = BeautifulSoup(html, "lxml")
         urls: list[str] = []
         seen: set[str] = set()
-        for scope in soup.select("div.paginate, ul.paginate, nav.paginate"):
+        for scope in soup.select("div.paginate, ul.paginate, nav.paginate, div.paging_type2"):
             for anchor in scope.find_all("a"):
+                if _is_disabled_anchor(anchor):
+                    continue
                 href = (anchor.get("href") or "").strip()
-                if not href or href.startswith("#") or href.lower().startswith("javascript"):
+                if _is_placeholder_href(href):
                     continue
                 absolute = urljoin(current_url, href)
                 if absolute == current_url or absolute in seen:
                     continue
                 seen.add(absolute)
                 urls.append(absolute)
+        # Naver 移动版只有「下一页」按钮、没有页码窗，必须合并一次才能抓完整。
+        next_url = CatalogParser.parse_next_page_url(html, current_url)
+        if next_url and next_url != current_url and next_url not in seen:
+            seen.add(next_url)
+            urls.append(next_url)
         return urls
 
     @staticmethod
@@ -367,13 +464,20 @@ class CatalogParser:
         """解析「下一页」链接；没有则返回 ``None``。"""
         soup = BeautifulSoup(html, "lxml")
         for anchor in soup.find_all("a"):
+            if _is_disabled_anchor(anchor):
+                continue
             href = (anchor.get("href") or "").strip()
-            if not href or href.startswith("#") or href.lower().startswith("javascript"):
+            if _is_placeholder_href(href):
                 continue
             rel = [value.lower() for value in (anchor.get("rel") or [])]
-            classes = " ".join(anchor.get("class") or []).lower()
+            classes = " ".join(anchor.get("class") or "").lower()
             text = anchor.get_text(" ", strip=True).lower()
-            if "next" in rel or "next" in classes or text in {"next", ">", "»", "next »", "다음"}:
+            if (
+                "next" in rel
+                or "next" in classes
+                or text in {"next", ">", "»", "next »", "다음", "다음 페이지"}
+                or text.startswith("다음")
+            ):
                 return urljoin(current_url, href)
         return None
 
@@ -383,6 +487,56 @@ def _contains_episode_link(tag: Tag) -> bool:
         if _is_episode_link((anchor.get("href") or "").strip()):
             return True
     return False
+
+
+def _is_disabled_anchor(anchor: Tag) -> bool:
+    """分页按钮是否处于禁用状态（末页的 ``btn_next disabled`` / ``<a disabled>``）。"""
+    if anchor.has_attr("disabled"):
+        return True
+    classes = [str(value).lower() for value in (anchor.get("class") or [])]
+    return any("disabled" in value for value in classes)
+
+
+def _is_placeholder_href(href: str) -> bool:
+    """链接是否是「无法访问」的占位（``#`` / ``javascript:;``）。"""
+    stripped = (href or "").strip()
+    return not stripped or stripped.startswith("#") or stripped.lower().startswith("javascript")
+
+
+def _viewer_url_for(list_url: str, href: str) -> str:
+    """把条目链接拼成绝对观看地址。
+
+    付费预告话的链接常常只是 ``href="#"``（Naver 列表里带 ``class="lock"`` 的条目），
+    ``urljoin`` 会把它拼成目录页自身的地址——一旦下游拿去抓，就会把目录页当观看页
+    解析。这类情况一律留空字符串，靠 ``is_locked`` 让 Stage 1 直接跳过。
+    """
+    if _is_placeholder_href(href):
+        return ""
+    return urljoin(list_url, href)
+
+
+def _record_episode(
+    items: dict[int, EpisodeCatalogItem],
+    container: Tag,
+    anchor: Tag,
+    *,
+    list_url: str,
+    series_id: str,
+    episode_no: int,
+    href: str,
+) -> None:
+    """把一条话次写进 ``items``（同话号保留先到的条目）。"""
+    if episode_no in items:
+        return
+    locked = _is_locked(container)
+    items[episode_no] = EpisodeCatalogItem(
+        episode_no=episode_no,
+        episode_id=f"{series_id}_ep_{episode_no:03d}",
+        title=_extract_title(container, anchor),
+        viewer_url=_viewer_url_for(list_url, href),
+        publish_date=_extract_date(container),
+        is_locked=locked,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -501,11 +655,14 @@ async def _fetch_catalog_page(
     """抓取一个目录页；返回 HTML，404 视为越界返回 ``None``。
 
     ``sleep`` 可注入（测试传空实现即可跳过重试退避），默认仍是 ``asyncio.sleep``。
+    Patch v4.69：按 URL 注入 Naver 专用请求头（``headers_for_url`` 对非 Naver 域名
+    返回空字典，客户端自带的 WEBTOON Referer 保持不变）。
     """
+    headers = headers_for_url(url) or None
     last_error: Exception | None = None
     for attempt in range(retries + 1):
         try:
-            response = await client.get(url)
+            response = await client.get(url, headers=headers)
         except httpx.HTTPError as exc:
             last_error = exc
             if attempt < retries:
@@ -549,11 +706,13 @@ async def fetch_series_catalog(
 
     ``sleep`` 可注入（测试传空实现即可跳过重试退避），默认仍是 ``asyncio.sleep``。
     """
-    resolved_id = series_id or series_id_from_url(list_url)
-    resolved_title = series_title or series_title_from_url(list_url)
+    # Naver 桌面版是 SPA、详情页不是目录页：统一归一化成移动版升序列表页再抓。
+    start_url = normalize_catalog_url(list_url)
+    resolved_id = series_id or series_id_from_url(start_url)
+    resolved_title = series_title or series_title_from_url(start_url)
     items: dict[int, EpisodeCatalogItem] = {}
     visited: set[str] = set()
-    pending: list[str] = [list_url]
+    pending: list[str] = [start_url]
     pages = 0
     title_locked = False
 
@@ -579,9 +738,13 @@ async def fetch_series_catalog(
             for nxt in CatalogParser.parse_page_urls(html, url):
                 if nxt not in visited and nxt not in pending:
                     pending.append(nxt)
+            # 兜底：某些模板的分页按钮不在分页容器里，只认「下一页」也能抓完。
+            next_url = CatalogParser.parse_next_page_url(html, url)
+            if next_url and next_url not in visited and next_url not in pending:
+                pending.append(next_url)
 
     if not items:
-        raise CatalogError(f"目录页未解析到任何话次：{list_url}")
+        raise CatalogError(f"目录页未解析到任何话次：{start_url}")
 
     ordered = sorted(items.values(), key=lambda item: item.episode_no)
     for index, item in enumerate(ordered, start=1):
@@ -590,7 +753,7 @@ async def fetch_series_catalog(
     return SeriesCatalog(
         series_id=resolved_id,
         series_title=resolved_title,
-        list_url=list_url,
+        list_url=start_url,
         episodes=ordered,
     )
 

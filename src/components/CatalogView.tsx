@@ -245,7 +245,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               htmlFor="webtoon-url"
               className="block text-sm font-semibold text-slate-900 mb-1.5"
             >
-              Stage 0 作品目录索引（支持 WEBTOON 列表页或 local:// 本地目录）
+              Stage 0 作品目录索引（支持 WEBTOON、Naver Webtoon 及 local:// 本地目录）
             </label>
             <div className="flex flex-col sm:flex-row gap-2.5">
               <input
@@ -253,7 +253,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 type="url"
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="https://www.webtoons.com/en/action/.../list?title_no=..."
+                placeholder="https://www.webtoons.com/.../list?title_no=... 或 https://comic.naver.com/webtoon/list?titleId=..."
                 className="flex-1 min-w-0 px-3.5 py-2 text-sm font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
               />
               <button

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 import sys
@@ -30,6 +31,8 @@ from core.normalize import (
 from core.schemas import PanelVisionInfo, VisionWindowOutput, save_model
 from providers.image_utils import encode_image_data_url, encode_pil_data_url
 from providers.llm_base import ChatMessage, ContentPart, LLMClient, parse_json_response
+
+logger = logging.getLogger(__name__)
 
 VISION_DIR_NAME = "03_vision"
 PROMPT_FILENAME = "vision_extract.md"
@@ -159,6 +162,50 @@ ACTION_BEAT_KEYWORDS: tuple[str, ...] = (
     "揪住",
     "掐住",
 )
+
+
+#: Patch v4.69：韩文谚文字符区（现代整字 / 初声字母 / 兼容字母）。
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
+
+
+def contains_hangul(text: str) -> bool:
+    """检测文本里是否残留韩文谚文字符。"""
+    return bool(text and _HANGUL_RE.search(text))
+
+
+def panel_untranslated_hangul_fields(panel: PanelVisionInfo) -> list[str]:
+    """列出这一格里仍残留韩文字符的字段名（用于落盘时的排查告警）。
+
+    只检查输出契约里的四个正文字段：``scene_summary`` /
+    ``dialogues[].text`` / ``dialogues[].speaker_guess`` / ``sfx_list``。
+    仅告警、不抛错——保持 vision.json 的结构契约稳定，不让一条漏译阻断流水线。
+    """
+    offenders: list[str] = []
+    if contains_hangul(panel.scene_summary or ""):
+        offenders.append("scene_summary")
+    for index, bubble in enumerate(panel.dialogues or []):
+        if contains_hangul(bubble.text or ""):
+            offenders.append(f"dialogues[{index}].text")
+        if contains_hangul(bubble.speaker_guess or ""):
+            offenders.append(f"dialogues[{index}].speaker_guess")
+    for index, sfx in enumerate(panel.sfx_list or []):
+        if contains_hangul(sfx or ""):
+            offenders.append(f"sfx_list[{index}]")
+    return offenders
+
+
+def warn_untranslated_hangul(panels: Sequence[PanelVisionInfo]) -> list[tuple[str, str]]:
+    """扫描整话面板，对残留韩文字符打 ``logger.warning``；返回 ``(panel_id, 字段)``。"""
+    flagged: list[tuple[str, str]] = []
+    for panel in panels:
+        for field_name in panel_untranslated_hangul_fields(panel):
+            flagged.append((panel.panel_id, field_name))
+            logger.warning(
+                "面板 %s 的 %s 字段仍残留韩文字符（未完成直译），请检查识图输出",
+                panel.panel_id,
+                field_name,
+            )
+    return flagged
 
 
 def infer_action_beat(payload: dict[str, Any]) -> bool:
@@ -2237,6 +2284,8 @@ async def run_stage3(
     for stale in (path, target_dir / "vision_failures.json"):
         if stale.exists():
             stale.unlink()
+    # Patch v4.69：全韩语原版漫画直译护栏——仍残留谚文字符时只告警，不阻断落盘。
+    warn_untranslated_hangul(output.panels)
     save_model(output, path)
     if failures:
         # 不静默丢弃：失败明细单独落盘，并在 stderr 提示

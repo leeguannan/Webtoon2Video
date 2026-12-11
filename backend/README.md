@@ -63,14 +63,14 @@ backend/.venv/bin/python -m pytest backend/tests
 
 ## 测试跑法（分级）
 
-后端共 **2059** 条用例（96 个测试文件，实测 2026-12-09）。默认 `pytest` 行为保持兼容（串行跑全部，含重型 ffmpeg），
+后端共 **2194** 条用例（98 个测试文件，实测 2026-12-11）。默认 `pytest` 行为保持兼容（串行跑全部，含重型 ffmpeg），
 但开发期建议按下表分档执行：
 
 | 档位 | 命令 | 用例数 | 用途 |
 | :--- | :--- | :--- | :--- |
-| 快速回归 | `pytest -n auto -m "not slow"` | 2017 | 日常小改动：纯单测 + API，跳过重型 ffmpeg |
+| 快速回归 | `pytest -n auto -m "not slow"` | 2152 | 日常小改动：纯单测 + API，跳过重型 ffmpeg |
 | 定向验证 | `pytest tests/test_patch_v412_single_beat_tts.py` | 18 | 单句重配 TTS 等指定模块的精确验证 |
-| 全量兜底 | `pytest -n auto --dist loadfile` | 2059 | 改动 s5/s6/s7 媒体链路，或准备提交前必跑 |
+| 全量兜底 | `pytest -n auto --dist loadfile` | 2194 | 改动 s5/s6/s7 媒体链路，或准备提交前必跑 |
 
 > `-n auto` 依赖 `pytest-xdist`（已列入 `[project.optional-dependencies].dev`）。
 > 全量档建议加 `--dist loadfile`：同一文件的用例固定在同一个 worker，
@@ -179,9 +179,9 @@ W2V_PORT=8200 npm run dev
 
 | 模块 | 文件 | 职责 |
 | :--- | :--- | :--- |
-| M2-T0 目录 | `src/stages/s0_catalog.py` | 多作品 `workspace/index.json` 注册表、作品 `catalog.json`、目录页翻页抓取与话号区间解析、`local://` 本地目录导入 |
+| M2-T0 目录 | `src/stages/s0_catalog.py` | 多作品 `workspace/index.json` 注册表、作品 `catalog.json`、目录页翻页抓取与话号区间解析、`local://` 本地目录导入；Naver 目录页 URL 归一化与 `paging_type2` 翻页（PATCH v4.69） |
 | M2-T1 采集 | `src/stages/s1_crawler.py` | 观看页图片直链提取 → 并发下载 → 图片头/内容验损 → 落 `episodes/ep_XXX/01_raw/`；支持 `local://` 本地图片导入 |
-| 共用 HTTP | `src/core/http_client.py` | **Referer 铁律的唯一归属地**：统一注入 `Referer: https://www.webtoons.com/`、`User-Agent`、`Accept`；`local://` URL 工具 |
+| 共用 HTTP | `src/core/http_client.py` | **Referer 铁律的唯一归属地**：统一注入 `Referer: https://www.webtoons.com/`、`User-Agent`、`Accept`；按域名派生 Naver 移动版请求头（`headers_for_url`）；`local://` URL 工具 |
 
 ### Referer 铁律的落点
 
@@ -190,6 +190,13 @@ W2V_PORT=8200 npm run dev
 不各自拼请求头，因此不存在「某条路径漏带 Referer」的可能。
 测试 `test_fetch_series_catalog_sends_referer` 与 `test_download_images_always_sends_referer`
 分别断言目录页请求与图片请求都带该头。
+
+**多站点例外（PATCH v4.69）**：Naver Webtoon（`comic.naver.com` / `m.comic.naver.com`）与
+Naver 漫画图床（`image-comic.pstatic.net` / `shared-comic.pstatic.net`）不能带 WEBTOON 的 Referer，
+且桌面版是前端 SPA、只有移动版才是完整 SSR HTML。这类域名由 `headers_for_url(url)` 派生
+`Referer: https://m.comic.naver.com/` 与移动端 Safari UA，Stage 0 / Stage 1 在**单次请求**上用
+`headers=headers_for_url(url) or None` 覆写；`build_client(target_url=...)` 是同一规则的客户端级入口。
+`DEFAULT_REFERER` 与 `build_client()` 的缺省行为未变，既有断言不受影响。
 
 ### 验损与断点续跑
 

@@ -27,7 +27,7 @@
 
 ## 测试跑法（最重要）
 
-后端共 **2059** 条 pytest 用例（96 个测试文件，实测 2026-12-09），`pytest-xdist` 已装在 `backend/.venv`。
+后端共 **2194** 条 pytest 用例（98 个测试文件，实测 2026-12-11），`pytest-xdist` 已装在 `backend/.venv`。
 **开发期默认只跑快档，交付前再跑一次全量。**
 
 ```bash
@@ -49,7 +49,7 @@ cd backend
   视频编码 `libx264` 为 0 次——这些调用测的正是「裁剪后真实时长」，砍掉会丢断言，故保留。
 - `--dist loadfile` 让同一文件的用例固定在一个 worker，module 级 fixture 不重复执行，
   全量档比默认 `--dist load` 快约 1/3。
-- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 2059 条。
+- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 2194 条。
 
 前端检查：
 
@@ -64,13 +64,13 @@ npm run build           # 构建
 cd backend && /opt/homebrew/bin/ruff check src tests
 ```
 
-### 耗时对比（Apple M3 / 8 核，2026-12-09 实测 2059 条）
+### 耗时对比（Apple M3 / 8 核，2026-12-11 实测 2194 条）
 
 | 场景 | 用例数 | 耗时 |
 | :--- | :--- | :--- |
-| 全量串行 `pytest` | 2059 | 约 1m50s |
-| 快档 `pytest -n auto -m "not slow"` | 2017 | 15~27s（实测 15s） |
-| 全量并发 `pytest -n auto --dist loadfile` | 2059 | 40~80s（实测 55s） |
+| 全量串行 `pytest` | 2194 | 约 1m50s |
+| 快档 `pytest -n auto -m "not slow"` | 2152 | 15~27s（实测 17s） |
+| 全量并发 `pytest -n auto --dist loadfile` | 2194 | 40~80s（实测 40s） |
 
 > 历史基准（v4.4x 时期、880 条时代）：全量串行 5m59s → 58s，全量并发 46s，
 > `--dist loadfile` 再快 1/3 到 30s。用例数翻倍后绝对值上升，但相对收益一致。
@@ -96,5 +96,11 @@ cd backend && /opt/homebrew/bin/ruff check src tests
   （`normalize_tags` / `ensure_minimum_tags` / `normalize_publish_copy`）、`backend/src/web/routes/publish.py`
   （三端点）；改 Prompt 文案前先跑 `tests/test_patch_v467_publish_copy.py`，它断言 Prompt 不含
   书名号包裹的作品名、不含电报式压缩词，且任何脏模型输出都能补齐到 4 个标签。
+- **多站点采集：站点头按域名派生**（v4.69 起）：`Referer: https://www.webtoons.com/` 仍是
+  `core.http_client.build_client()` 的默认注入，不得在 Stage 0 / Stage 1 里各自拼请求头；
+  Naver Webtoon（`comic.naver.com` / `m.comic.naver.com` 与 `*.pstatic.net` 图床）例外，
+  由 `headers_for_url(url)` 派生移动版 `Referer` 与 UA（桌面站是 SPA，只有移动版是 SSR）。
+  改这块先跑 `tests/test_patch_v469_naver_and_kr_translation.py`，它与 `test_s0_catalog.py` /
+  `test_s1_crawler.py` 的逐请求 Referer 断言、v4.13 / v4.56 的 vision prompt 文本断言互相牵制。
 - 提交 / 推送必须由用户显式下令；不要自行 commit 或 push。
 - 测试、ruff、tsc、build 任一不过，不算完成。

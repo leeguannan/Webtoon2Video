@@ -26,7 +26,9 @@
 2. **一次只执行一个原子任务（Single-Task Rule）**：每次只编写 **1 个核心模块 + 1 个单元测试文件**。
 3. **契约绝对锁定（Immutable Schemas）**：`src/core/schemas.py` 锁定后，后续严禁私自改动字段名。
 4. **六条工程铁律**：
-   - 下载 WEBTOON 图片必须携带 `Referer: https://www.webtoons.com/`。
+   - 下载 WEBTOON 图片必须携带 `Referer: https://www.webtoons.com/`；
+     Naver Webtoon（`comic.naver.com` / `m.comic.naver.com` 与 `*.pstatic.net` 图床）例外，
+     由 `core.http_client.headers_for_url()` 派生 `Referer: https://m.comic.naver.com/`（PATCH v4.69）。
    - 禁止把几十张切片拼成超大图直接送给视觉模型，必须先经本地 Stage 2 滑窗切图（`height <= 2400px`）。
    - **多部漫画并行 + 部内串行**：不同 `series_id` 之间彻底并发互不阻塞；同一部漫画内 Stage 1~3 并发，**Stage 4 必须按 `episode_no` 升序加部级互斥锁串行**。
    - **重跑时间旅行隔离**：重跑第 $K$ 话 Stage 4 时，**强制读取第 $K-1$ 话的只读快照 `bible_snapshots/ep_{K-1}.json`**，严禁把第 $K+1$ 话的后续剧透混入。

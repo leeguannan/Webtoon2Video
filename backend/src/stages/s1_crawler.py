@@ -20,7 +20,13 @@ import httpx
 from bs4 import BeautifulSoup
 from PIL import Image
 
-from core.http_client import is_local_url, local_path_from_url, make_local_url
+from core.http_client import (
+    headers_for_url,
+    is_local_url,
+    is_naver_url,
+    local_path_from_url,
+    make_local_url,
+)
 from core.manifest import STAGE_DIR_NAMES
 from core.schemas import EpisodeCatalogItem
 from stages.s0_catalog import iter_local_images
@@ -55,6 +61,20 @@ _PLACEHOLDER_URL_RE = re.compile(
     r"(?:bg_transparency|placeholder|spacer|loading|blank)[^/]*\.(?:jpe?g|png|gif|webp)",
     re.IGNORECASE,
 )
+
+#: Patch v4.69：Naver 观看页会混入分级提示图（``age_15_white.jpg`` 等）等非正片
+#: 静态素材，它们不是漫画页，绝不能落进 ``01_raw/``。只在 Naver 域名上启用，
+#: 不影响既有 WEBTOON 图床的任何 URL。
+_NAVER_NON_COMIC_STATIC_RE = re.compile(
+    r"/static/(?:agerate|images)/"
+    r"|age_(?:\d+|all)_(?:white|black)\.(?:jpe?g|png|gif|webp)$",
+    re.IGNORECASE,
+)
+
+
+def is_non_comic_static_url(url: str) -> bool:
+    """是否是平台的分级提示图 / 静态 UI 素材（只有 Naver 域名需要过滤）。"""
+    return is_naver_url(url) and bool(_NAVER_NON_COMIC_STATIC_RE.search(url))
 
 
 class CrawlerError(RuntimeError):
@@ -136,7 +156,9 @@ def parse_image_urls(html: str) -> list[str]:
     """
     soup = BeautifulSoup(html, "lxml")
     container = soup.select_one(
-        "#_imageList, div._imageList, div.image_list, div.viewer_img, #imageList"
+        "#_imageList, div._imageList, div.image_list, div.viewer_img, #imageList, "
+        # Patch v4.69：Naver 观看页的正片图片全部放在 #toonLayer 里。
+        "#toonLayer, div.toon_view_lst"
     )
     nodes = container.find_all("img") if container is not None else soup.find_all("img")
     urls: list[str] = []
@@ -153,6 +175,8 @@ def parse_image_urls(html: str) -> list[str]:
         if not src or src.startswith("data:"):
             continue
         if _PLACEHOLDER_URL_RE.search(src):
+            continue
+        if is_non_comic_static_url(src):
             continue
         if not _IMAGE_URL_RE.match(src):
             continue
@@ -203,7 +227,7 @@ async def _fetch_and_store(
     deep_verify: bool,
 ) -> tuple[Path | None, str | None]:
     try:
-        response = await client.get(url)
+        response = await client.get(url, headers=headers_for_url(url) or None)
     except httpx.HTTPError as exc:
         return None, f"请求失败：{exc}"
     if response.status_code != 200:
@@ -329,6 +353,16 @@ async def crawl_episode(
         episode_no=episode.episode_no, episode_id=episode.episode_id, raw_dir=target_dir
     )
 
+    if episode.is_locked or not (episode.viewer_url or "").strip():
+        # 付费 / 锁定章节没有正片内容，发请求只会拿到预告页或直接 403。
+        result.failures.append(
+            {
+                "url": episode.viewer_url or "",
+                "error": "该话次为付费/锁定章节，跳过下载",
+            }
+        )
+        return result
+
     if is_local_url(episode.viewer_url):
         local_dir = local_path_from_url(episode.viewer_url)
         local_result = import_local_episode(
@@ -343,8 +377,9 @@ async def crawl_episode(
         result.failures = local_result.failures
         return result
 
+    viewer_headers = headers_for_url(episode.viewer_url) or None
     try:
-        response = await client.get(episode.viewer_url)
+        response = await client.get(episode.viewer_url, headers=viewer_headers)
         response.raise_for_status()
     except httpx.HTTPError as exc:
         result.failures.append({"url": episode.viewer_url, "error": f"观看页抓取失败：{exc}"})
