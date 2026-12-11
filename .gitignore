@@ -34,3 +34,6 @@ backend/assets/sfx/custom/
 
 # ===== 音效批量生成时的旧版备份（仅本机留存，不入库）=====
 backend/assets/sfx/.backup/
+
+# ===== 本机运行时日志（重启脚本输出，不入库）=====
+backend/runtime/
