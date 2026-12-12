@@ -76,6 +76,14 @@ PAN_MAX_SPEED_X_SS = 600.0
 #: Patch v4.30：镜头起止定格时长（秒）——起手与收尾各留一小段静止，
 #: 消除运镜的生硬起停；同时按总帧数收敛，短句不会因为定格而完全不动。
 PAN_HOLD_SECONDS = 0.18
+#: Patch v4.71 收口：横屏长竖格的「舒适阅读宽度」系数。
+#:
+#: 横屏安全框 1360×900 太宽：长竖格若按 ``ss_w`` 铺满，成片宽 1360px，
+#: 而同段 static / zoom_in 里的普通画格等比适配后只有约 690px 宽，
+#: 镜头一切过去就像「突然推近一倍」。这里把竖扫宽度收敛到
+#: ``safe_h * 2 * 1.08``（1920×1080 下 = 1944 超采样 px → 成片约 972px），
+#: 居中留黑，与相邻镜头的尺寸关系才协调。
+LANDSCAPE_TALL_PAN_WIDTH_MARGIN = 1.08
 #: 背景固定质感滤镜（规范明文）：同图放大铺满后高斯模糊 + 暗化降饱和，
 #: 营造沉浸暗调，彻底消除黑/白边生硬感。
 BACKGROUND_BLUR_FILTER = "boxblur=30:4"
@@ -411,6 +419,22 @@ def _pan_plan(
     ratio = src_w / src_h
 
     if vertical:
+        if safe_w > safe_h:
+            # Patch v4.71 收口：横屏的竖扫要单独判。
+            #
+            # 竖屏阈值 ``2 * safe_h * 1.06`` 在横屏下会失效：safe_h=900 时阈值只有
+            # 1908 超采样 px，按 ss_w=2720 换算，**高宽比 0.70 以上的普通画格**
+            # （如 690×900）都会被判成长竖格、铺满 1360px 成片宽，比同段 static
+            # 镜头暴涨接近两倍。横屏改用物理比例判定（>= 1.5 才算长竖格），
+            # 且竖扫宽度收敛到舒适阅读宽度。
+            if src_h / src_w >= TALL_PANEL_RATIO:
+                pan_w = _even(
+                    min(ss_w, safe_h * 2 * LANDSCAPE_TALL_PAN_WIDTH_MARGIN)
+                )
+                scaled_h = pan_w * src_h / src_w
+                return (f"scale={pan_w}:-2:flags=lanczos", fit_pad, pan_w, _even(scaled_h))
+            # 普通画格：与 static / zoom_in 用同一套等比适配，尺寸自然衔接。
+            return (fit_scale, fit_pad, None, None)
         scaled_h = ss_w * src_h / src_w
         if scaled_h > 2 * safe_h * TALL_PAN_SS_MARGIN:
             # 超长竖格：宽度铺满 ss_w，高度等比（必然远超 ss_h），纵向滑动取景。
@@ -480,7 +504,14 @@ def _pan_axis_expressions(
     speed_cap = PAN_MAX_SPEED_Y_SS if vertical else PAN_MAX_SPEED_X_SS
     # Patch v4.52：超采样画布变小（草稿取消 2x 超采样）→ 舒适速度同步等比缩放，
     # 保证扫镜的视觉位移比例与 1080p 完全一致。
-    speed_cap *= max(0.0, float(ss_w) / float(SS_WIDTH))
+    #
+    # Patch v4.71 收口：**必须按对应轴的尺度归一化**。横屏 ss_w=2720、ss_h=1800，
+    # 竖扫若沿用宽度尺度就会被放大 1.33 倍（扫得过快）；竖扫用 ss_h / SS_HEIGHT、
+    # 横扫用 ss_w / SS_WIDTH，两条轴各自对应自己的安全框尺度。
+    # 草稿档无论横竖都是 0.5 倍，位移比例与正式版保持一致。
+    speed_ref = SS_HEIGHT if vertical else SS_WIDTH
+    speed_axis = ss_h if vertical else ss_w
+    speed_cap *= max(0.0, float(speed_axis) / float(speed_ref))
 
     hold = _pan_hold_frames(frames, fps)
     active_frames = max(1, int(frames) - 2 * hold)

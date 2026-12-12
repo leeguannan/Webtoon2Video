@@ -512,7 +512,18 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                   </label>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)] gap-5">
+                {/*
+                  列宽必须跟着画幅走：预览盒是 360px 宽的 16:9（横屏）还是 240px 宽的
+                  9:16（竖屏），与 previewScale = 盒宽 / 目标宽 严格对应。列宽留 240px 时
+                  横屏盒会被压到 240px，但字号仍按 360 计算，预览里的文字和真渲染对不上。
+                */}
+                <div
+                  className={`grid grid-cols-1 gap-5 ${
+                    isLandscapeText
+                      ? 'lg:grid-cols-[360px_minmax(0,1fr)]'
+                      : 'lg:grid-cols-[240px_minmax(0,1fr)]'
+                  }`}
+                >
                   {/* 交互预览盒（竖屏 9:16 / 横屏 16:9） */}
                   <div className="space-y-2">
                     <div

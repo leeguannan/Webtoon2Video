@@ -204,3 +204,83 @@ outro 分支首行仍是 `[{video_label}]fps=...,format=yuv420p[vmain]`，改动
 - **发布封面不写进成片**。它是发布素材（图片文件），不进时间轴。
 - **9:16 作品仍可出片**：把 `video.aspect_ratio` 写成 `"9:16"`、宽高写回
   1080×1920 即可，版式与字幕会走竖屏分支。
+
+---
+
+## 九、收口记录（评审后修复 3 处）
+
+首版交付后评审发现三处问题，均属于「横屏这一支没走通」的同类缺陷，一并收口。
+
+### 9.1 横屏 `pan_down` / `pan_up` 画面暴涨 + 扫速偏快
+
+**症状**：横屏下切到 pan_down，画面突然比前一个 static 镜头宽近一倍；扫镜速度也比竖屏快一截。
+
+**根因有两处**：
+
+1. `_pan_plan` 的长竖格判据是竖屏口径 —— `scaled_h > 2 * safe_h * 1.06`，
+   竖屏 (safe_h=1220) 等于「高宽比 > 1.268 才算长竖格」。搬进横屏后
+   safe_h 只有 900，阈值降到 1908 超采样 px，按 `ss_w=2720` 换算，
+   **高宽比 0.70 以上的普通画格全部被判成长竖格**，于是 `scale=2720`
+   直接铺满成片 1360px；而同段 static / zoom_in 的 690×900 画格等比适配后只有 690px 宽。
+2. `_pan_axis_expressions` 的速度归一化只认宽度尺度 `ss_w / SS_WIDTH`。
+   横屏 `ss_w=2720`、`SS_WIDTH=2040`，竖扫速度被乘了 **1.33 倍**；
+   而竖扫画布高度只有 1800（比竖屏的 2440 小），本该更慢。
+
+**修复**（`backend/src/stages/s7_parts/s7_filters.py`）：
+
+- `_pan_plan` 增加 `safe_w > safe_h` 分支（竖屏分支一字未改）：
+  - 只有 `src_h / src_w >= TALL_PANEL_RATIO`（1.5）才算长竖格；
+  - 长竖格的渲染宽度收敛为 `_even(min(ss_w, safe_h * 2 * 1.08))`，
+    1920×1080 下 = **1944 超采样 px → 成片约 972px 宽**，居中留黑；
+  - 高宽比 < 1.5 的普通画格走 `fit_scale`（等比适配 + 1.16x 余量），
+    与 static / zoom_in 尺寸自然衔接，镜头切过去不再「突然推近」。
+- `_pan_axis_expressions` 的速度基准改成按轴取尺度：
+  竖扫 `ss_h / SS_HEIGHT`、横扫 `ss_w / SS_WIDTH`。
+  竖屏仍 1.0；横屏竖扫 0.738、横扫 1.333；草稿档两轴都是 0.5 倍，
+  位移比例与正式版一致。
+- 新增常量 `LANDSCAPE_TALL_PAN_WIDTH_MARGIN = 1.08`。
+
+**新增单测**（同一测试文件，4 条）：
+
+| 用例 | 断言 |
+| :--- | :--- |
+| `test_landscape_pan_down_normal_panel_uses_fit_scale` | 690×900 走表达式方案，`scale=2720` 不出现 |
+| `test_landscape_pan_down_tall_panel_uses_comfortable_width` | 690×2200 → 画布宽 1944，成片约 972px，且 < 安全宽的 0.8 |
+| `test_landscape_vertical_speed_cap_uses_height_scale` | 竖扫封顶 = 520×1800/2440×(50/30)，横扫仍 = 600×2720/2040×(50/30) |
+| `test_portrait_pan_plan_and_speed_unchanged` | 竖屏长竖格仍铺满 2040、普通画格仍走 fit_scale、速度仍 520 |
+
+### 9.2 发布封面防呆：标题未保存能点生成、过期旧封面能下载
+
+**症状**：改完标题还没点保存，就能点「生成双版封面」（后端会按旧标题出图）；
+生成后改标题，缩略图与「下载竖版/横版 PNG」仍然可点，下载到的是旧标题的图。
+
+**修复**（`src/components/studio/PublishCopyPanel.tsx`）：
+
+- 新增 `coverTitle` 状态，由 `fetchEpisodePublishCovers` / `generateEpisodePublishCovers`
+  返回的 `title` 赋值，记录「画面上这版封面是哪个标题的快照」；
+- 派生 `titleDirty`（输入框与已保存标题不一致）与
+  `coverStale`（已有封面且 `coverTitle !== savedTitle` 或 `titleDirty`）；
+- 「生成双版封面」在 `savedTitle === ''` 或 `titleDirty` 时禁用，`title` 提示说清原因；
+- `coverStale` 时显示「标题已修改，当前封面已过期，请重新生成。（画面上这版对应「…」）」，
+  并把下载链接换成不可点的 `span`（`cursor-not-allowed opacity-50`），
+  **宁可多生成一次，也不让运营发错标题的封面**。
+
+### 9.3 横屏封页文字预览容器宽度不匹配
+
+**症状**：切到横屏封页文字时，预览盒是 16:9 但被外层 `240px` 列宽压住，
+实际只渲染到 240px 宽，而 `previewScale = 360 / 1920` 仍按 360px 算，字号与真渲染对不上。
+
+**修复**（`src/components/SeriesBrandingPanel.tsx`）：外层网格列宽随 `isLandscapeText`
+切换 —— 横屏 `lg:grid-cols-[360px_minmax(0,1fr)]`、竖屏 `lg:grid-cols-[240px_minmax(0,1fr)]`，
+预览盒真实占满 360px，与 `previewScale` 严格一致。
+
+### 9.4 收口后验收
+
+```
+cd backend && /opt/homebrew/bin/ruff check src tests   → All checks passed
+cd backend && pytest tests/test_patch_v471_...py        → 26 passed（新增 4 条 pan 用例）
+cd backend && pytest -n auto -m "not slow"              → 全绿
+cd backend && pytest -n auto --dist loadfile            → exit 0，全量绿
+npx tsc --noEmit                                       → 通过
+npm run build                                          → ✓ built（706.76 kB）
+```

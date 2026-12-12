@@ -58,7 +58,13 @@ from stages.s7_parts.s7_filters import (
     LANDSCAPE_SAFE_ZONE_HEIGHT,
     LANDSCAPE_SS_HEIGHT,
     LANDSCAPE_SS_WIDTH,
+    SAFE_BOX_HEIGHT,
+    SAFE_WIDTH,
+    SS_HEIGHT,
+    SS_WIDTH,
     _layout_geometry,
+    _pan_axis_expressions,
+    _pan_plan,
 )
 from stages.s7_renderer import render_timeline
 from web.server import create_app
@@ -557,3 +563,123 @@ def test_validation_error_when_bad_landscape_text(client: TestClient, tmp_path: 
         json={"cover_landscape_text": {"font_size": "很大"}},
     )
     assert response.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# 8. 收口：横屏 pan_down / pan_up 的尺寸与扫速
+# ---------------------------------------------------------------------------
+#: 1920×1080 的版式几何（与 ``_layout_geometry(1920, 1080)`` 同源）。
+_LS_SAFE_W = LANDSCAPE_SAFE_WIDTH
+_LS_SAFE_H = LANDSCAPE_SAFE_BOX_HEIGHT
+_LS_SS_W = LANDSCAPE_SS_WIDTH
+_LS_SS_H = LANDSCAPE_SS_HEIGHT
+
+
+def _landscape_pan_plan(motion: str, size: tuple[int, int]):
+    return _pan_plan(
+        motion,
+        size,
+        safe_w=_LS_SAFE_W,
+        safe_h=_LS_SAFE_H,
+        ss_w=_LS_SS_W,
+        ss_h=_LS_SS_H,
+    )
+
+
+def test_landscape_pan_down_normal_panel_uses_fit_scale() -> None:
+    """690×900 的普通画格不能触发竖扫：它比 static 镜头暴涨近两倍就是画面事故。"""
+    scale, pad, canvas_w, canvas_h = _landscape_pan_plan("pan_down", (690, 900))
+
+    # 走「等比适配安全框 + 1.16x 余量」的表达式方案，画布运行期才定。
+    assert "min(" in scale
+    assert canvas_w is None and canvas_h is None
+    # 仍是那层防越界的 pad（crop 要求输入不小于取景窗）。
+    assert pad is not None and "pad=w=" in pad
+    # 关键：绝不能出现「宽度直接铺满 2720」的竖扫缩放。
+    assert "scale=2720" not in scale
+
+
+def test_landscape_pan_down_tall_panel_uses_comfortable_width() -> None:
+    """690×2200 长竖格：竖扫宽度收敛到 1944 超采样 px（成片约 972px），居中留黑。"""
+    scale, pad, canvas_w, canvas_h = _landscape_pan_plan("pan_down", (690, 2200))
+
+    # 1944 = _even(min(2720, 900 * 2 * 1.08))
+    assert canvas_w == 1944
+    assert f"scale={canvas_w}:-2" in scale
+    assert canvas_h is not None and canvas_h > _LS_SS_H
+    assert pad is not None
+
+    # 成片里的实际宽度：1944 在 2720 宽的取景窗里占多少，就缩回 1360 的多少。
+    rendered_width = canvas_w / _LS_SS_W * _LS_SAFE_W
+    assert 940 <= rendered_width <= 1000, rendered_width
+    # 比铺满安全框（1360）窄，才不会比旁边的 static 镜头「暴涨一倍」。
+    assert rendered_width < _LS_SAFE_W * 0.8
+
+
+def test_landscape_vertical_speed_cap_uses_height_scale() -> None:
+    """竖扫速度按 ss_h/SS_HEIGHT 归一化，不能被 ss_w=2720 放大 1.33 倍。"""
+    frames, fps = 60, 30
+    x_expr, y_expr = _pan_axis_expressions(
+        "pan_down",
+        frames,
+        fps,
+        pan_start_ratio=None,
+        pan_end_ratio=None,
+        focus_centered=False,
+        canvas_w=1944,
+        canvas_h=4400,
+        ss_w=_LS_SS_W,
+        ss_h=_LS_SS_H,
+    )
+    # 起止定格 5 帧 → 有效运动 50 帧 = 5/3 秒；封顶 = 520 * 1800/2440 * 5/3。
+    expected = 520.0 * (_LS_SS_H / float(SS_HEIGHT)) * (50 / 30)
+    assert f"{expected:.4f}" in y_expr
+    assert x_expr == "(iw-2720)/2"
+
+    # 横扫仍按宽度尺度归一化（不能跟着竖扫一起改）。
+    sweep_x, sweep_y = _pan_axis_expressions(
+        "pan_right",
+        frames,
+        fps,
+        pan_start_ratio=None,
+        pan_end_ratio=None,
+        focus_centered=False,
+        canvas_w=None,
+        canvas_h=_LS_SS_H,
+        ss_w=_LS_SS_W,
+        ss_h=_LS_SS_H,
+    )
+    expected_x = 600.0 * (_LS_SS_W / float(SS_WIDTH)) * (50 / 30)
+    assert f"{expected_x:.4f}" in sweep_x
+    assert sweep_y == "0" 
+
+
+def test_portrait_pan_plan_and_speed_unchanged() -> None:
+    """竖屏分支一字不改：长竖格仍铺满 2040，速度仍按 2440 归一化（=1.0）。"""
+    scale, _pad, canvas_w, canvas_h = _pan_plan(
+        "pan_down", (690, 2200), safe_w=SAFE_WIDTH, safe_h=SAFE_BOX_HEIGHT
+    )
+    assert canvas_w == SS_WIDTH
+    assert "scale=2040" in scale
+    assert canvas_h is not None and canvas_h > SS_HEIGHT
+
+    # 普通画格在竖屏下也走 fit_scale（原逻辑）。
+    # 注意竖屏阈值是按超采样高判的：690×900 在 ss_w=2040 下高 2661 > 2586，
+    # 属于既有「长竖格」口径；这里用 690×800 才落在普通画格分支。
+    normal_scale, _pad2, normal_w, normal_h = _pan_plan(
+        "pan_down", (690, 800), safe_w=SAFE_WIDTH, safe_h=SAFE_BOX_HEIGHT
+    )
+    assert normal_w is None and normal_h is None
+    assert "min(" in normal_scale
+
+    _, y_expr = _pan_axis_expressions(
+        "pan_down",
+        60,
+        30,
+        pan_start_ratio=None,
+        pan_end_ratio=None,
+        focus_centered=False,
+        canvas_w=SS_WIDTH,
+        canvas_h=6500,
+    )
+    assert f"{520.0 * (50 / 30):.4f}" in y_expr

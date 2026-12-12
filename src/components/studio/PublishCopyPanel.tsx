@@ -144,6 +144,13 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
   }>({ portrait: null, landscape: null });
   const [coverBusy, setCoverBusy] = useState(false);
   const [coverWarning, setCoverWarning] = useState<string | null>(null);
+  /**
+   * Patch v4.71 收口：当前缩略图/下载链接对应的标题。
+   *
+   * 后端每版封面都是「某个标题的快照」，标题一旦改过，旧图就直接过期。
+   * 用它和已保存标题比对，才能拦住「改了标题还去下载旧封面」这种防呆漏洞。
+   */
+  const [coverTitle, setCoverTitle] = useState<string | null>(null);
 
   const hydrate = useCallback((copy: EpisodePublishCopy | null) => {
     setSaved(copy);
@@ -177,10 +184,12 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
     // Patch v4.71：封面图是独立产物，读取失败不能让文案面板报错。
     setCovers({ portrait: null, landscape: null });
     setCoverWarning(null);
+    setCoverTitle(null);
     fetchEpisodePublishCovers(episode.episode_id)
       .then((res) => {
         if (!alive) return;
         setCovers(res.covers);
+        setCoverTitle(res.title ?? null);
       })
       .catch(() => {
         /* 忽略：没生成过封面是常态 */
@@ -251,6 +260,7 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
         orientation: 'both',
       });
       setCovers(res.covers);
+      setCoverTitle(res.title ?? null);
       setCoverWarning(res.warning ?? null);
       const count = [res.covers.portrait, res.covers.landscape].filter(Boolean).length;
       setNotice(`已生成 ${count} 版发布封面`);
@@ -260,6 +270,18 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
       setCoverBusy(false);
     }
   }, [episode.episode_id]);
+
+  /**
+   * Patch v4.71 收口：封面有效性与标题的一致性判断。
+   *
+   * ``titleDirty``：输入框里有没保存的修改（后端只会用已保存标题出图）。
+   * ``coverStale``：画面上摆着的封面是旧标题快照——既不能拿去下载，
+   * 也不能拿它继续复用，必须先重新生成。
+   */
+  const savedTitle = (saved?.title ?? '').trim();
+  const titleDirty = title.trim() !== savedTitle;
+  const hasCovers = Boolean(covers.portrait || covers.landscape);
+  const coverStale = hasCovers && (coverTitle === null || coverTitle !== savedTitle || titleDirty);
 
   const handleAddTag = useCallback(() => {
     const value = normalizePublishTag(tagDraft);
@@ -522,9 +544,15 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
                 用**已保存**的发布标题叠在作品封页底图上，竖版与横版各取自己画幅的底图；
                 某一画幅没上传底图就跳过那一版，绝不拿一张硬裁成两版。
               </p>
-              {title.trim() !== saved.title.trim() ? (
+              {titleDirty ? (
                 <p className="text-[11px] text-amber-700">
                   当前标题有未保存修改：请先点「保存修改」，封面图才会用确认后的标题。
+                </p>
+              ) : null}
+              {coverStale ? (
+                <p className="text-[11px] text-amber-700">
+                  标题已修改，当前封面已过期，请重新生成。
+                  {coverTitle ? `（画面上这版对应「${coverTitle}」）` : ''}
                 </p>
               ) : null}
               {coverWarning ? (
@@ -533,13 +561,15 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={coverBusy || saved.title.trim() === ''}
+                  disabled={coverBusy || savedTitle === '' || titleDirty}
                   onClick={() => void handleGenerateCovers()}
                   className={primaryBtnCls}
                   title={
-                    saved.title.trim() === ''
+                    savedTitle === ''
                       ? '请先保存本话发布标题'
-                      : '按已保存标题生成两版封面'
+                      : titleDirty
+                        ? '标题有未保存修改：请先点「保存修改」，否则封面会和标题对不上'
+                        : '按已保存标题生成两版封面'
                   }
                 >
                   {coverBusy ? (
@@ -551,15 +581,27 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
                 </button>
                 {(['portrait', 'landscape'] as PublishCoverOrientation[]).map((orientation) =>
                   covers[orientation] ? (
-                    <a
-                      key={orientation}
-                      href={episodePublishCoverDownloadUrl(episode.episode_id, orientation)}
-                      className={ghostBtnCls}
-                      download
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      下载{orientation === 'portrait' ? '竖版' : '横版'} PNG
-                    </a>
+                    coverStale ? (
+                      // 旧标题的图按住不给下载：宁可多一次生成，也不让运营发错标题的封面。
+                      <span
+                        key={orientation}
+                        className={`${ghostBtnCls} cursor-not-allowed opacity-50`}
+                        title="封面已过期，请按当前标题重新生成后再下载"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        下载{orientation === 'portrait' ? '竖版' : '横版'} PNG
+                      </span>
+                    ) : (
+                      <a
+                        key={orientation}
+                        href={episodePublishCoverDownloadUrl(episode.episode_id, orientation)}
+                        className={ghostBtnCls}
+                        download
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        下载{orientation === 'portrait' ? '竖版' : '横版'} PNG
+                      </a>
+                    )
                   ) : null,
                 )}
               </div>
