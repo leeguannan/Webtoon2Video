@@ -77,6 +77,7 @@ import {
   sfxFileUrl,
 } from '../../api/studioApi';
 import { formatBytes } from '../../utils/format';
+import { PanelImageEditor } from './PanelImageEditor';
 import { PanelZoomModal, type RoleOption, type SaveStatus } from '../PanelZoomModal';
 import {
   CUSTOM_VOICE,
@@ -125,15 +126,92 @@ export type PanelsTabProps = Pick<
   | 'visionDraftSummary'
   | 'visionEditOpen'
   | 'visionSaving'
+  | 'onCropPanelImage'
+  | 'onRestorePanelImage'
+  | 'onSplitPanelImage'
+  | 'onUndoSplitPanels'
+  | 'handleStageRerunClick'
 >;
 
+/**
+ * Patch v4.70：改图回执归一。
+ *
+ * 四个改图回调缺省（只读预览）时返回 null；这里把「后端真的改了原图」
+ * 统一折算成 boolean 交给 PanelImageEditor 收拾编辑态。
+ */
+const panelEditSettled = (result: unknown): boolean => result !== null && result !== undefined;
+
 const PanelsTabImpl: React.FC<PanelsTabProps> = (props) => {
-  const { activePanel, activeTab, config, episode, filteredPanels, jumpToBeatInScript, movePanelSelection, onTogglePanelBlank, onUpdatePanelVision, panelBeatsByPanel, panelFilter, panelListRef, panelQuery, panelSceneOwner, roleNames, saveVisionEdit, setPanelFilter, setPanelQuery, setSelectedPanelId, setShowFocusOverlay, setVisionDraftDialogues, setVisionDraftSummary, setVisionEditOpen, showFocusOverlay, visionDraftDialogues, visionDraftSummary, visionEditOpen, visionSaving } = props;
+  const {
+    activePanel,
+    activeTab,
+    config,
+    episode,
+    filteredPanels,
+    jumpToBeatInScript,
+    movePanelSelection,
+    handleStageRerunClick,
+    onCropPanelImage,
+    onRestorePanelImage,
+    onSplitPanelImage,
+    onTogglePanelBlank,
+    onUndoSplitPanels,
+    onUpdatePanelVision,
+    panelBeatsByPanel,
+    panelFilter,
+    panelListRef,
+    panelQuery,
+    panelSceneOwner,
+    roleNames,
+    saveVisionEdit,
+    setPanelFilter,
+    setPanelQuery,
+    setSelectedPanelId,
+    setShowFocusOverlay,
+    setVisionDraftDialogues,
+    setVisionDraftSummary,
+    setVisionEditOpen,
+    showFocusOverlay,
+    visionDraftDialogues,
+    visionDraftSummary,
+    visionEditOpen,
+    visionSaving,
+  } = props;
   return (
     <>
             {/* TAB 1: Panels & Vision Inspector */}
             {activeTab === 'panels' && activePanel && (
-              <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="p-5 space-y-4">
+                {/* Patch v4.70：S2 审图引导条。
+                    切图刚完成、还没跑过 S3 时，把「先审图再识图」的分步节奏摆在最前面，
+                    主按钮直接触发 S3（与阶段卡片同一套 rerun 逻辑）。 */}
+                {!episode.panels.some((p) => p.has_vision) && (
+                  <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 flex flex-col sm:flex-row sm:items-center gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-900">
+                        <Scissors className="w-3.5 h-3.5" />
+                        Stage 2 切图已完成
+                        <span className="font-mono-tabular text-[11px] font-normal text-blue-700/80">
+                          共 {episode.panels.length} 格
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-blue-900/80 leading-relaxed mt-1">
+                        可先逐格「框选裁剪主体」、对粘连格「横向一刀切分」或「标记跳过废格」，
+                        确认全部画格无误后再运行 Stage 3 视觉抽取。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleStageRerunClick('s3_vision', undefined, 's3_vision')}
+                      className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      确认切图无误，运行 Stage 3 视觉抽取
+                    </button>
+                  </div>
+                )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 {/* 左列：搜索 + 筛选 + 分镜列表 */}
                 <div className="lg:col-span-4 space-y-3">
                   {/* Patch v4.35：搜索 + 四态筛选（原来只能一路往下滚）。 */}
@@ -260,6 +338,14 @@ const PanelsTabImpl: React.FC<PanelsTabProps> = (props) => {
                                   <span>未被引用</span>
                                 )}
                                 {p.is_transition_blank ? <span>已跳过</span> : null}
+                                {p.has_original_backup ? (
+                                  <span className="text-amber-600">已裁剪</span>
+                                ) : null}
+                                {p.has_vision ? (
+                                  <span className="text-emerald-600">已识图</span>
+                                ) : (
+                                  <span>未识图</span>
+                                )}
                               </div>
                               {/* Patch v4.58：识图存疑角标。 */}
                               {(p.vision_warnings?.length ?? 0) > 0 && (
@@ -325,56 +411,125 @@ const PanelsTabImpl: React.FC<PanelsTabProps> = (props) => {
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
                     <div className="bg-slate-900 rounded-xl p-3 flex flex-col items-center">
-                      {/* Patch v4.35：按真实比例渲染。
-                          原来固定 aspect-[3/4] + object-cover 会把长竖图裁掉，
-                          focus_region 覆盖框因此和真实画面完全对不上。 */}
-                      <div
-                        className="relative w-full max-w-[320px] overflow-hidden rounded-lg"
-                        style={{
-                          aspectRatio: `${activePanel.width} / ${activePanel.height}`,
-                          maxHeight: '68vh',
-                        }}
-                      >
-                        <img
-                          src={activePanel.image_url}
-                          alt={activePanel.panel_id}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-contain"
+                      {/* Patch v4.70：Stage 2 审图期的唯一改图入口。
+                          框选裁剪 / 横向切分 / 恢复原图 / 撤销拆分都在这里，
+                          任何画格都可用（不再只限长竖格）。 */}
+                      {onCropPanelImage && onRestorePanelImage && onSplitPanelImage && onUndoSplitPanels ? (
+                        <PanelImageEditor
+                          key={activePanel.panel_id}
+                          panel={activePanel}
+                          canUndoSplit={episode.has_split_backup}
+                          hasVisionResults={episode.panels.some((item) => item.has_vision)}
+                          showFocusOverlay={showFocusOverlay}
+                          setShowFocusOverlay={setShowFocusOverlay}
+                          onCrop={async (box) =>
+                            panelEditSettled(
+                              await onCropPanelImage(episode.episode_id, activePanel.panel_id, box)
+                            )
+                          }
+                          onRestore={async () =>
+                            panelEditSettled(
+                              await onRestorePanelImage(episode.episode_id, activePanel.panel_id)
+                            )
+                          }
+                          onSplit={async (splitY) => {
+                            const result = await onSplitPanelImage(
+                              episode.episode_id,
+                              activePanel.panel_id,
+                              splitY
+                            );
+                            // 拆完整目录会重排编号，原格不再存在——直接选中拆出的第一格，
+                            // 否则右侧预览会停在一个已经不存在的 panel_id 上。
+                            if (result?.panel_ids?.length) {
+                              setSelectedPanelId(result.panel_ids[0]);
+                            }
+                            return result !== null;
+                          }}
+                          onUndoSplit={async () => {
+                            const result = await onUndoSplitPanels(episode.episode_id);
+                            // 撤销后编号回到 p_001…，选中格大概率已不存在，直接落到第一格。
+                            if (result) setSelectedPanelId('p_001');
+                            return result !== null;
+                          }}
                         />
-                        {showFocusOverlay && (
+                      ) : (
+                        <>
+                          {/* 未接入改图回调时（例如只读预览）退回只读渲染。 */}
                           <div
-                            className="absolute border-2 border-amber-400 bg-amber-400/10 pointer-events-none"
+                            className="relative w-full max-w-[320px] overflow-hidden rounded-lg"
                             style={{
-                              left: `${activePanel.focus_region[0] * 100}%`,
-                              top: `${activePanel.focus_region[1] * 100}%`,
-                              width: `${(activePanel.focus_region[2] - activePanel.focus_region[0]) * 100}%`,
-                              height: `${(activePanel.focus_region[3] - activePanel.focus_region[1]) * 100}%`,
+                              aspectRatio: `${activePanel.width} / ${activePanel.height}`,
+                              maxHeight: '68vh',
                             }}
                           >
-                            <span className="inline-block bg-amber-400 text-slate-950 text-[10px] font-mono-tabular font-semibold px-1">
-                              focus_region
+                            <img
+                              src={activePanel.image_url}
+                              alt={activePanel.panel_id}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-contain"
+                            />
+                            {showFocusOverlay && (
+                              <div
+                                className="absolute border-2 border-amber-400 bg-amber-400/10 pointer-events-none"
+                                style={{
+                                  left: `${activePanel.focus_region[0] * 100}%`,
+                                  top: `${activePanel.focus_region[1] * 100}%`,
+                                  width: `${(activePanel.focus_region[2] - activePanel.focus_region[0]) * 100}%`,
+                                  height: `${(activePanel.focus_region[3] - activePanel.focus_region[1]) * 100}%`,
+                                }}
+                              >
+                                <span className="inline-block bg-amber-400 text-slate-950 text-[10px] font-mono-tabular font-semibold px-1">
+                                  focus_region
+                                </span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="w-full flex items-center justify-between mt-3 pt-3 border-t border-slate-800 text-xs text-slate-300">
+                            <label className="inline-flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={showFocusOverlay}
+                                onChange={(e) => setShowFocusOverlay(e.target.checked)}
+                                className="rounded border-slate-600"
+                              />
+                              显示视觉焦点框
+                            </label>
+                            <span className="font-mono-tabular text-slate-400">
+                              [{activePanel.focus_region.map((n) => n.toFixed(2)).join(', ')}]
                             </span>
                           </div>
-                        )}
-                      </div>
-
-                      <div className="w-full flex items-center justify-between mt-3 pt-3 border-t border-slate-800 text-xs text-slate-300">
-                        <label className="inline-flex items-center gap-2 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={showFocusOverlay}
-                            onChange={(e) => setShowFocusOverlay(e.target.checked)}
-                            className="rounded border-slate-600"
-                          />
-                          显示视觉焦点框
-                        </label>
-                        <span className="font-mono-tabular text-slate-400">
-                          [{activePanel.focus_region.map((n) => n.toFixed(2)).join(', ')}]
-                        </span>
-                      </div>
+                        </>
+                      )}
                     </div>
 
                     <div className="space-y-4">
+                      {/* Patch v4.70：还没跑 S3 时，右侧不摆一屏空白。
+                          这里给一句人话指引，并说明「标记废格」现在就能做。 */}
+                      {!activePanel.has_vision && (
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                            <Sparkles className="w-3.5 h-3.5" />
+                            尚未运行 Stage 3 视觉抽取
+                          </div>
+                          <p className="text-[11px] leading-snug text-slate-600">
+                            完成切图检查后点击上方「确认切图无误，运行 Stage 3 视觉抽取」，
+                            即可提取这一格的画面描述与对白。裁掉多余主体、拆开粘连格都属于切图阶段的活，
+                            现在改完再识图最省一次重跑。
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => onTogglePanelBlank(episode.episode_id, activePanel.panel_id)}
+                            className="px-2 py-1 text-[11px] text-slate-600 underline cursor-pointer"
+                          >
+                            {activePanel.is_transition_blank
+                              ? '恢复参与剪辑'
+                              : '标记为过渡废格(跳过)'}
+                          </button>
+                        </div>
+                      )}
+                      {activePanel.has_vision && (
+                      <>
                       {/* Patch v4.58：识图存疑告警卡——逐条列出 Stage 3 后置核查结论。 */}
                       {(activePanel.vision_warnings?.length ?? 0) > 0 && (
                         <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 space-y-1.5">
@@ -496,6 +651,8 @@ const PanelsTabImpl: React.FC<PanelsTabProps> = (props) => {
                       <div className="pt-3 border-t border-slate-100 text-xs text-slate-600">
                         <span>拟声词 (sfx_list)：{activePanel.sfx_list.join(' / ') || '无'}</span>
                       </div>
+                      </>
+                      )}
 
                       {/* Patch v4.35：关联解说句——点一下直接跳到审核台并高亮那一行。 */}
                       <div className="pt-3 border-t border-slate-100">
@@ -525,6 +682,7 @@ const PanelsTabImpl: React.FC<PanelsTabProps> = (props) => {
                     </div>
                   </div>
                 </div>
+              </div>
               </div>
             )}
     </>

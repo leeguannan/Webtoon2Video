@@ -10,7 +10,9 @@ from fastapi import APIRouter, Request
 
 from typing import Any
 
+from core import panel_edit
 from core.io_utils import write_json_atomic
+from core.manifest import ManifestManager
 from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
     EpisodeStoryboard,
     FileResponse,
@@ -18,7 +20,9 @@ from web.server import (  # noqa: F401  门面：复用 server.py 的模块级�
     JobError,
     PANEL_MEDIA_TYPES,
     PANEL_SUFFIXES,
+    PanelCropRequest,
     PanelFlagRequest,
+    PanelSplitRequest,
     Path,
     Query,
     STORYBOARD_MODES,
@@ -250,9 +254,13 @@ async def flag_panel(
     if located is None:
         raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
     series_id, episode_no = located
-    vision_path = view.episode_dir(series_id, episode_no) / "03_vision" / "vision.json"
+    episode_dir = view.episode_dir(series_id, episode_no)
+    vision_path = episode_dir / "03_vision" / "vision.json"
     if not vision_path.is_file():
-        raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
+        # Patch v4.70：只跑到 Stage 2 时也能预先标废格／取消跳过。
+        # 画面描述与对白依赖 Stage 3 的识图结果，此刻没有可改的对象，
+        # 明确拒绝而不是静默丢弃用户输入。
+        return _flag_panel_without_vision(episode_dir, panel_id, payload)
     data = json.loads(vision_path.read_text(encoding="utf-8"))
     panels = data.get("panels") or []
     matched = False
@@ -298,6 +306,7 @@ async def flag_panel(
                 "scene_summary": str(panel.get("scene_summary") or ""),
                 "dialogues": list(panel.get("dialogues") or []),
                 "vision_warnings": list(panel.get("vision_warnings") or []),
+                "has_vision": True,
             }
             matched = True
             break
@@ -311,8 +320,178 @@ async def flag_panel(
             "scene_summary": "",
             "dialogues": [],
             "vision_warnings": [],
+            "has_vision": True,
         }
     return updated
+
+
+def _flag_panel_without_vision(
+    episode_dir: Path, panel_id: str, payload: PanelFlagRequest
+) -> dict[str, Any]:
+    """Stage 2 之后、Stage 3 之前的「预先标记」通道（Patch v4.70）。
+
+    ``02_panels/panels.json`` 是 Stage 2 的事实来源，``stages.s3_vision.blank_panel_ids``
+    直接读它的 ``is_transition_blank`` 并在识图时跳过——所以在跑 S3 之前先把
+    废格标好是有效的，且能让 S3 少跑几十格。
+    """
+    if payload.scene_summary is not None or payload.dialogues is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="请先运行 Stage 3 视觉抽取后再编辑画面描述与台词",
+        )
+    if payload.is_transition_blank is None:
+        raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
+    panels_dir = panel_edit.panels_dir_for(episode_dir)
+    data = panel_edit.load_manifest(panels_dir)
+    items = panel_edit.manifest_items(data)
+    entry = panel_edit.find_manifest_entry(items, panel_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"找不到分镜：{panel_id}")
+    entry["is_transition_blank"] = bool(payload.is_transition_blank)
+    payload_data = dict(data)
+    payload_data["panels"] = items
+    payload_data["panel_count"] = len(items)
+    write_json_atomic(panel_edit.manifest_path(panels_dir), payload_data)
+    return {
+        "panel_id": str(entry.get("panel_id") or panel_id),
+        "is_transition_blank": bool(entry.get("is_transition_blank")),
+        "scene_summary": "",
+        "dialogues": [],
+        "vision_warnings": [],
+        "has_vision": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Patch v4.70：Stage 2 审图期的单格改图（框选裁剪 / 还原 / 横向拆分 / 撤销）
+# ---------------------------------------------------------------------------
+def _locate_episode(request: Request, episode_id: str) -> tuple[str, int, Path]:
+    view = request.app.state.view
+    located = view.find_episode(episode_id)
+    if located is None:
+        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
+    series_id, episode_no = located
+    return series_id, episode_no, view.episode_dir(series_id, episode_no)
+
+
+def _reset_downstream_vision(
+    request: Request, series_id: str, episode_no: int, episode_dir: Path
+) -> bool:
+    """改图后让旧识图失效。
+
+    原图变了而 ``03_vision/vision.json`` 还是老图的结果，下游会「图与描述错位」
+    ——比清空更危险。这里从 ``s3_vision`` 起清理（``02_panels`` 在它上游，
+    由 ``ManifestManager.reset_from_stage`` 的阶段顺序天然保护，绝不会被删）。
+    """
+    view = request.app.state.view
+    has_vision = (episode_dir / "03_vision" / "vision.json").is_file()
+    if not has_vision:
+        return False
+    manager = ManifestManager(
+        view.registry.series_dir(series_id), series_id=series_id
+    )
+    manager.reset_from_stage(
+        episode_no, "s3_vision", include_human_storyboard=False
+    )
+    return True
+
+
+def _panel_payload(panels_dir: Path, panel_id: str) -> dict[str, Any]:
+    """改图后回传给前端的该格最新状态。"""
+    data = panel_edit.load_manifest(panels_dir)
+    items = panel_edit.manifest_items(data)
+    entry = panel_edit.find_manifest_entry(items, panel_id) or {}
+    return {
+        "panel_id": str(entry.get("panel_id") or panel_id),
+        "width": int(entry.get("width") or 0),
+        "height": int(entry.get("height") or 0),
+        "source_slice_range": list(entry.get("source_slice_range") or [0, 0]),
+        "is_tall_panel": bool(entry.get("is_tall_panel")),
+        "is_transition_blank": bool(entry.get("is_transition_blank")),
+        "has_original_backup": panel_edit.has_original_backup(panels_dir, panel_id),
+        "has_vision": False,
+    }
+
+
+@router.post("/api/episodes/{episode_id}/panels/{panel_id}/crop")
+async def crop_panel(
+    request: Request, episode_id: str, panel_id: str, payload: PanelCropRequest
+) -> dict[str, Any]:
+    """框选裁剪主体并覆盖 ``02_panels`` 原图（方式 A，Patch v4.70）。"""
+    series_id, episode_no, episode_dir = _locate_episode(request, episode_id)
+    panels_dir = panel_edit.panels_dir_for(episode_dir)
+    try:
+        result = panel_edit.crop_panel_image(panels_dir, panel_id, payload.box)
+    except panel_edit.PanelEditError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    reset_downstream = _reset_downstream_vision(
+        request, series_id, episode_no, episode_dir
+    )
+    panel = _panel_payload(panels_dir, str(result.get("panel_id") or panel_id))
+    panel["has_original_backup"] = bool(result.get("has_original_backup"))
+    return {"panel": panel, "reset_downstream": reset_downstream}
+
+
+@router.post("/api/episodes/{episode_id}/panels/{panel_id}/restore")
+async def restore_panel(
+    request: Request, episode_id: str, panel_id: str
+) -> dict[str, Any]:
+    """把某一格还原成首次裁剪前的原图（Patch v4.70）。"""
+    series_id, episode_no, episode_dir = _locate_episode(request, episode_id)
+    panels_dir = panel_edit.panels_dir_for(episode_dir)
+    try:
+        panel_edit.restore_panel_image(panels_dir, panel_id)
+    except panel_edit.PanelEditError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    reset_downstream = _reset_downstream_vision(
+        request, series_id, episode_no, episode_dir
+    )
+    panel = _panel_payload(panels_dir, panel_id)
+    panel["has_original_backup"] = False
+    return {"panel": panel, "reset_downstream": reset_downstream}
+
+
+@router.post("/api/episodes/{episode_id}/panels/{panel_id}/split")
+async def split_panel(
+    request: Request, episode_id: str, panel_id: str, payload: PanelSplitRequest
+) -> dict[str, Any]:
+    """横向一刀切分粘连格，并对全目录重新编号（Patch v4.70）。"""
+    series_id, episode_no, episode_dir = _locate_episode(request, episode_id)
+    panels_dir = panel_edit.panels_dir_for(episode_dir)
+    try:
+        result = panel_edit.split_panel_image(panels_dir, panel_id, payload.split_y)
+    except panel_edit.PanelEditError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    reset_downstream = _reset_downstream_vision(
+        request, series_id, episode_no, episode_dir
+    )
+    return {
+        "panel_ids": list(result.get("panel_ids") or []),
+        "panel_count": int(result.get("panel_count") or 0),
+        "split_y": float(result.get("split_y") or 0.0),
+        "can_undo": bool(result.get("can_undo")),
+        "reset_downstream": reset_downstream,
+    }
+
+
+@router.post("/api/episodes/{episode_id}/panels/undo-split")
+async def undo_split_panels(request: Request, episode_id: str) -> dict[str, Any]:
+    """撤销最近一次横向拆分，整目录回滚（Patch v4.70）。"""
+    series_id, episode_no, episode_dir = _locate_episode(request, episode_id)
+    panels_dir = panel_edit.panels_dir_for(episode_dir)
+    try:
+        result = panel_edit.undo_split_panels(panels_dir)
+    except panel_edit.PanelEditError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    reset_downstream = _reset_downstream_vision(
+        request, series_id, episode_no, episode_dir
+    )
+    return {
+        "panel_count": int(result.get("panel_count") or 0),
+        "restored_files": int(result.get("restored_files") or 0),
+        "can_undo": False,
+        "reset_downstream": reset_downstream,
+    }
 
 
 @router.post("/api/episodes/{episode_id}/vision/replace-speaker")

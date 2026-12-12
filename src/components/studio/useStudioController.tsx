@@ -45,6 +45,11 @@ import type {
 } from '../../types/studio';
 import { playPreviewTone, resolveSpokenText } from '../../utils/pronunciation';
 import { auditionBeatTts, calibrateEpisode, compressSceneMontage, fetchCalibrateProgress, fetchSfxLibrary } from '../../api/studioApi';
+import type {
+  PanelEditResponse,
+  PanelSplitResponse,
+  PanelUndoSplitResponse,
+} from '../../api/studioApi';
 import { PanelZoomModal } from '../PanelZoomModal';
 import type { RoleOption, SaveStatus } from '../PanelZoomModal';
 import { groupVoices, useVoicePreview } from '../VoicePicker';
@@ -125,6 +130,29 @@ export interface EpisodeStudioViewProps {
     panelIds?: string[],
     replaceInSummary?: boolean
   ) => Promise<ReplaceVisionSpeakerResponse | null>;
+  /**
+   * Patch v4.70：Stage 2 审图期的单格改图。
+   *
+   * 四个回调都返回后端响应（`reset_downstream` 表示 Stage 3 及下游已被清掉）；
+   * 缺省时前端只做本地提示，不阻断审图。
+   */
+  onCropPanelImage?: (
+    episodeId: string,
+    panelId: string,
+    box: [number, number, number, number]
+  ) => Promise<PanelEditResponse | null>;
+  onRestorePanelImage?: (
+    episodeId: string,
+    panelId: string
+  ) => Promise<PanelEditResponse | null>;
+  onSplitPanelImage?: (
+    episodeId: string,
+    panelId: string,
+    splitY: number
+  ) => Promise<PanelSplitResponse | null>;
+  onUndoSplitPanels?: (
+    episodeId: string
+  ) => Promise<PanelUndoSplitResponse | null>;
   /**
    * 保存解说稿。返回落盘结果（审核台据此决定是否清掉「未保存改动」标记）。
    * triggerFromStage5=true 表示保存后顺带从 Stage 5 重跑配音与出片。
@@ -212,6 +240,10 @@ export function useStudioController(props: EpisodeStudioViewProps) {
     onTogglePanelBlank,
     onUpdatePanelVision,
     onReplaceVisionSpeaker,
+    onCropPanelImage,
+    onRestorePanelImage,
+    onSplitPanelImage,
+    onUndoSplitPanels,
     onUpdateBeats,
     onAutoSaveBeats,
     onCheckCharacters,
@@ -4328,6 +4360,10 @@ export function useStudioController(props: EpisodeStudioViewProps) {
     onTogglePanelBlank,
     onUpdatePanelVision,
     onReplaceVisionSpeaker,
+    onCropPanelImage,
+    onRestorePanelImage,
+    onSplitPanelImage,
+    onUndoSplitPanels,
     onUpdateBeats,
     onAutoSaveBeats,
     onCheckCharacters,

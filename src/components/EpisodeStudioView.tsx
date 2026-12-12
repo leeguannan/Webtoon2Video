@@ -320,8 +320,13 @@ const EpisodeStudioViewImpl: React.FC<EpisodeStudioViewProps> = (props) => {
       visionDraftSummary: s.visionDraftSummary,
       visionEditOpen: s.visionEditOpen,
       visionSaving: s.visionSaving,
+      onCropPanelImage: s.onCropPanelImage,
+      onRestorePanelImage: s.onRestorePanelImage,
+      onSplitPanelImage: s.onSplitPanelImage,
+      onUndoSplitPanels: s.onUndoSplitPanels,
+      handleStageRerunClick: s.handleStageRerunClick,
     }),
-    [s.activePanel, s.activeTab, s.config, s.episode, s.filteredPanels, s.jumpToBeatInScript, s.movePanelSelection, s.onTogglePanelBlank, s.onUpdatePanelVision, s.panelBeatsByPanel, s.panelFilter, s.panelListRef, s.panelQuery, s.panelSceneOwner, s.roleNames, s.saveVisionEdit, s.setPanelFilter, s.setPanelQuery, s.setSelectedPanelId, s.setShowFocusOverlay, s.setVisionDraftDialogues, s.setVisionDraftSummary, s.setVisionEditOpen, s.showFocusOverlay, s.visionDraftDialogues, s.visionDraftSummary, s.visionEditOpen, s.visionSaving],
+    [s.activePanel, s.activeTab, s.config, s.episode, s.filteredPanels, s.jumpToBeatInScript, s.movePanelSelection, s.onTogglePanelBlank, s.onUpdatePanelVision, s.panelBeatsByPanel, s.panelFilter, s.panelListRef, s.panelQuery, s.panelSceneOwner, s.roleNames, s.saveVisionEdit, s.setPanelFilter, s.setPanelQuery, s.setSelectedPanelId, s.setShowFocusOverlay, s.setVisionDraftDialogues, s.setVisionDraftSummary, s.setVisionEditOpen, s.showFocusOverlay, s.visionDraftDialogues, s.visionDraftSummary, s.visionEditOpen, s.visionSaving, s.onCropPanelImage, s.onRestorePanelImage, s.onSplitPanelImage, s.onUndoSplitPanels, s.handleStageRerunClick],
   );
 
   const timelineTabProps = useMemo(
@@ -595,6 +600,68 @@ const EpisodeStudioViewImpl: React.FC<EpisodeStudioViewProps> = (props) => {
                       >
                         {s.outRerunKind === 'draft' ? '正在出草稿…' : '生成草稿 (540p)'}
                       </button>
+                    </>
+                  ) : st.id === 's1_crawler' || st.id === 's2_segmenter' || st.id === 's3_vision' ? (
+                    <>
+                      {/* Patch v4.70：单话按步推进。
+                          - S1：「只跑到切图」= S1→S2 之后就停，让用户先审图；
+                          - S2：「重跑此步 (仅切图)」= 只重切，不往下跑 S3；
+                          - S3：「运行 S3 识图 / 仅跑本步」= 只跑识图，不往下跑 S4。 */}
+                      <button
+                        type="button"
+                        disabled={s.rerunningStage !== null}
+                        onClick={() => void s.handleStageRerunClick(st.id)}
+                        className="w-full py-1 px-2 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:border-blue-400 hover:text-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {s.rerunningStage === st.id ? '正在重跑…' : '从此步重跑'}
+                      </button>
+                      {st.id === 's1_crawler' && (
+                        <button
+                          type="button"
+                          disabled={s.rerunningStage !== null}
+                          onClick={() =>
+                            void s.handleStageRerunClick('s1_crawler', undefined, 's2_segmenter')
+                          }
+                          title="只执行 S1 采集 → S2 切图，切完就停，等你在「分镜与视觉抽取」里审图后再跑 S3"
+                          className="w-full py-1 px-2 text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded hover:border-amber-400 hover:text-amber-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          {s.rerunningStage === 's1_crawler' ? '正在切图…' : '只跑到切图'}
+                        </button>
+                      )}
+                      {st.id === 's2_segmenter' && (
+                        <button
+                          type="button"
+                          disabled={s.rerunningStage !== null}
+                          onClick={() =>
+                            void s.handleStageRerunClick('s2_segmenter', undefined, 's2_segmenter')
+                          }
+                          title="仅重新执行 Stage 2 切图（不自动执行 S3）"
+                          className="w-full py-1 px-2 text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded hover:border-amber-400 hover:text-amber-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          {s.rerunningStage === 's2_segmenter' ? '正在切图…' : '重跑此步 (仅切图)'}
+                        </button>
+                      )}
+                      {st.id === 's3_vision' && (
+                        <button
+                          type="button"
+                          disabled={s.rerunningStage !== null}
+                          onClick={() =>
+                            void s.handleStageRerunClick('s3_vision', undefined, 's3_vision')
+                          }
+                          title="仅执行 Stage 3 视觉抽取（含超高格切片），不自动执行 S4"
+                          className={`w-full py-1 px-2 text-[11px] font-medium border rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                            isDone
+                              ? 'text-slate-700 bg-white border-slate-200 hover:border-blue-400 hover:text-blue-600'
+                              : 'text-emerald-700 bg-emerald-50 border-emerald-200 hover:border-emerald-400 hover:text-emerald-800'
+                          }`}
+                        >
+                          {s.rerunningStage === 's3_vision'
+                            ? '正在识图…'
+                            : isDone
+                              ? '仅跑本步 (S3 识图)'
+                              : '运行 S3 识图'}
+                        </button>
+                      )}
                     </>
                   ) : st.id !== 's5_tts' && st.id !== 's6_timeline' ? (
                     <button

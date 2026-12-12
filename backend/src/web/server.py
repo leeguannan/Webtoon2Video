@@ -182,8 +182,10 @@ from web.schemas import (
     MemoryDraftUpdateRequest as MemoryDraftUpdateRequest,
     MemoryRefreshRequest as MemoryRefreshRequest,
     MemoryUpdateRequest as MemoryUpdateRequest,
+    PanelCropRequest as PanelCropRequest,
     PanelDialoguePatch as PanelDialoguePatch,
     PanelFlagRequest as PanelFlagRequest,
+    PanelSplitRequest as PanelSplitRequest,
     PronunciationRulesRequest as PronunciationRulesRequest,
     PublishCopyUpdateRequest as PublishCopyUpdateRequest,
     RerunRequest as RerunRequest,
@@ -2414,7 +2416,9 @@ def _storyboard_payload(
     """组装镜头编排响应：storyboard 本体 + 每格缩略图/摘要/对白索引。"""
     panels_index: dict[str, dict[str, Any]] = {}
     file_by_id = {
-        item["panel_id"]: Path(item["image_url"]).name
+        # Patch v4.70：panels() 的 image_url 现在带 ``?v=`` 缓存击穿参数，
+        # 取文件名前必须先剥掉 query，否则会拼出 ``p_001.png?v=...`` 这种假文件名。
+        item["panel_id"]: Path(str(item["image_url"]).split("?", 1)[0]).name
         for item in view.panels(series_id, episode_no)
     }
     for panel in view._vision_panels(view.episode_dir(series_id, episode_no)):

@@ -470,3 +470,106 @@ export async function saveEpisodePublishCopy(
     },
   );
 }
+
+// ---------------------------------------------------------------------------
+// Patch v4.70：Stage 2 审图期的单格改图（框选裁剪 / 还原 / 横向拆分 / 撤销）
+// ---------------------------------------------------------------------------
+/** 改图后回传的单格最新状态（与 ``02_panels/panels.json`` 同步）。 */
+export interface PanelEditPanelState {
+  panel_id: string;
+  width: number;
+  height: number;
+  source_slice_range: [number, number];
+  is_tall_panel: boolean;
+  is_transition_blank: boolean;
+  has_original_backup: boolean;
+  has_vision: boolean;
+}
+
+/**
+ * 改图响应。
+ *
+ * ``reset_downstream`` 为真表示后端已经把本话的 ``03_vision`` 及下游产物清掉
+ * ——原图变了，旧识图结果不再对得上，必须重跑 Stage 3。
+ */
+export interface PanelEditResponse {
+  panel: PanelEditPanelState;
+  reset_downstream: boolean;
+}
+
+/** 横向拆分响应：拆完会整目录重排编号，前端要按新 ID 重新拉取面板列表。 */
+export interface PanelSplitResponse {
+  panel_ids: string[];
+  panel_count: number;
+  split_y: number;
+  can_undo: boolean;
+  reset_downstream: boolean;
+}
+
+/** 撤销拆分响应。 */
+export interface PanelUndoSplitResponse {
+  panel_count: number;
+  restored_files: number;
+  can_undo: boolean;
+  reset_downstream: boolean;
+}
+
+/**
+ * 框选裁剪某一格的主体，覆盖 ``02_panels`` 原图（首次裁剪会备份原图）。
+ *
+ * ``box`` 是归一化坐标 ``[x1, y1, x2, y2]``（相对当前图片宽高）。
+ * 坐标越界或裁完不足 32px 时后端返回 400。
+ */
+export async function cropPanelImage(
+  episodeId: string,
+  panelId: string,
+  box: [number, number, number, number],
+): Promise<PanelEditResponse> {
+  return request<PanelEditResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/panels/${encodeURIComponent(panelId)}/crop`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ box }),
+    },
+  );
+}
+
+/** 把某一格还原成首次裁剪前的原图；没有备份时后端返回 400。 */
+export async function restorePanelImage(
+  episodeId: string,
+  panelId: string,
+): Promise<PanelEditResponse> {
+  return request<PanelEditResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/panels/${encodeURIComponent(panelId)}/restore`,
+    { method: 'POST' },
+  );
+}
+
+/**
+ * 横向一刀把粘连格切成上下两格；切完整目录重新编号为 ``p_001..p_N``。
+ *
+ * ``splitY`` 是归一化切分点（0 = 顶边，1 = 底边），允许 0.03~0.97。
+ */
+export async function splitPanelImage(
+  episodeId: string,
+  panelId: string,
+  splitY: number,
+): Promise<PanelSplitResponse> {
+  return request<PanelSplitResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/panels/${encodeURIComponent(panelId)}/split`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ split_y: splitY }),
+    },
+  );
+}
+
+/** 撤销最近一次横向拆分，整目录回滚到拆分前（含原图与编号）。 */
+export async function undoSplitPanels(
+  episodeId: string,
+): Promise<PanelUndoSplitResponse> {
+  return request<PanelUndoSplitResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/panels/undo-split`,
+    { method: 'POST' },
+  );
+}

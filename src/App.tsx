@@ -63,11 +63,20 @@ import { ConfigDictView } from './components/ConfigDictView';
 import { MemoryView } from './components/MemoryView';
 import { SfxLibraryView } from './components/SfxLibraryView';
 import {
+  cropPanelImage,
   fetchSfxLibrary,
   fetchStyleProfiles,
   fetchSeriesStyleProfile,
+  restorePanelImage,
+  splitPanelImage,
   suggestStyleProfile,
+  undoSplitPanels,
   updateSeriesStyleProfile,
+} from './api/studioApi';
+import type {
+  PanelEditResponse,
+  PanelSplitResponse,
+  PanelUndoSplitResponse,
 } from './api/studioApi';
 import {
   getDesktopNotificationPermission,
@@ -1185,6 +1194,94 @@ export default function App() {
   };
 
   /**
+   * Patch v4.70：Stage 2 审图期的单格改图（框选裁剪 / 还原 / 横向拆分 / 撤销）。
+   *
+   * 四个动作都会**物理改写** `02_panels` 原图并让 `03_vision` 及下游失效，
+   * 所以成功后必须整话刷新（`image_url` 带新的 mtime 版本参数，缩略图才能刷掉）。
+   * 拆分还会整目录重排编号，选中格要靠调用方按新 ID 重选。
+   */
+  const seriesIdOfEpisode = useCallback((episodeId: string): string => {
+    for (const series of seriesRef.current) {
+      if (series.episodes.some((ep) => ep.episode_id === episodeId)) {
+        return series.series_id;
+      }
+    }
+    return '';
+  }, []);
+
+  const afterPanelEdit = useCallback(
+    async (episodeId: string, resetDownstream: boolean) => {
+      const seriesId = seriesIdOfEpisode(episodeId);
+      if (seriesId) await refreshSeries(seriesId);
+      if (resetDownstream) {
+        showToast('原图已改动，Stage 3 识图与下游结果已重置，请重跑 Stage 3');
+      }
+    },
+    [refreshSeries, seriesIdOfEpisode]
+  );
+
+  const handleCropPanelImage = async (
+    episodeId: string,
+    panelId: string,
+    box: [number, number, number, number]
+  ): Promise<PanelEditResponse | null> => {
+    try {
+      const res = await cropPanelImage(episodeId, panelId, box);
+      await afterPanelEdit(episodeId, res.reset_downstream);
+      showToast(`已裁剪 ${panelId}（可随时点「恢复原图」还原）`);
+      return res;
+    } catch (err) {
+      reportError('裁剪分镜失败', err);
+      return null;
+    }
+  };
+
+  const handleRestorePanelImage = async (
+    episodeId: string,
+    panelId: string
+  ): Promise<PanelEditResponse | null> => {
+    try {
+      const res = await restorePanelImage(episodeId, panelId);
+      await afterPanelEdit(episodeId, res.reset_downstream);
+      showToast(`已恢复 ${panelId} 的原图`);
+      return res;
+    } catch (err) {
+      reportError('恢复分镜原图失败', err);
+      return null;
+    }
+  };
+
+  const handleSplitPanelImage = async (
+    episodeId: string,
+    panelId: string,
+    splitY: number
+  ): Promise<PanelSplitResponse | null> => {
+    try {
+      const res = await splitPanelImage(episodeId, panelId, splitY);
+      await afterPanelEdit(episodeId, res.reset_downstream);
+      showToast(`已一分为二，本话现在共 ${res.panel_count} 格`);
+      return res;
+    } catch (err) {
+      reportError('拆分分镜失败', err);
+      return null;
+    }
+  };
+
+  const handleUndoSplitPanels = async (
+    episodeId: string
+  ): Promise<PanelUndoSplitResponse | null> => {
+    try {
+      const res = await undoSplitPanels(episodeId);
+      await afterPanelEdit(episodeId, res.reset_downstream);
+      showToast(`已撤销上次拆分，恢复到 ${res.panel_count} 格`);
+      return res;
+    } catch (err) {
+      reportError('撤销拆分失败', err);
+      return null;
+    }
+  };
+
+  /**
    * 保存解说稿。
    *
    * 返回落盘结果：审核台据此决定要不要清掉「有未保存改动」标记，
@@ -2081,6 +2178,10 @@ export default function App() {
               onTogglePanelBlank={handleTogglePanelBlank}
               onUpdatePanelVision={handleUpdatePanelVision}
               onReplaceVisionSpeaker={handleReplaceVisionSpeaker}
+              onCropPanelImage={handleCropPanelImage}
+              onRestorePanelImage={handleRestorePanelImage}
+              onSplitPanelImage={handleSplitPanelImage}
+              onUndoSplitPanels={handleUndoSplitPanels}
               onUpdateBeats={handleUpdateBeats}
               onAutoSaveBeats={handleAutoSaveBeats}
               onCheckCharacters={handleCheckCharacters}

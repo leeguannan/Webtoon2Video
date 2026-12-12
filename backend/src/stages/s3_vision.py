@@ -109,6 +109,10 @@ NON_STORY_BANNER_TYPES = frozenset({"copyright_notice", "promo_banner"})
 #: Patch v3.0-6：只含拟声词特效的画格（同样不进剧本）。
 NON_STORY_SFX_TYPES = frozenset({"sfx_only"})
 
+#: Patch v4.70：超高格多切片合并时，主场焦点框最理想占整格的比例。
+#: 只用排序，不做硬过滤——太满（≈整格）说明模型没真框，太空说明框太小。
+_FOCUS_TARGET_AREA = 0.35
+
 #: Patch v4.56：角色性别 → prompt 硬标签。识图模型据此做跨性别互斥，
 #: 严禁把男性角色的台词/动作张冠李戴到女性角色（或反之）。
 _GENDER_TAG: dict[str, str] = {
@@ -869,6 +873,57 @@ def _tile_shape_text(tile: PanelTile) -> str:
     )
 
 
+def _rank_focus_candidate(
+    tile: PanelTile, payload: dict[str, Any]
+) -> tuple[tuple[int, int, float, float, float], tuple[float, float, float, float]] | None:
+    """把一个切片的 ``focus_region`` 换算成整格坐标并给出排序键（Patch v4.70）。
+
+    排序键越小越优，依次是：
+
+    1. 该切片是否纯字卡（字卡里没有人物，框出来的是标题字，不是主体）；
+    2. 该切片是否只剩拟声词（同样没有主体）；
+    3. 该切片抽到的对白条数（有对白的地方通常正是人物在说话）；
+    4. 区域面积偏离「主体框该有的比例」的程度（太满 = 模型没真框，
+       太空 = 框了颗扣子，都不适合当焦点）。
+
+    返回 ``None`` 表示该切片没有可用的 focus_region（缺失 / 不是 4 元组 /
+    坐标反了 / 越界），调用方跳过即可。
+    """
+    region = payload.get("focus_region")
+    if not isinstance(region, (list, tuple)) or len(region) != 4:
+        return None
+    try:
+        x1, y1, x2, y2 = (float(v) for v in region)
+    except (TypeError, ValueError):
+        return None
+    if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+        return None
+    span = max(1, tile.bottom - tile.top)
+    total = max(1, tile.total_height)
+    # 切片内归一化坐标 → 整格归一化坐标
+    gy1 = (tile.top + y1 * span) / total
+    gy2 = (tile.top + y2 * span) / total
+    mapped = (x1, min(gy1, gy2), x2, max(gy1, gy2))
+    area = max(0.0, x2 - x1) * max(0.0, mapped[3] - mapped[1])
+    if area >= 0.98:
+        # 几乎覆盖整格 = 模型其实没给主体框，别拿它当焦点。
+        area_deviation = 1.0
+    else:
+        area_deviation = abs(area - _FOCUS_TARGET_AREA)
+    dialogue_count = 0
+    for item in payload.get("dialogues") or []:
+        if isinstance(item, dict) and str(item.get("text") or "").strip():
+            dialogue_count += 1
+    rank = (
+        1 if payload.get("is_pure_text_card") else 0,
+        1 if str(payload.get("non_story_type") or "none") in NON_STORY_SFX_TYPES else 0,
+        float(-dialogue_count),
+        area_deviation,
+        float(tile.index),
+    )
+    return rank, mapped
+
+
 def _merge_tile_payloads(
     panel_id: str, tile_payloads: list[tuple[PanelTile, dict[str, Any]]]
 ) -> dict[str, Any]:
@@ -877,7 +932,8 @@ def _merge_tile_payloads(
     * ``scene_summary``：按段顺序拼接（去重相邻重复）；
     * ``dialogues``：按 (说话人, 原文) 去重（切片重叠区会重复抽到同一条气泡）；
     * ``sfx_list``：去重保序；
-    * ``focus_region``：把切片内的归一化坐标映射回整格坐标；
+    * ``focus_region``：把切片内的归一化坐标映射回整格坐标，并在所有切片
+      的候选里**择优**（Patch v4.70：不再无条件锁定第一片）；
     * ``is_transition_blank``：全部切片都是空白才算空白；
     * ``non_story_type``：任一切片是版权/推广页即整体按该类型处理；
       ``sfx_only`` 则严格得多——只有**所有有效（非空白）切片都只剩拟声词**
@@ -891,7 +947,12 @@ def _merge_tile_payloads(
     seen_dialogues: set[tuple[str, str]] = set()
     sfx_list: list[str] = []
     seen_sfx: set[str] = set()
-    focus_region: tuple[float, float, float, float] | None = None
+    #: Patch v4.70：各切片的 focus_region 候选（已映射回整格坐标）及其排序键。
+    #: 旧实现 ``if focus_region is None`` 永远锁死第 1 片，超长格的核心人物
+    #: 若在第 2 段之后，裁出来的焦点区就始终停在最顶部那片纯字卡上。
+    focus_candidates: list[
+        tuple[tuple[int, int, float], tuple[float, float, float, float]]
+    ] = []
     non_story_type = "none"
     blank_flags: list[bool] = []
     #: 每个「有效切片」（非空白）是否自报 sfx_only。
@@ -929,15 +990,6 @@ def _merge_tile_payloads(
             if text and text not in seen_sfx:
                 seen_sfx.add(text)
                 sfx_list.append(text)
-        if focus_region is None:
-            region = payload.get("focus_region")
-            if isinstance(region, (list, tuple)) and len(region) == 4:
-                x1, y1, x2, y2 = (float(v) for v in region)
-                span = max(1, tile.bottom - tile.top)
-                # 切片内归一化坐标 → 整格归一化坐标
-                gy1 = (tile.top + y1 * span) / max(1, tile.total_height)
-                gy2 = (tile.top + y2 * span) / max(1, tile.total_height)
-                focus_region = (x1, min(gy1, gy2), x2, max(gy1, gy2))
         raw_non_story = str(payload.get("non_story_type") or "none")
         if raw_non_story in NON_STORY_BANNER_TYPES:
             # 版权/推广页仍保持「任一切片命中即整格命中」的强判定。
@@ -947,6 +999,9 @@ def _merge_tile_payloads(
             valid_sfx_flags.append(raw_non_story in NON_STORY_SFX_TYPES)
             valid_text_card_flags.append(bool(payload.get("is_pure_text_card")))
             valid_action_flags.append(infer_action_beat(payload))
+            ranked = _rank_focus_candidate(tile, payload)
+            if ranked is not None:
+                focus_candidates.append(ranked)
         # Patch v4.56：收集时空类型；兼容旧版只给布尔 is_flashback 的切片。
         raw_timeline = str(payload.get("timeline_type") or "").strip().lower()
         if raw_timeline in TIMELINE_TYPES:
@@ -974,12 +1029,16 @@ def _merge_tile_payloads(
         and non_story_type == "none"
     )
 
+    #: Patch v4.70：在全部有效切片的候选里择优，而不是永取第一片。
+    #: 第 1 片常常是纯字卡或只有拟声词，核心人物在更下面。
+    best_focus = min(focus_candidates, key=lambda item: item[0])[1] if focus_candidates else None
+
     merged: dict[str, Any] = {
         "panel_id": panel_id,
         "scene_summary": " ".join(summaries),
         "dialogues": dialogues,
         "sfx_list": sfx_list,
-        "focus_region": list(focus_region) if focus_region else None,
+        "focus_region": list(best_focus) if best_focus else None,
         "is_transition_blank": bool(blank_flags) and all(blank_flags),
         "non_story_type": non_story_type,
         "is_pure_text_card": is_pure_text_card,

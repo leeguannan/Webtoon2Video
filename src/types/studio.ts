@@ -86,6 +86,10 @@ export interface PanelItem {
   timeline_type?: 'present' | 'flashback' | 'dream' | 'unknown';
   /** Patch v4.58：Stage 3 后置核查告警（性别/外貌冲突、未出场说话人等）。 */
   vision_warnings?: string[];
+  /** Patch v4.70：该格有「裁剪前原图」备份，可一键还原。 */
+  has_original_backup?: boolean;
+  /** Patch v4.70：该格已经过 Stage 3 识图（否则前端显示「待识图」空态）。 */
+  has_vision?: boolean;
 }
 
 /** 一条 beat 的配音落点（后端 Stage 5 解析结果，Patch v3.4）。 */
@@ -670,6 +674,8 @@ export interface EpisodeItem {
   blocked_by_episode_no?: number | null;
   /** Patch v4.67：单话「AI 发布文案」（尚未生成过时为 null）。 */
   publish_copy: EpisodePublishCopy | null;
+  /** Patch v4.70：存在可撤销的横向拆分快照（审图台显示「撤销上次拆分」）。 */
+  has_split_backup?: boolean;
 }
 
 /**

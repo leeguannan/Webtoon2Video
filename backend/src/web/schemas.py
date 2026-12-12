@@ -190,6 +190,25 @@ class PanelFlagRequest(BaseModel):
     clear_warnings: bool = False
 
 
+class PanelCropRequest(BaseModel):
+    """``POST /api/episodes/{ep_id}/panels/{panel_id}/crop`` 请求体（Patch v4.70）。
+
+    ``box`` 是归一化坐标 ``[x1, y1, x2, y2]``（相对当前原图的宽高），
+    由前端在预览容器里拖框得出。越界与「裁完不足 32px」由服务端再校验一次。
+    """
+
+    box: tuple[float, float, float, float]
+
+
+class PanelSplitRequest(BaseModel):
+    """``POST /api/episodes/{ep_id}/panels/{panel_id}/split`` 请求体（Patch v4.70）。
+
+    ``split_y`` 是归一化的纵向切分点（0 = 顶边，1 = 底边），允许区间 0.03~0.97。
+    """
+
+    split_y: float
+
+
 class VisionReplaceSpeakerRequest(BaseModel):
     """``POST /api/episodes/{ep_id}/vision/replace-speaker`` 请求体（Patch v4.58）。"""
 

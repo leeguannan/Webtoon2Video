@@ -18,6 +18,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from core import panel_edit
 from core.branding_render import load_episode_render_options
 from core.config import (
     AppConfig,
@@ -96,6 +97,19 @@ def _probe_video_geometry(path: Path) -> dict[str, Any]:
         }
     except (OSError, ValueError, json.JSONDecodeError):
         return {}
+
+
+def _panel_mtime_ns(panels_dir: Path, name: str) -> int:
+    """面板图片的修改时间戳（纳秒），用作 ``image_url`` 的缓存击穿参数。
+
+    Patch v4.70：原图被裁剪 / 还原 / 拆分后文件名不变，只靠 URL 无法让
+    浏览器与 ``02_panels/.thumbs`` 的旧缓存失效。文件不存在时退回 0
+    （此时图片本就加载不出来，URL 里带 0 不会更糟）。
+    """
+    try:
+        return int((panels_dir / name).stat().st_mtime_ns)
+    except OSError:
+        return 0
 
 
 class WorkspaceView:
@@ -261,6 +275,10 @@ class WorkspaceView:
             ),
             "stages": stages,
             "panels": panels,
+            # Patch v4.70：审图台据此决定要不要显示「撤销上次拆分」。
+            "has_split_backup": panel_edit.has_split_backup(
+                episode_dir / panel_edit.PANELS_DIRNAME
+            ),
             "beats": beats,
             "render_options": load_episode_render_options(episode_dir).model_dump(),
             # Patch v4.52：正式高清 / 审片草稿的出片状态（前端据此显示徽章与按钮）。
@@ -613,7 +631,16 @@ class WorkspaceView:
                     "image_url": (
                         f"/workspace/{series_id}/episodes/ep_{episode_no:03d}"
                         f"/02_panels/{Path(meta.image_path).name}"
+                        # Patch v4.70：带上文件修改时间戳，裁剪/拆分/还原后
+                        # 浏览器与 .thumbs 缓存都会失效重取（panelThumbUrl 只替换
+                        # w 参数，不认识的 v 参数会原样保留）。
+                        f"?v={_panel_mtime_ns(panels_dir, Path(meta.image_path).name)}"
                     ),
+                    # Patch v4.70：供审图台显示「恢复原图」与「是否已跑识图」。
+                    "has_original_backup": panel_edit.has_original_backup(
+                        panels_dir, stem
+                    ),
+                    "has_vision": vision is not None,
                     "width": meta.width,
                     "height": meta.height,
                     "source_slice_range": list(meta.source_slice_range),
