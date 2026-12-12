@@ -465,9 +465,15 @@ async def get_episode_memory_draft(request: Request, episode_id: str) -> dict[st
         )
 
     manager = StoryBibleManager(series_dir, series_id=series_id)
+    # Patch v4.72：可勾选回收的开放伏笔必须按「本话之前」的基线裁剪，
+    # 否则本话自己新埋的伏笔、以及后续话次才登记的伏笔都会混进候选清单。
+    # 注意必须走 resolve_base_bible（快照优先 / live 兜底），与 Stage 4 撰稿
+    # 看到的伏笔口径保持一致；_filtered_live 还会把「本话才解决」的旧伏笔
+    # 还原成 open，保证重跑同一话时仍能再次勾选。
+    base, _ = manager.resolve_base_bible(episode_no)
     open_threads = [
         thread.model_dump()
-        for thread in manager.bible.plot_threads
+        for thread in base.plot_threads
         if thread.status == "open"
     ]
     catalog = view.catalog(series_id)

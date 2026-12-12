@@ -370,6 +370,17 @@ class ManifestManager:
                 _remove_file(
                     self.series_dir / "bible_snapshots" / f"ep_{episode_no:03d}.json"
                 )
+                # Patch v4.72：清理 S4 时同步回滚本话写入的全局记忆体。
+                # 进入该分支即意味着 S4 产物被清（from_stage 为 S1~S4 之一），
+                # 本话的详摘 / 新建角色 / 伏笔变更都应从 story_bible.json 撤回。
+                if (self.series_dir / "story_bible.json").is_file():
+                    # 循环依赖规避：core.memory 不反向依赖 core.manifest，
+                    # 故在此处按需局部导入。
+                    from core.memory import StoryBibleManager
+
+                    StoryBibleManager(
+                        self.series_dir, series_id=self.series_id
+                    ).rollback_episode(episode_no)
             else:
                 if stage == "s5_tts" and preserve_tts_cache:
                     # Patch v4.16：Stage 5 重跑时保留音频合成缓存目录，

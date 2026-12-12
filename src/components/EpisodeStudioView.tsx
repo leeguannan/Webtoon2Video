@@ -399,6 +399,14 @@ const EpisodeStudioViewImpl: React.FC<EpisodeStudioViewProps> = (props) => {
           episodeId={s.episode.episode_id}
           onCommitted={s.onMemoryCommitted}
           onNavigateNext={s.onNavigateEpisode}
+          // Patch v4.72：同话「清理重置 S4」或「重跑 S4」后让记忆卡自动重拉。
+          // 记忆状态 / 剧本条数 / S4 阶段状态任一变化都说明后端产物已变；
+          // 带上 episode_id 保证切话时也一定触发。
+          refreshKey={`${s.episode.episode_id}:${s.episode.memory_status}:${
+            s.episode.beats.length
+          }:${
+            s.episode.stages.find((item) => item.id === 's4_scriptwriter')?.status ?? 'none'
+          }`}
         />
       ) : null}
       {/* 8-Step Interactive Pipeline Stepper */}

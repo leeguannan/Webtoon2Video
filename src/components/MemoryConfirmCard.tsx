@@ -44,6 +44,15 @@ interface MemoryConfirmCardProps {
   onCommitted?: () => void;
   /** 利用后端返回的 next_episode_id 跳到下一话确认卡。 */
   onNavigateNext?: (nextEpisodeId: string) => void;
+  /**
+   * Patch v4.72：外部刷新信号。
+   *
+   * 同话「清理重置 S4」或「重跑 S4」完成后，父组件把这个值改成新的
+   * （例如带上 memory_status / beats 条数 / S4 阶段状态），卡片便重新拉一次
+   * ``/memory-draft``，让摘要、角色、伏笔与最新后端产物对齐——否则卡片会
+   * 一直停留在旧数据上，看起来像「清理没生效」。
+   */
+  refreshKey?: string | number;
 }
 
 type Gender = 'male' | 'female' | 'unknown';
@@ -133,6 +142,7 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
   episodeId,
   onCommitted,
   onNavigateNext,
+  refreshKey,
 }) => {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -190,7 +200,9 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
 
   useEffect(() => {
     void load();
-  }, [load]);
+    // Patch v4.72：refreshKey 变化（同话清理重置 S4 / 重跑 S4 完成）时重新拉取，
+    // 让卡片同步到最新后端产物；切话时 load 本身已变化，effect 仍只跑一次。
+  }, [load, refreshKey]);
 
   /** 收集当前编辑态为后端草稿更新载荷。 */
   const buildPayload = useCallback(() => {

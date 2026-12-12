@@ -56,49 +56,260 @@ def _quote_core(quote: str) -> str:
 
 
 
+#: Patch v4.72：短台词（核心文本不超过该长度）必须**完整**出现才算念到。
+SHORT_QUOTE_CORE_MAX = 8
+#: Patch v4.72：长台词除完整包含外，还接受「头 8 字 + 尾 6 字」双锚点同时命中
+#: （中间被 TTS 断句/语气词切开时仍能判为念到，但只靠开头撞车不再算通过）。
+QUOTE_ANCHOR_HEAD = 8
+QUOTE_ANCHOR_TAIL = 6
+
+
+def _scene_hit_beats(
+    beats: Sequence[dict[str, Any]],
+    scene: StoryboardScene,
+) -> list[dict[str, Any]]:
+    """命中某幕 ``panel_ids`` 的解说句。"""
+    panel_ids = set(scene.panel_ids or [])
+    return [
+        beat
+        for beat in beats
+        if panel_ids & set(coerce_str_list(beat.get("target_panel_ids") or []))
+    ]
+
+
+def _scene_spoken_text(hit: Sequence[dict[str, Any]]) -> str:
+    """把命中幕的解说句拼成一段去标点的「已念文本」。"""
+    return _strip_punctuation(
+        " ".join(
+            f"{coerce_str(beat.get('narration_text'))}"
+            f"{coerce_str(beat.get('tts_text'))}"
+            for beat in hit
+        )
+    )
+
+
+def _quote_spoken(core: str, spoken: str) -> bool:
+    """Patch v4.72：判断一句必保原话是否真的被念到。
+
+    * 短句（``len(core) <= SHORT_QUOTE_CORE_MAX``）：必须整句出现在 ``spoken`` 里；
+    * 长句：整句包含，或「头 8 字 + 尾 6 字」双锚点同时命中。
+
+    旧实现只要求「前 6 字」出现就算通过——长句的前 6 字极容易在旁白里
+    被顺带撞上（例如「那个女生就是……」），于是 103 条里 86 条漏念也判通过。
+    """
+    if not core:
+        return True
+    if core in spoken:
+        return True
+    if len(core) <= SHORT_QUOTE_CORE_MAX:
+        return False
+    return (
+        core[:QUOTE_ANCHOR_HEAD] in spoken
+        and core[-QUOTE_ANCHOR_TAIL:] in spoken
+    )
+
+
+def find_missing_locked_quotes(
+    beats: Sequence[dict[str, Any]],
+    scene: StoryboardScene,
+) -> list[str]:
+    """Patch v4.72：返回某幕里**没被念到**的必保原话（保持原顺序、去重）。"""
+    spoken = _scene_spoken_text(_scene_hit_beats(beats, scene))
+    missing: list[str] = []
+    seen: set[str] = set()
+    for quote in scene.locked_quotes or []:
+        core = _quote_core(quote)
+        if not core or core in seen:
+            continue
+        seen.add(core)
+        if not _quote_spoken(core, spoken):
+            missing.append(str(quote))
+    return missing
+
+
 def validate_storyboard_coverage(
     beats: Sequence[dict[str, Any]],
     active_scenes: Sequence[StoryboardScene],
 ) -> list[StoryboardScene]:
     """校验解说句是否覆盖了每个必保幕，返回**缺失幕列表**（空列表表示全通过）。
 
-    判定规则（Patch v4.0 Patch 19）：
+    判定规则（Patch v4.0 Patch 19，v4.72 收紧必保原话匹配）：
 
     1. 幕必须 ``enabled`` 且 ``must_cover``；
     2. 命中该幕 ``panel_ids`` 的 beat 数量 ``>= 1``（该幕分镜 ``>= 3`` 格时至少 ``>= 2`` 条）；
-    3. 该幕 ``locked_quotes`` 的每一句，去标点后的核心片段（或前 6 字核心短语）
-       必须出现在命中该幕的 beat ``narration_text`` / ``tts_text`` 里。
+    3. 该幕 ``locked_quotes`` 的每一句都必须被判为「已念到」
+       （详见 :func:`_quote_spoken`；不再接受只靠前 6 字撞车通过）。
     """
     missing: list[StoryboardScene] = []
     for scene in active_scenes:
         if not scene.enabled or not scene.must_cover:
             continue
         panel_ids = set(scene.panel_ids or [])
-        hit = [
-            beat
-            for beat in beats
-            if panel_ids & set(coerce_str_list(beat.get("target_panel_ids") or []))
-        ]
+        hit = _scene_hit_beats(beats, scene)
         required = 2 if len(panel_ids) >= 3 else 1
         if len(hit) < required:
             missing.append(scene)
             continue
-        spoken = _strip_punctuation(
-            " ".join(
-                f"{coerce_str(beat.get('narration_text'))}"
-                f"{coerce_str(beat.get('tts_text'))}"
-                for beat in hit
-            )
-        )
+        spoken = _scene_spoken_text(hit)
         for quote in scene.locked_quotes or []:
             core = _quote_core(quote)
-            if not core:
-                continue
-            probe = core[:6]
-            if core not in spoken and probe not in spoken:
+            if not _quote_spoken(core, spoken):
                 missing.append(scene)
                 break
     return missing
+
+
+# ---------------------------------------------------------------------------
+# Patch v4.72：按幕体量分配条数预算 / 长幕子分段
+# ---------------------------------------------------------------------------
+#: 单幕分镜数超过该值、或必保台词数超过 ``LONG_SCENE_QUOTE_LIMIT`` 时，
+#: 4B 阶段把该幕切成若干子段分别拆拍，避免一次模型调用硬吞「67 格 + 103 句」。
+LONG_SCENE_PANEL_LIMIT = 25
+LONG_SCENE_QUOTE_LIMIT = 18
+#: 子分段的目标格数（每段约 16~20 格）。
+SEGMENT_TARGET_PANELS = 18
+
+
+def _quote_core_list(quotes: Sequence[str] | None) -> list[str]:
+    """去标点后非空的必保台词（保持原顺序，按核心文本去重）。"""
+    result: list[str] = []
+    seen: set[str] = set()
+    for quote in quotes or []:
+        core = _quote_core(quote)
+        if not core or core in seen:
+            continue
+        seen.add(core)
+        result.append(str(quote))
+    return result
+
+
+def allocate_scene_beat_budgets(
+    active_scenes: Sequence[StoryboardScene],
+    scene_windows: Sequence[Sequence[str]],
+) -> list[str]:
+    """Patch v4.72：按「幕内分镜密度 + 必保台词数」给每幕分配条数预算。
+
+    旧实现把全话预算 :func:`_split_budget` 均分给各幕，于是「67 格 + 103 条
+    必保原话」的大幕和「6 格 + 4 条」的小幕拿一样多的条数，大幕连一句一格
+    都做不到。这里改为按幕体量分别计算：
+
+    * 基础密度：``base_low = max(3, round(panel_count * 0.55))``，
+      ``base_high = max(base_low + 3, round(panel_count * 1.15))``；
+    * 必保台词托底（``quote_count > 0``）：``low = max(base_low, quote_count)``，
+      ``high = max(base_high, round(quote_count * 1.35) + 4)``。
+
+    返回与 ``active_scenes`` 等长的 ``"low~high 条"`` 文本列表。
+    例：67 格 + 103 句 → ``"103~143 条"``；6 格 + 4 句 → ``"4~9 条"``。
+    """
+    budgets: list[str] = []
+    for index, scene in enumerate(active_scenes):
+        window = (
+            scene_windows[index]
+            if index < len(scene_windows)
+            else list(scene.panel_ids or [])
+        )
+        panel_count = len(list(dict.fromkeys(str(item) for item in window)))
+        quote_count = len(_quote_core_list(scene.locked_quotes))
+        base_low = max(3, round(panel_count * 0.55))
+        base_high = max(base_low + 3, round(panel_count * 1.15))
+        if quote_count > 0:
+            low = max(base_low, quote_count)
+            high = max(base_high, round(quote_count * 1.35) + 4)
+        else:
+            low, high = base_low, base_high
+        budgets.append(f"{low}~{high} 条")
+    return budgets
+
+
+def locate_quote_panels(
+    scene: StoryboardScene,
+    panel_map: Mapping[str, PanelVisionInfo],
+) -> dict[str, list[str]]:
+    """Patch v4.72：把每条必保台词归属到「出现这句对白的分镜」。
+
+    比对口径：分镜 ``dialogues[].text`` 去标点后与台词核心文本互相包含。
+    归属不到任何单格对白的（人工手录台词 / S3 改写过）返回空列表，
+    由调用方按「最后一个子段 + 覆盖补写」兜底，绝不静默丢弃。
+    """
+    result: dict[str, list[str]] = {}
+    for quote in _quote_core_list(scene.locked_quotes):
+        core = _quote_core(quote)
+        owners: list[str] = []
+        for panel_id in dict.fromkeys(scene.panel_ids or []):
+            panel = panel_map.get(panel_id)
+            if panel is None:
+                continue
+            texts = _strip_punctuation(
+                " ".join(
+                    coerce_str(getattr(bubble, "text", ""))
+                    for bubble in (getattr(panel, "dialogues", ()) or ())
+                )
+            )
+            if not texts:
+                continue
+            if core in texts or (len(texts) >= 4 and texts in core):
+                owners.append(panel_id)
+        result[quote] = owners
+    return result
+
+
+def split_scene_for_4b(
+    scene: StoryboardScene,
+    window: Sequence[str],
+    panel_map: Mapping[str, PanelVisionInfo],
+) -> list[tuple[list[str], list[str]]]:
+    """Patch v4.72：长幕 / 多必保台词幕在 4B 阶段切成子段。
+
+    返回 ``[(子段分镜窗口, 子段必保台词), ...]``：
+
+    * 幕内分镜 ``<= LONG_SCENE_PANEL_LIMIT`` 且必保台词
+      ``<= LONG_SCENE_QUOTE_LIMIT`` 时不切，原样返回一段；
+    * 否则按分镜顺序切成每段约 :data:`SEGMENT_TARGET_PANELS` 格；
+    * 每条必保台词只归到「出现它的那一格」所在的子段；
+    * 归属不到具体分镜的台词全部托底放进**最后一个子段**（绝不静默丢弃）。
+    """
+    panel_ids = list(dict.fromkeys(str(item) for item in window))
+    quotes = _quote_core_list(scene.locked_quotes)
+    if (
+        len(panel_ids) <= LONG_SCENE_PANEL_LIMIT
+        and len(quotes) <= LONG_SCENE_QUOTE_LIMIT
+    ):
+        return [(panel_ids, quotes)]
+    if not panel_ids:
+        return [([], quotes)]
+    segment_count = max(1, -(-len(panel_ids) // SEGMENT_TARGET_PANELS))
+    segment_size = -(-len(panel_ids) // segment_count)
+    segments = [
+        panel_ids[start : start + segment_size]
+        for start in range(0, len(panel_ids), segment_size)
+    ]
+    segment_quotes: list[list[str]] = [[] for _ in segments]
+    segment_of_panel = {
+        panel_id: index
+        for index, segment in enumerate(segments)
+        for panel_id in segment
+    }
+    owners = locate_quote_panels(scene, panel_map)
+    leftovers: list[str] = []
+    for quote in quotes:
+        placed = False
+        for panel_id in owners.get(quote) or []:
+            index = segment_of_panel.get(panel_id)
+            if index is not None:
+                segment_quotes[index].append(quote)
+                placed = True
+                break
+        if not placed:
+            leftovers.append(quote)
+    if leftovers:
+        # 托底：归属不到单格的台词随最后一个子段补写，绝不静默丢弃。
+        segment_quotes[-1].extend(leftovers)
+        print(
+            f"[s4_scriptwriter] 幕 {scene.scene_id} 有 {len(leftovers)} 条必保台词"
+            "归属不到具体分镜，已托底并入最后一个子段。",
+            file=sys.stderr,
+        )
+    return list(zip(segments, segment_quotes, strict=True))
 
 
 
@@ -158,8 +369,16 @@ def _storyboard_constraints_block(
 
 
 
-def _scene_directives_block(scene: StoryboardScene | None) -> str:
-    """给 4B 拆拍的「本幕指令」文本。"""
+def _scene_directives_block(
+    scene: StoryboardScene | None,
+    *,
+    locked_quotes_override: Sequence[str] | None = None,
+) -> str:
+    """给 4B 拆拍的「本幕指令」文本。
+
+    Patch v4.72：新增 ``locked_quotes_override``——长幕切子段后，每次 4B 调用
+    只该看到「属于这一子段」的必保台词，而不是整幕 103 句的整串清单。
+    """
     if scene is None:
         return "（本幕没有额外约束，按故事节奏自行拆拍）"
     lines = [f"本幕标题：{scene.title or '未命名幕'}"]
@@ -172,8 +391,13 @@ def _scene_directives_block(scene: StoryboardScene | None) -> str:
     )
     if scene.user_note:
         lines.append(f"必讲要点：{scene.user_note}")
-    if scene.locked_quotes:
-        lines.append(f"必保原话（必须原样念出）：{'；'.join(scene.locked_quotes)}")
+    quotes = (
+        list(locked_quotes_override)
+        if locked_quotes_override is not None
+        else list(scene.locked_quotes or [])
+    )
+    if quotes:
+        lines.append(f"必保原话（必须原样念出）：{'；'.join(quotes)}")
     if scene.visual_recap:
         lines.append(f"画面复核：{scene.visual_recap}")
     lines.append("本幕关键动作与转折必须讲到；只允许跳过纯粹重复的静态反应格。")
@@ -867,6 +1091,73 @@ def _splice_scene_beats(
     return kept[:insert_at] + list(new_beats) + kept[insert_at:]
 
 
+def _merge_scene_beats(
+    beats: list[dict[str, Any]],
+    scene: StoryboardScene,
+    new_beats: Sequence[dict[str, Any]],
+    ordered_panel_ids: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Patch v4.72：多轮补写的**增量合并**（区别于整幕重讲的 ``_splice_scene_beats``）。
+
+    多轮补写每轮只补「真正还没被念到」的那批台词。如果每轮都按整幕重讲
+    把该幕旧句全删掉，那第 1 轮补好的句子会被第 2 轮抹掉——实测表现为
+    「补写跑满 3 轮仍缺词」。所以这里只剔除两类旧句：
+
+    * 与新补写句**文本重复**的（同一句被讲两遍）；
+    * 既不重复、也**没念到任何一条必保台词**的残句（首稿半幕解说的残渣，
+      保留它会重现 v4.0 的「同一幕被讲两遍」）。
+
+    已经念到某条必保台词的旧句必须留下，否则补写永远补不齐。
+    """
+    if not new_beats:
+        return beats
+    order = {panel_id: index for index, panel_id in enumerate(ordered_panel_ids)}
+    default = len(ordered_panel_ids)
+    scene_panels = set(scene.panel_ids or [])
+    scene_id = scene.scene_id or ""
+    quoted_cores = [
+        _quote_core(quote) for quote in (scene.locked_quotes or []) if _quote_core(quote)
+    ]
+    new_keys = {
+        _quote_core(str(beat.get("narration_text") or "")) for beat in new_beats
+    }
+
+    def _is_scene_beat(beat: dict[str, Any]) -> bool:
+        ids = set(coerce_str_list(beat.get("target_panel_ids") or []))
+        same_panels = bool(scene_panels) and bool(ids & scene_panels)
+        same_scene = bool(scene_id) and beat.get("scene_id") == scene_id
+        return same_panels or same_scene
+
+    kept: list[dict[str, Any]] = []
+    survivors: list[dict[str, Any]] = []
+    insert_at: int | None = None
+    for beat in beats:
+        if not _is_scene_beat(beat):
+            kept.append(beat)
+            continue
+        if insert_at is None:
+            insert_at = len(kept)
+        narration_core = _quote_core(str(beat.get("narration_text") or ""))
+        if narration_core in new_keys:
+            continue
+        if any(core in narration_core for core in quoted_cores):
+            survivors.append(beat)
+    if insert_at is None:
+        insert_at = len(kept)
+
+    merged_scene = survivors + list(new_beats)
+    merged_scene.sort(
+        key=lambda beat: min(
+            [
+                order.get(panel_id, default)
+                for panel_id in coerce_str_list(beat.get("target_panel_ids") or [])
+            ]
+            or [default]
+        )
+    )
+    return kept[:insert_at] + merged_scene + kept[insert_at:]
+
+
 
 def _order_beats_by_scene(
     beats: Sequence[dict[str, Any]],
@@ -1076,11 +1367,13 @@ def _map_alignment_errors_to_plans(
     plans: set[int] = set()
     unattributed = False
 
-    scene_to_plan: dict[str, int] = {}
+    scene_to_plan: dict[str, list[int]] = {}
     for index, (_chapter, _window, scene) in enumerate(chapter_plan):
         scene_id = coerce_str(getattr(scene, "scene_id", "")) if scene is not None else ""
         if scene_id:
-            scene_to_plan.setdefault(scene_id, index)
+            # Patch v4.72：一幕可能被切成多个子段计划，归因时必须全部重跑，
+            # 否则只有第一个子段被修、后面几段的漏词依旧存在。
+            scene_to_plan.setdefault(scene_id, []).append(index)
 
     def _plan_by_panel(panel_id: str) -> int | None:
         for index, (_chapter, window, _scene) in enumerate(chapter_plan):
@@ -1097,7 +1390,7 @@ def _map_alignment_errors_to_plans(
                 beat = beats[position]
                 scene_id = coerce_str(beat.get("scene_id"))
                 if scene_id and scene_id in scene_to_plan:
-                    plans.add(scene_to_plan[scene_id])
+                    plans.update(scene_to_plan[scene_id])
                     matched = True
                 if not matched:
                     for panel_id in _beat_target_panel_ids(beat):

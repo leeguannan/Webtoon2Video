@@ -145,6 +145,21 @@ def _clip(text: str, limit: int) -> str:
     return text[: max(1, limit - 1)] + "…"
 
 
+def _thread_before_episode(thread: PlotThread, episode_no: int) -> PlotThread:
+    """返回「第 ``episode_no`` 话开跑前」的伏笔状态副本（Patch v4.72）。
+
+    若这条旧伏笔是在本话或更晚话次才勾选回收的，还原为 ``open``：
+    重跑本话时它理应还能被再次选中回收，不能被上一轮的解决状态锁死。
+    """
+    resolved_ep = thread.resolved_ep or 0
+    if thread.status == "resolved" and resolved_ep >= episode_no:
+        restored = thread.model_copy(deep=True)
+        restored.status = "open"
+        restored.resolved_ep = None
+        return restored
+    return thread
+
+
 @dataclass(frozen=True)
 class CharacterReference:
     """注入 Stage 3 视觉 Prompt 的角色参考条目。
@@ -346,14 +361,112 @@ class StoryBibleManager:
         return self._filtered_live(episode_no), "live:filtered"
 
     def _filtered_live(self, episode_no: int) -> StoryBibleV2:
-        """把 live 记忆体裁剪到「第 ``episode_no`` 话之前」的状态，防止剧透倒灌。"""
+        """把 live 记忆体裁剪到「第 ``episode_no`` 话之前」的状态，防止剧透倒灌。
+
+        Patch v4.72：裁剪伏笔时不仅按 ``introduced_ep`` 过滤，还要把
+        「由本话或更晚话次才勾选回收」的旧伏笔还原成 ``open``——否则重跑第 K 话
+        时若缺少第 K-1 话快照，第 K 话上一轮勾掉的旧伏笔会一直被当成已解决，
+        记忆确认卡的「可勾选回收」列表也会永久少一条。
+        """
         live = self.bible.model_copy(deep=True)
         live.episodes_index = [d for d in live.episodes_index if d.episode_no < episode_no]
         live.arc_summaries = [a for a in live.arc_summaries if a.ep_range[1] < episode_no]
-        live.plot_threads = [t for t in live.plot_threads if t.introduced_ep < episode_no]
+        live.plot_threads = [
+            _thread_before_episode(thread, episode_no)
+            for thread in live.plot_threads
+            if thread.introduced_ep < episode_no
+        ]
         live.characters = [c for c in live.characters if c.first_seen_ep < episode_no]
         live.snapshots_ep_nos = [n for n in live.snapshots_ep_nos if n < episode_no]
         return live
+
+    # ------------------------------------------------------------------
+    # Patch v4.72：按话回滚（清理 S4 时同步撤回本话写入的全局记忆）
+    # ------------------------------------------------------------------
+    def rollback_episode(self, episode_no: int) -> bool:
+        """把第 ``episode_no`` 话写入 live 记忆体的内容整体撤回。
+
+        清理 / 重置 S4 后，``04_script`` 与 ``bible_snapshots/ep_K.json`` 会被删掉，
+        但若 ``story_bible.json`` 里还留着这一话的详摘、本话新建角色与伏笔、
+        以及「本话勾选回收」的旧伏笔状态，后续话次就会读到一段并不存在的历史。
+        本方法按「这就是第 K 话写入的那部分」做最小回滚：
+
+        * ``episodes_index``：移除 ``episode_no`` 的本话详摘；
+        * ``snapshots_ep_nos``：移除 ``episode_no``；
+        * ``arc_summaries``：移除 ``ep_range[1] == episode_no``（本话收尾的篇章归档）；
+        * ``plot_threads``：移除此话新埋的伏笔，并把这话勾选回收的旧伏笔还原为 ``open``；
+        * ``characters``：移除此话新登场角色；已有角色若最后一次出镜就是本话，
+          优先从上一话快照恢复档案，无快照时至少把 ``last_seen_ep`` 退回本话之前。
+
+        没有 ``story_bible.json`` 时直接返回 ``False``，绝不凭空创建空文件。
+        """
+        if not self.story_bible_path.is_file():
+            return False
+
+        live = self.bible
+        changed = False
+
+        kept_digests = [d for d in live.episodes_index if d.episode_no != episode_no]
+        if len(kept_digests) != len(live.episodes_index):
+            live.episodes_index = kept_digests
+            changed = True
+
+        kept_snapshots = [n for n in live.snapshots_ep_nos if n != episode_no]
+        if len(kept_snapshots) != len(live.snapshots_ep_nos):
+            live.snapshots_ep_nos = kept_snapshots
+            changed = True
+
+        kept_arcs = [a for a in live.arc_summaries if a.ep_range[1] != episode_no]
+        if len(kept_arcs) != len(live.arc_summaries):
+            live.arc_summaries = kept_arcs
+            changed = True
+
+        kept_threads: list[PlotThread] = []
+        for thread in live.plot_threads:
+            if thread.introduced_ep == episode_no:
+                changed = True
+                continue
+            if (
+                thread.introduced_ep < episode_no
+                and thread.status == "resolved"
+                and thread.resolved_ep == episode_no
+            ):
+                kept_threads.append(_thread_before_episode(thread, episode_no))
+                changed = True
+                continue
+            kept_threads.append(thread)
+        live.plot_threads = kept_threads
+
+        previous = self.load_snapshot(episode_no - 1) if episode_no > 1 else None
+        previous_chars = {
+            character.name: character for character in (previous.characters if previous else [])
+        }
+        kept_chars: list[CharacterProfile] = []
+        for character in live.characters:
+            if character.first_seen_ep == episode_no and character.last_seen_ep <= episode_no:
+                changed = True
+                continue
+            if character.last_seen_ep == episode_no:
+                restored = character.model_copy(deep=True)
+                source = previous_chars.get(character.name)
+                if source is not None:
+                    restored.aliases = list(source.aliases)
+                    restored.visual_traits = source.visual_traits
+                    restored.current_status = source.current_status
+                    restored.last_seen_ep = source.last_seen_ep
+                    restored.gender = source.gender
+                elif character.first_seen_ep < episode_no:
+                    restored.last_seen_ep = max(character.first_seen_ep, episode_no - 1)
+                kept_chars.append(restored)
+                changed = True
+                continue
+            kept_chars.append(character)
+        live.characters = kept_chars
+
+        if not changed:
+            return False
+        self.save_bible(live)
+        return True
 
     # ------------------------------------------------------------------
     # Stage 4 上下文组装

@@ -242,6 +242,7 @@ from stages.s4_parts.s4_storyboard_scope import (
     _assign_scene_id,
     _clamp_beat_speed_overrides,
     _splice_scene_beats,
+    _merge_scene_beats,
     _order_beats_by_scene,
     _renumber_beats,
     _ordered_panel_ids,
@@ -251,6 +252,12 @@ from stages.s4_parts.s4_storyboard_scope import (
     _map_alignment_errors_to_plans,
     _repair_isolated_lookahead_beats,
     _clamp_regressive_beats,
+    # Patch v4.72：精准缺失检出 / 按幕体量预算 / 长幕子分段。
+    find_missing_locked_quotes,
+    allocate_scene_beat_budgets,
+    locate_quote_panels,
+    split_scene_for_4b,
+    _scene_hit_beats,
 )  # noqa: F401
 
 #: 门面重导出清单：统一引用一次，保证 ruff 视其为已使用且 `from ... import *`
@@ -389,6 +396,7 @@ _FACADE_EXPORTS = (
     _assign_scene_id,
     _clamp_beat_speed_overrides,
     _splice_scene_beats,
+    _merge_scene_beats,
     _order_beats_by_scene,
     _renumber_beats,
     _ordered_panel_ids,
@@ -398,6 +406,10 @@ _FACADE_EXPORTS = (
     _map_alignment_errors_to_plans,
     _repair_isolated_lookahead_beats,
     _clamp_regressive_beats,
+    find_missing_locked_quotes,
+    allocate_scene_beat_budgets,
+    locate_quote_panels,
+    split_scene_for_4b,
     json,
     Collection,
     Mapping,
@@ -733,17 +745,74 @@ def compute_episode_beat_budget(
 def compute_story_word_budget(
     active_scene_count: int, valid_panel_count: int
 ) -> tuple[int, int]:
-    """按幕数计算单话故事正文字数预算，返回 ``(下限, 上限)``。
+    """按幕数与有效分镜数计算单话故事正文字数预算，返回 ``(下限, 上限)``。
 
-    每幕约 140~210 字，整体区间
-    ``[max(600, active_scene_count * 130), min(1700, max(1000, active_scene_count * 210))]``。
+    Patch v4.72：旧公式只看幕数（``scenes * 130`` / ``scenes * 210``），
+    「3 幕 84 格」这种「幕少但分镜极密」的话会被压到 ``600~1000 字``，
+    4A 故事反写只能把 67 格细节压缩成一两句。现在把 ``valid_panel_count``
+    也纳入计算：
+
+    * ``low = max(600, scenes * 130, round(panels * 10))``；
+    * ``high = max(1000, low + 300, min(3200, max(scenes * 210, round(panels * 22))))``。
+
+    兼容性：``(1, 3)`` → ``(600, 1000)``、``(5, 15)`` → ``(650, 1050)``、
+    ``(8, 75)`` → ``(1040, 1680)``，与旧公式在常规话数上完全一致。
     """
     scenes = max(1, int(active_scene_count))
-    low = max(600, scenes * 130)
-    high = min(STORY_WORD_HARD_MAX, max(1000, scenes * 210))
+    panels = max(0, int(valid_panel_count))
+    low = max(600, scenes * 130, round(panels * 10))
+    high = max(
+        1000,
+        low + 300,
+        min(3200, max(scenes * 210, round(panels * 22))),
+    )
     if high < low:
         high = low
     return low, high
+
+#: Patch v4.72：覆盖不足时最多补写几轮（每轮补完都重新做覆盖复检）。
+COVERAGE_MAX_RETRIES = 2
+#: Patch v4.72：单批定向补写的必保台词条数上限（超出则按分镜窗口分批）。
+COVERAGE_BATCH_QUOTES = 15
+
+
+def _split_pending_quotes(quotes: Sequence[str]) -> list[list[str]]:
+    """把待补的必保台词按批切开（每批最多 :data:`COVERAGE_BATCH_QUOTES` 条）。
+
+    旧实现把整幕 103 句拼成一条两千多字的反馈丢给模型，模型只能挑十几句；
+    分批后每批 12~15 句，配合子段窗口，模型才念得全。空列表时返回
+    ``[[]]``，让调用方走「未覆盖分镜」的整段补写分支。
+    """
+    items = [str(item) for item in quotes]
+    if not items:
+        return [[]]
+    return [
+        items[start : start + COVERAGE_BATCH_QUOTES]
+        for start in range(0, len(items), COVERAGE_BATCH_QUOTES)
+    ]
+
+
+def _quote_batch_window(
+    window: Sequence[str],
+    batch_quotes: Sequence[str],
+    owners: Mapping[str, Sequence[str]],
+) -> list[str]:
+    """某批缺失台词对应的分镜窗口（归属分镜的首尾区间，前后各留一格上下文）。"""
+    panels = list(dict.fromkeys(str(item) for item in window))
+    if not batch_quotes or not panels:
+        return panels
+    positions = [
+        panels.index(panel_id)
+        for quote in batch_quotes
+        for panel_id in (owners.get(quote) or ())
+        if panel_id in panels
+    ]
+    if not positions:
+        return panels
+    low = max(0, min(positions) - 1)
+    high = min(len(panels) - 1, max(positions) + 1)
+    return panels[low : high + 1]
+
 
 #: 篇章摘要压缩器（Stage 4 用百炼 ``qwen-plus`` 压缩待归档原文）。
 ArcCompressor = Callable[[str], Awaitable[str]]
@@ -2192,12 +2261,68 @@ async def write_episode_script(
                 )
             window = _scene_window(scene, valid_panel_ids)
             chapter_plan.append((chapter, window, scene))
-        episode_low, episode_high = compute_episode_beat_budget(
-            len(active_scenes), len(ordered_panel_ids)
-        )
-        scene_budgets = _split_budget(
-            f"{episode_low}~{episode_high} 条", len(chapter_plan)
-        )
+    if scene_mode and active_scenes:
+        # Patch v4.72：预算不再按幕均分——旧实现把全话 ``35~88 条`` 平分给各幕，
+        # 「67 格 + 103 句必保台词」的大幕只能拿到 12~30 条，连一句一格都做不到。
+        # 现在按「该幕分镜密度 + 必保台词条数」分别分配（幕内台词多则下限直接抬到
+        # 台词条数），小幕仍然拿 4~9 条左右，不再被大幕稀释或反过来稀释大幕。
+        scene_windows = [window for _chapter, window, _scene in chapter_plan]
+        scene_budgets = allocate_scene_beat_budgets(active_scenes, scene_windows)
+
+        # Patch v4.72：长幕 / 多必保台词幕在 4B 阶段自动切子段。
+        #
+        # 「67 格 + 103 句」一次性丢给模型，它会既挑不动图也念不全台词；这里按分镜
+        # 顺序切成每段约 16~20 格，每段只带「出现该段分镜」的必保台词，条数预算
+        # 也按子段自身分镜数与台词数独立计算。
+        expanded_plan: list[tuple[StoryChapter, list[str], StoryboardScene | None]] = []
+        expanded_budgets: list[str] = []
+        for plan_index, (chapter, window, scene) in enumerate(chapter_plan):
+            plan_budget = (
+                scene_budgets[plan_index]
+                if plan_index < len(scene_budgets)
+                else f"{budget_low}~{budget_high} 条"
+            )
+            if scene is None or not window:
+                expanded_plan.append((chapter, window, scene))
+                expanded_budgets.append(plan_budget)
+                continue
+            segments = split_scene_for_4b(scene, window, panel_map)
+            if len(segments) <= 1:
+                expanded_plan.append((chapter, window, scene))
+                expanded_budgets.append(plan_budget)
+                continue
+            print(
+                f"[s4_scriptwriter] 第 {scene.scene_index} 幕"
+                f"（{scene.title or '未命名'}）{len(window)} 格 / "
+                f"{len(scene.locked_quotes or [])} 句必保台词，"
+                f"切为 {len(segments)} 个子段分别拆拍。",
+                file=sys.stderr,
+            )
+            total_panels = len(window) or 1
+            consumed = 0
+            for segment_window, segment_quotes in segments:
+                ratio_start = consumed / total_panels
+                consumed += len(segment_window)
+                ratio_end = consumed / total_panels
+                segment_scene = scene.model_copy(
+                    update={
+                        "panel_ids": list(segment_window),
+                        "locked_quotes": list(segment_quotes),
+                    }
+                )
+                expanded_plan.append(
+                    (
+                        _slice_chapter_prose(chapter, ratio_start, ratio_end),
+                        list(segment_window),
+                        segment_scene,
+                    )
+                )
+                expanded_budgets.extend(
+                    allocate_scene_beat_budgets([segment_scene], [segment_window])
+                )
+        chapter_plan = expanded_plan
+        scene_budgets = expanded_budgets
+    # 非逐幕模式：chapter_plan / scene_budgets 保持旧行为（不展开、不覆盖）。
     # Patch v3.1 Patch 10：4A 故事稿自检（元词汇 / 「他/她」连环开头）。
     # 只告警 + 把问题反馈给 4B，不阻断流水线。
     style_feedback = _story_style_feedback(story_draft)
@@ -2427,76 +2552,110 @@ async def write_episode_script(
                 f"[s4_scriptwriter] 顺位钳制完成，共修正 {len(clamp_logs)} 条解说。",
                 file=sys.stderr,
             )
-
     # ------------------------------------------------------------------
-    # Patch v4.0 Patch 19：镜头组覆盖硬校验 + 缺失幕单幕定向补写
+    # Patch v4.72：镜头组覆盖硬校验 + 精准缺失检出 + 分批定向补写 + 多轮复检
     # ------------------------------------------------------------------
     if scene_mode and active_scenes:
-        missing_scenes = validate_storyboard_coverage(merged_beats, active_scenes)
-        if missing_scenes:
+        for coverage_round in range(COVERAGE_MAX_RETRIES + 1):
+            missing_scenes = validate_storyboard_coverage(merged_beats, active_scenes)
+            if not missing_scenes:
+                break
             titles = "、".join(
                 f"第 {scene.scene_index} 幕（{scene.title or '未命名'}）"
                 for scene in missing_scenes
             )
             print(
-                f"[s4_scriptwriter] 镜头组覆盖不足：{titles} 缺少解说或必保原话，"
-                "逐幕定向补写。",
+                f"[s4_scriptwriter] 镜头组覆盖不足（第 {coverage_round + 1} 轮）："
+                f"{titles} 缺少解说或必保原话，逐幕定向补写。",
                 file=sys.stderr,
             )
-            for scene_index, scene in enumerate(missing_scenes):
-                plan_index = next(
-                    (
-                        index
-                        for index, item in enumerate(chapter_plan)
-                        if item[2] is not None and item[2].scene_id == scene.scene_id
-                    ),
-                    None,
-                )
-                if plan_index is None:
-                    continue
-                chapter, window, _ = chapter_plan[plan_index]
-                locked = "、".join(scene.locked_quotes or [])
-                reason = (
-                    f"上一稿漏掉了本幕必保台词「{locked}」或未覆盖尾幕分镜，"
-                    "请完整讲述本幕冲突与反转。"
-                    if locked
-                    else "上一稿未覆盖本幕分镜，请完整讲述本幕冲突与反转。"
-                )
-                budget = (
-                    scene_budgets[plan_index]
-                    if scene_budgets and plan_index < len(scene_budgets)
-                    else f"{budget_low}~{budget_high} 条"
-                )
-                new_beats = await _write_narration_chapter(
-                    client,
-                    model=model,
-                    context=context,
-                    chapter=chapter,
-                    panel_ids=window,
-                    panel_map=panel_map,
-                    story_full=story_draft.full_story_markdown or chapter.story_prose,
-                    previous_tail="",
-                    alignment_feedback=reason,
-                    episode_id=episode_id,
-                    series_title=series_title,
-                    template=beats_template,
-                    temperature=temperature,
-                    beat_budget=budget,
-                    scene_directives=_scene_directives_block(scene),
-                    character_lock=canonicalizer_lock(canonicalizer),
-                    style_profile=style_profile,
-                    off_camera_notes=_off_camera_notes_block(
-                        off_camera_notes_by_panel, window
-                    ),
-                )
-                if not new_beats:
-                    continue
-                # Patch v4.13：补写的解说句同样归属本幕。
-                _assign_scene_id(new_beats, scene)
-                _clamp_beat_speed_overrides(new_beats)
-                merged_beats = _splice_scene_beats(
-                    merged_beats, scene, new_beats, ordered_panel_ids
-                )
+            for scene in missing_scenes:
+                # 只补「真正没被念到」的那批台词，而不是把整幕 103 句重发一遍。
+                missing_quotes = find_missing_locked_quotes(merged_beats, scene)
+                missing_cores = {_quote_core(quote) for quote in missing_quotes}
+                plan_indexes = [
+                    index
+                    for index, item in enumerate(chapter_plan)
+                    if item[2] is not None and item[2].scene_id == scene.scene_id
+                ]
+                for plan_index in plan_indexes:
+                    chapter, window, plan_scene = chapter_plan[plan_index]
+                    if plan_scene is None:
+                        continue
+                    plan_quotes = [
+                        str(quote) for quote in (plan_scene.locked_quotes or [])
+                    ]
+                    pending_quotes = [
+                        quote
+                        for quote in plan_quotes
+                        if _quote_core(quote) in missing_cores
+                    ]
+                    covered = bool(_scene_hit_beats(merged_beats, plan_scene))
+                    if not pending_quotes and covered:
+                        continue
+                    owners = locate_quote_panels(plan_scene, panel_map)
+                    collected: list[dict] = []
+                    for batch_quotes in _split_pending_quotes(pending_quotes):
+                        batch_window = _quote_batch_window(
+                            window, batch_quotes, owners
+                        )
+                        reason = (
+                            "上一稿漏掉了本幕必保台词「"
+                            + "、".join(batch_quotes)
+                            + "」，请把这几句原样念出，并完整讲述本幕冲突与反转。"
+                            if batch_quotes
+                            else "上一稿未覆盖本幕分镜，请完整讲述本幕冲突与反转。"
+                        )
+                        batch_low = max(
+                            len(batch_window), round(len(batch_quotes) * 1.3)
+                        )
+                        batch_budget = (
+                            f"{batch_low}~{batch_low + 6} 条"
+                            if batch_quotes
+                            else (
+                                scene_budgets[plan_index]
+                                if plan_index < len(scene_budgets)
+                                else f"{budget_low}~{budget_high} 条"
+                            )
+                        )
+                        new_beats = await _write_narration_chapter(
+                            client,
+                            model=model,
+                            context=context,
+                            chapter=chapter,
+                            panel_ids=batch_window,
+                            panel_map=panel_map,
+                            story_full=story_draft.full_story_markdown
+                            or chapter.story_prose,
+                            previous_tail="",
+                            alignment_feedback=reason,
+                            episode_id=episode_id,
+                            series_title=series_title,
+                            template=beats_template,
+                            temperature=temperature,
+                            beat_budget=batch_budget,
+                            scene_directives=_scene_directives_block(
+                                plan_scene, locked_quotes_override=batch_quotes
+                            ),
+                            character_lock=canonicalizer_lock(canonicalizer),
+                            style_profile=style_profile,
+                            off_camera_notes=_off_camera_notes_block(
+                                off_camera_notes_by_panel, batch_window
+                            ),
+                        )
+                        if not new_beats:
+                            continue
+                        # Patch v4.13：补写的解说句同样归属本幕。
+                        _assign_scene_id(new_beats, plan_scene)
+                        _clamp_beat_speed_overrides(new_beats)
+                        collected.extend(new_beats)
+                    if not collected:
+                        continue
+                    # Patch v4.72：多轮补写用增量合并——已念到必保台词的旧句
+                    # 必须保留，否则第 2 轮会把第 1 轮的成果抹掉，永远补不齐。
+                    merged_beats = _merge_scene_beats(
+                        merged_beats, plan_scene, collected, ordered_panel_ids
+                    )
             for index, beat in enumerate(merged_beats, start=1):
                 beat["beat_id"] = f"b{index}"
             _canonicalize_beat_panel_ids(merged_beats, valid_panel_ids)
@@ -2559,6 +2718,16 @@ async def write_episode_script(
                         f"[s4_scriptwriter] 补写后仍有 {len(errors)} 项校验异常：{errors}",
                         file=sys.stderr,
                     )
+        # Patch v4.72：多轮补写后仍缺的必保台词必须显式曝光，不许静默吞掉。
+        for scene in validate_storyboard_coverage(merged_beats, active_scenes):
+            remaining = find_missing_locked_quotes(merged_beats, scene)
+            print(
+                f"[s4_scriptwriter] 第 {scene.scene_index} 幕"
+                f"（{scene.title or '未命名'}）经 {COVERAGE_MAX_RETRIES + 1} 轮补写"
+                f"仍有 {len(remaining)} 条必保台词未念到："
+                + "；".join(remaining),
+                file=sys.stderr,
+            )
 
     # Patch v4.6：叙事节奏自动留白。短剧本（<6 拍且非多幕）保持模型原始停顿，
     # 避免把一两句话的短解说也按长篇节奏拉开；S4 阶段尚无真实 TTS 时长，
