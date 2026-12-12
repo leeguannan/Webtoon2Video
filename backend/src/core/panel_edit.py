@@ -489,10 +489,14 @@ def split_panel_image(
     if staging.is_dir():
         shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
+    # 单格备份也要随编号顺延，但**不能**就地 replace 到 .originals/：
+    # 连续平移改名时 p_012 -> p_013 会先一步把还没处理的 p_013.png 覆盖掉，
+    # 后面 p_013..p_N 的「恢复原图」就全错位了。先落暂存，最后统一搬回。
+    staged_originals = staging / ORIGINALS_DIRNAME
+    staged_originals.mkdir(parents=True, exist_ok=True)
     new_items: list[dict[str, Any]] = []
     new_index = 0
     split_ids: list[str] = []
-    kept_originals: set[str] = set()
 
     for item in items:
         current_id = _entry_panel_id(item)
@@ -526,7 +530,14 @@ def split_panel_image(
         new_index += 1
         new_id = f"p_{new_index:03d}"
         new_name = PANEL_FILENAME_TEMPLATE.format(index=new_index)
-        shutil.copyfile(source_path, staging / new_name)
+        if source_path.suffix.lower() == ".png":
+            shutil.copyfile(source_path, staging / new_name)
+        else:
+            # 历史 / 手工放进来的 .jpg / .webp：目标名是 p_XXX.png，
+            # 直接拷字节会让 PNG 扩展名装着 JPEG 流，交给 Pillow 真转一道。
+            with Image.open(source_path) as image_obj:
+                image_obj.load()
+                _save_image(image_obj, staging / new_name)
         entry = dict(item)
         entry.update(
             {
@@ -539,12 +550,10 @@ def split_panel_image(
         size = _image_size(staging / new_name)
         _apply_geometry(entry, size[0], size[1])
         new_items.append(entry)
-        kept_originals.add(new_id)
         single = original_backup_path(root, current_id)
         if single.is_file():
-            singles_dir = originals_dir(root)
-            singles_dir.mkdir(parents=True, exist_ok=True)
-            single.replace(original_backup_path(root, new_id))
+            # 复制（不是移动）进暂存区：原备份要等旧图全部搬完再统一清。
+            shutil.copyfile(single, staged_originals / f"{new_id}.png")
 
     # 清顶层旧图与旧清单，再把 staging 的成品搬回来（同目录 rename）。
     for path in list(root.iterdir()):
@@ -554,9 +563,16 @@ def split_panel_image(
         ):
             path.unlink()
     for path in staging.iterdir():
+        if path.is_dir():
+            continue
         path.replace(root / path.name)
+    # 旧顶层图搬完后，旧单格备份才作废；此时再让暂存备份按新编号回填，
+    # 顺序反过来就会砸掉还没读到的备份（正是 v4.70 收口要修的 Bug）。
+    _clear_originals_for_renamed(root, set())
+    for path in staged_originals.iterdir():
+        path.replace(original_backup_path(root, path.stem))
+    staged_originals.rmdir()
     staging.rmdir()
-    _clear_originals_for_renamed(root, kept_originals)
     clear_all_thumb_cache(root)
 
     _save_manifest(root, data, new_items)

@@ -418,3 +418,121 @@ def test_merge_tile_payloads_without_focus_returns_none() -> None:
     )
 
     assert merged["focus_region"] is None
+
+
+# ---------------------------------------------------------------------------
+# F. v4.70 收口：拆分时的备份顺延与非 PNG 转存
+# ---------------------------------------------------------------------------
+def _paint(path: Path, color: tuple[int, int, int]) -> None:
+    """把已有图片涂成纯色，用来区分各格备份的归属。"""
+    with Image.open(path) as source:
+        size = (source.width, source.height)
+    Image.new("RGB", size, color).save(path)
+
+
+def _rgb(path: Path) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    with Image.open(path) as image:
+        return (image.width, image.height), image.convert("RGB").getpixel((0, 0))
+
+
+def test_split_shifts_original_backups_without_overwriting(tmp_path) -> None:
+    """连续平移改名不能把还没读到的单格备份覆盖掉。
+
+    原 p_002 / p_003 都裁剪过（各有备份），拆分 p_001 后它们顺延成 p_003 / p_004：
+    备份必须跟着编号走，且两份内容互不覆盖——这正是 v4.70 收口前的 Bug。
+    """
+    series_id, series_dir, config = _register(tmp_path)
+    panels_dir = _write_panels(series_dir, [(600, 900), (600, 800), (500, 700)])
+    client = _api(config)
+    episode_id = f"{series_id}_{EPISODE_SUFFIX}"
+
+    _paint(panels_dir / "p_001.png", (10, 10, 10))
+    _paint(panels_dir / "p_002.png", (200, 0, 0))
+    _paint(panels_dir / "p_003.png", (0, 0, 200))
+
+    assert client.post(
+        f"/api/episodes/{episode_id}/panels/p_002/crop",
+        json={"box": [0.0, 0.0, 0.5, 0.5]},
+    ).status_code == 200
+    assert client.post(
+        f"/api/episodes/{episode_id}/panels/p_003/crop",
+        json={"box": [0.0, 0.0, 0.4, 0.4]},
+    ).status_code == 200
+
+    split = client.post(
+        f"/api/episodes/{episode_id}/panels/p_001/split",
+        json={"split_y": 0.5},
+    )
+    assert split.status_code == 200, split.text
+    assert split.json()["panel_count"] == 4
+
+    # 备份精确顺延：p_003 拿到原 p_002 的备份，p_004 拿到原 p_003 的备份。
+    assert _rgb(panels_dir / ".originals" / "p_003.png") == ((600, 800), (200, 0, 0))
+    assert _rgb(panels_dir / ".originals" / "p_004.png") == ((500, 700), (0, 0, 200))
+    # 顶层成品是裁剪后的尺寸，别把备份和成品搞混。
+    assert _rgb(panels_dir / "p_003.png") == ((300, 400), (200, 0, 0))
+    assert _rgb(panels_dir / "p_004.png") == ((200, 280), (0, 0, 200))
+
+    restored_a = client.post(f"/api/episodes/{episode_id}/panels/p_003/restore")
+    assert restored_a.status_code == 200, restored_a.text
+    assert _rgb(panels_dir / "p_003.png") == ((600, 800), (200, 0, 0))
+    restored_b = client.post(f"/api/episodes/{episode_id}/panels/p_004/restore")
+    assert restored_b.status_code == 200, restored_b.text
+    assert _rgb(panels_dir / "p_004.png") == ((500, 700), (0, 0, 200))
+
+    undone = client.post(f"/api/episodes/{episode_id}/panels/undo-split")
+    assert undone.status_code == 200, undone.text
+    assert undone.json()["panel_count"] == 3
+    # 图片与单格备份一起回到拆分前（裁剪后、编号 p_001..p_003）的状态。
+    assert _rgb(panels_dir / "p_001.png") == ((600, 900), (10, 10, 10))
+    assert _rgb(panels_dir / "p_002.png") == ((300, 400), (200, 0, 0))
+    assert _rgb(panels_dir / "p_003.png") == ((200, 280), (0, 0, 200))
+    assert _rgb(panels_dir / ".originals" / "p_002.png") == ((600, 800), (200, 0, 0))
+    assert _rgb(panels_dir / ".originals" / "p_003.png") == ((500, 700), (0, 0, 200))
+
+
+def _swap_panel_to_jpg(panels_dir: Path, panel_id: str) -> Path:
+    """把某一格换成 .jpg（模拟历史 / 手工放入的非 PNG 面板）。"""
+    png = panels_dir / f"{panel_id}.png"
+    jpg = panels_dir / f"{panel_id}.jpg"
+    with Image.open(png) as image:
+        image.convert("RGB").save(jpg, format="JPEG", quality=90)
+    png.unlink()
+    data = json.loads((panels_dir / "panels.json").read_text(encoding="utf-8"))
+    for item in data.get("panels") or []:
+        if item.get("panel_id") == panel_id:
+            item["image_path"] = str(jpg.resolve())
+    (panels_dir / "panels.json").write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return jpg
+
+
+def test_split_converts_non_png_panel_to_real_png(tmp_path) -> None:
+    """目录里有 .jpg 时，重编号后的 p_XXX.png 必须是真正的 PNG 流。"""
+    series_id, series_dir, config = _register(tmp_path)
+    panels_dir = _write_panels(series_dir, [(600, 900), (600, 800), (500, 700)])
+    _swap_panel_to_jpg(panels_dir, "p_002")
+    client = _api(config)
+    episode_id = f"{series_id}_{EPISODE_SUFFIX}"
+
+    response = client.post(
+        f"/api/episodes/{episode_id}/panels/p_001/split",
+        json={"split_y": 0.5},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["panel_count"] == 4
+    converted = panels_dir / "p_003.png"
+    assert converted.is_file()
+    with Image.open(converted) as image:
+        assert image.format == "PNG"
+        assert (image.width, image.height) == (600, 800)
+    # 顶层不该再留下原始的 .jpg（否则会被 S3 当成多出来的一格）。
+    assert not (panels_dir / "p_002.jpg").exists()
+    assert sorted(path.name for path in panels_dir.glob("*.png")) == [
+        "p_001.png",
+        "p_002.png",
+        "p_003.png",
+        "p_004.png",
+    ]
