@@ -407,7 +407,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 <button
                   type="button"
                   onClick={() => onChangeRenderQuality?.('final')}
-                  title="正式高清 1080×1920 · 30fps，成片写入 exports/ 正式目录"
+                  title="正式高清 1920×1080 · 30fps，成片写入 exports/ 正式目录"
                   className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     renderQuality === 'final'
                       ? 'bg-white text-slate-900 shadow-xs'

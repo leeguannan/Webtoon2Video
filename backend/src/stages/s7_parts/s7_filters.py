@@ -81,6 +81,25 @@ PAN_HOLD_SECONDS = 0.18
 BACKGROUND_BLUR_FILTER = "boxblur=30:4"
 BACKGROUND_EQ_FILTER = "eq=brightness=-0.38:saturation=0.75"
 
+# --------------------------------------------------------------------------
+# Patch v4.71：16:9 横屏版式基准（1920×1080）
+# --------------------------------------------------------------------------
+#: 横屏基准画布（默认成片尺寸；草稿档 960×540 按 0.5 等比缩放）。
+LANDSCAPE_DEFAULT_WIDTH = 1920
+LANDSCAPE_DEFAULT_HEIGHT = 1080
+#: 横屏主画面安全框：等比缩进 1360×900 的包围盒，绝不为填满画面裁切内容。
+LANDSCAPE_SAFE_WIDTH = 1360
+LANDSCAPE_SAFE_BOX_HEIGHT = 900
+#: 安全框上沿（y=36）；安全区纵向带总高 910（y=36~946）。
+#:
+#: 底部留给单行居中字幕的纯黑区约 134px（1080 - 946），
+#: 与 9:16 竖屏「主画面下沿之上留纯暗区」的规范同源。
+LANDSCAPE_SAFE_TOP = 36
+LANDSCAPE_SAFE_ZONE_HEIGHT = 910
+#: 横屏平移运镜的 2x 超采样画布（安全框的 2 倍）。
+LANDSCAPE_SS_WIDTH = LANDSCAPE_SAFE_WIDTH * 2
+LANDSCAPE_SS_HEIGHT = LANDSCAPE_SAFE_BOX_HEIGHT * 2
+
 #: Patch v4.60：允许的镜头间转场类型（FFmpeg ``xfade`` 的原生 transition 名）。
 #:
 #: ``none`` = 硬切（历史行为）；其余由 Stage 6 分配、Stage 7 用 ``xfade`` 衔接。
@@ -273,9 +292,34 @@ def _layout_geometry(
     等比缩放的 ``speed_cap``，扫镜的**视觉位移比例与 1080p 完全一致**
     （草稿在 510 画布上移动 130px/秒 = 归一化 0.255，1080p 在 2040 画布上
     移动 520px/秒、缩到 1020 输出后同样是 0.255）。
+
+    **Patch v4.71（16:9 横屏）**：``canvas_w > canvas_h`` 时改走横屏基准
+    ``LANDSCAPE_*``（按 ``ratio = canvas_w / 1920`` 等比缩放）：
+    1920×1080 得到 ``(1360, 900, 36, 910, 2720, 1800)``、960×540 草稿得到
+    ``(680, 450, 18, 456, 680, 450)``。竖屏分支（``canvas_w <= canvas_h``）
+    **一字未改**，历史渲染与单测逐字不变。
     """
     canvas_w = max(2, int(width or DEFAULT_WIDTH))
     canvas_h = max(2, int(height or DEFAULT_HEIGHT))
+
+    # ---- Patch v4.71：横屏分支（宽 > 高）----
+    if canvas_w > canvas_h:
+        ratio = canvas_w / float(LANDSCAPE_DEFAULT_WIDTH)
+        safe_w = _even(LANDSCAPE_SAFE_WIDTH * ratio)
+        safe_h = _even(LANDSCAPE_SAFE_BOX_HEIGHT * ratio)
+        safe_top = max(0, int(round(LANDSCAPE_SAFE_TOP * ratio)))
+        safe_zone_h = _even(LANDSCAPE_SAFE_ZONE_HEIGHT * ratio)
+        if fast_draft:
+            return (safe_w, safe_h, safe_top, safe_zone_h, safe_w, safe_h)
+        return (
+            safe_w,
+            safe_h,
+            safe_top,
+            safe_zone_h,
+            _even(safe_w * 2),
+            _even(safe_h * 2),
+        )
+
     if canvas_w == DEFAULT_WIDTH and canvas_h == DEFAULT_HEIGHT and not fast_draft:
         return (
             SAFE_WIDTH,

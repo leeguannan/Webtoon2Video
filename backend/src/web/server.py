@@ -50,11 +50,14 @@ from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 
 from core.branding_render import (
+    ALL_BRANDING_SLOTS,
     BRANDING_SLOTS,
     EpisodeRenderOptions,
     decode_base64_image,
     load_episode_render_options as load_episode_render_options,
     render_cover_image,
+    render_disclaimer_overlay,
+    render_publish_cover_image,
     save_branding_image,
     save_episode_render_options,
 )
@@ -188,6 +191,7 @@ from web.schemas import (
     PanelSplitRequest as PanelSplitRequest,
     PronunciationRulesRequest as PronunciationRulesRequest,
     PublishCopyUpdateRequest as PublishCopyUpdateRequest,
+    PublishCoverGenerateRequest as PublishCoverGenerateRequest,
     RerunRequest as RerunRequest,
     ScriptUpdateRequest as ScriptUpdateRequest,
     SeriesCreateRequest as SeriesCreateRequest,
@@ -217,6 +221,7 @@ from web.job_runner import (
 # 端点内使用、但属于本模块门面的符号仍需在此显式导出，
 # 令 ``from web.server import X``（routes 模块与既有测试）继续可用。
 __all__ = [
+    "ALL_BRANDING_SLOTS",
     "ArcSummary",
     "BRANDING_SLOTS",
     "EpisodeRenderOptions",
@@ -226,8 +231,11 @@ __all__ = [
     "JobError",
     "MemoryGateError",
     "PublishCopyUpdateRequest",
+    "PublishCoverGenerateRequest",
     "Query",
     "Response",
+    "render_disclaimer_overlay",
+    "render_publish_cover_image",
     "SFX_CUSTOM_KEY_RE",
     "STAGE_IDS",
     "StoryBibleManager",
@@ -2046,16 +2054,23 @@ def _decode_base64_audio(content_base64: str) -> bytes:
 # Patch v4.5：作品级封页 / 双结尾片包辅助
 # ---------------------------------------------------------------------------
 #: 上传槽位 → series_config.yaml 中的图片字段名。
+#: Patch v4.71：新增横屏三槽位；旧竖屏槽位保留，配置/URL 结构向后兼容。
 _BRANDING_SLOT_FIELDS: dict[str, str] = {
     "cover": "cover_image",
     "outro_continue": "outro_continue_image",
     "outro_final": "outro_final_image",
+    "cover_landscape": "cover_landscape_image",
+    "outro_continue_landscape": "outro_continue_landscape_image",
+    "outro_final_landscape": "outro_final_landscape_image",
 }
 #: 槽位 → GET payload 中的静态 URL 字段名。
 _BRANDING_URL_FIELDS: dict[str, str] = {
     "cover": "cover_url",
     "outro_continue": "outro_continue_url",
     "outro_final": "outro_final_url",
+    "cover_landscape": "cover_landscape_url",
+    "outro_continue_landscape": "outro_continue_landscape_url",
+    "outro_final_landscape": "outro_final_landscape_url",
 }
 
 
@@ -2543,6 +2558,11 @@ def _config_payload(config: AppConfig) -> dict[str, Any]:
         "minimaxVoiceOptions": minimax_voice_options_payload(),
         "maxImageLongEdge": DEFAULT_MAX_IMAGE_LONG_EDGE,
         "aspectRatio": config.video.aspect_ratio,
+        # Patch v4.71：画幅尺寸与免责水印口径一并下发，前端提示文案不再写死。
+        "videoWidth": int(config.video.width),
+        "videoHeight": int(config.video.height),
+        "disclaimerEnabled": bool(config.video.disclaimer_enabled),
+        "disclaimerText": str(config.video.disclaimer_text),
         "bgmDuckingDb": config.render.bgm_gain_db,
         "apiKeyEnv": config.api.api_key_env,
         "timeoutS": config.api.timeout_s,

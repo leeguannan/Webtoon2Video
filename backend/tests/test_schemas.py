@@ -289,10 +289,26 @@ def test_render_timeline_defaults_to_9x16() -> None:
 
 
 def test_render_timeline_rejects_other_aspect_ratio() -> None:
+    # Patch v4.71：16:9 已是合法画幅（横屏成片），只拒绝真正的非法值。
+    landscape = RenderTimeline(
+        episode_id="wt_1_ep_001",
+        aspect_ratio="16:9",
+        width=1920,
+        height=1080,
+        total_duration_ms=1000,
+        scenes=[],
+        audios=[],
+        subtitles=[],
+    )
+    assert (landscape.aspect_ratio, landscape.width, landscape.height) == (
+        "16:9",
+        1920,
+        1080,
+    )
     with pytest.raises(ValidationError):
         RenderTimeline(
             episode_id="wt_1_ep_001",
-            aspect_ratio="16:9",
+            aspect_ratio="4:3",
             total_duration_ms=1000,
             scenes=[],
             audios=[],

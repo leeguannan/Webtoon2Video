@@ -34,7 +34,7 @@ export type RunMode = 'storyboard_prep' | 'phase1_only' | 'full_video';
 /**
  * Patch v4.52：出片画质。
  *
- * - ``final``：正式高清（1080×1920 · 30fps），写入 ``exports/`` 正式目录；
+ * - ``final``：正式高清（1920×1080 · 30fps），写入 ``exports/`` 正式目录；
  * - ``draft``：审片草稿（540×960 · 15fps），只落 ``07_out/_draft/``，
  *   **绝不写入正式 exports/**，只供人工审片用。
  */
@@ -552,6 +552,10 @@ export interface SeriesBrandingConfig {
   cover_image: string | null;
   outro_continue_image: string | null;
   outro_final_image: string | null;
+  /** Patch v4.71：16:9 横屏三张片包图（与竖屏各自独立，互不借用）。 */
+  cover_landscape_image: string | null;
+  outro_continue_landscape_image: string | null;
+  outro_final_landscape_image: string | null;
   cover_duration_ms: number;
   cover_fade_in_ms: number;
   cover_fade_out_ms: number;
@@ -560,6 +564,8 @@ export interface SeriesBrandingConfig {
   outro_fade_out_ms: number;
   default_outro_mode: SeriesDefaultOutroMode;
   cover_text: CoverTextSpec;
+  /** 横屏封页文字规格（1920×1080 标定，字号基准更大）。 */
+  cover_landscape_text: CoverTextSpec;
 }
 
 /** GET /api/series/{id}/branding 的完整响应（配置 + 图片 URL + 字体清单）。 */
@@ -568,6 +574,9 @@ export interface SeriesBrandingResponse extends SeriesBrandingConfig {
   cover_url: string | null;
   outro_continue_url: string | null;
   outro_final_url: string | null;
+  cover_landscape_url: string | null;
+  outro_continue_landscape_url: string | null;
+  outro_final_landscape_url: string | null;
   font_options: Array<{ name: string; path: string }>;
 }
 
@@ -588,7 +597,7 @@ export interface EpisodeRenderOptions {
 export interface EpisodeRenderStatus {
   /** 审片草稿（540×960 · 15fps）已就绪。 */
   draft_ready: boolean;
-  /** 正式高清（1080×1920 · 30fps）已就绪（已同步至 exports/）。 */
+  /** 正式高清（1920×1080 · 30fps）已就绪（已同步至 exports/）。 */
   final_ready: boolean;
   /** 最近出的一版是哪一档；空串 = 还没出过片。 */
   latest_quality: 'draft' | 'final' | '';

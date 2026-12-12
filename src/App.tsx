@@ -1477,7 +1477,7 @@ export default function App() {
         `/series/${encodeURIComponent(seriesId)}/export-zip`,
         `${seriesId}_videos.zip`
       );
-      showToast(`已打包下载《${target.series_title}》${readyEps.length} 话 9:16 成片`);
+      showToast(`已打包下载《${target.series_title}》${readyEps.length} 话成片`);
     } catch (err) {
       reportError('批量导出失败', err);
     }
@@ -2092,7 +2092,7 @@ export default function App() {
                     >
                       <Download className="w-3.5 h-3.5" />
                       {isFinalReady(activeEpisode)
-                        ? '导出 9:16 成片'
+                        ? '导出成片'
                         : '导出审片草稿'}
                     </button>
                   )}

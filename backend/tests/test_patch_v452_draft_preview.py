@@ -27,7 +27,7 @@ from typing import Any
 import pytest
 from PIL import Image, ImageDraw
 
-from core.config import AppConfig, RenderConfig, WorkspaceConfig
+from core.config import AppConfig, RenderConfig, VideoConfig, WorkspaceConfig
 from core.manifest import ManifestManager
 from core.schemas import (
     AudioClipMeta,
@@ -51,8 +51,13 @@ FFMPEG_BIN = os.environ.get("S7_FFMPEG_BIN", "ffmpeg")
 TEST_VIDEO_PRESET = "ultrafast"
 
 #: 真渲染用的轻量配置：x264 预设换 ultrafast + 强制 libx264（与硬件无关）。
+#:
+#: Patch v4.71：画幅默认改成 16:9 横屏后，本文件仍**专门锁定 9:16 竖屏**——
+#: 草稿/正式两档的尺寸断言（540×960 / 1080×1920）与档位无关的逻辑在这里更有价值；
+#: 横屏版式另有 tests/test_patch_v471_landscape_and_watermark.py 覆盖。
 FAST_RENDER_CONFIG = AppConfig(
-    render=RenderConfig(video_preset=TEST_VIDEO_PRESET, video_encoder="libx264")
+    video=VideoConfig(aspect_ratio="9:16", width=1080, height=1920),
+    render=RenderConfig(video_preset=TEST_VIDEO_PRESET, video_encoder="libx264"),
 )
 
 

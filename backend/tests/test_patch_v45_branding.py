@@ -48,6 +48,7 @@ from core.config import (
     RenderConfig,
     SeriesBrandingConfig,
     SeriesConfig,
+    VideoConfig,
     WorkspaceConfig,
     load_series_config,
 )
@@ -75,7 +76,13 @@ needs_ffmpeg = pytest.mark.skipif(
 TEST_VIDEO_PRESET = "ultrafast"
 
 #: 真渲染时用的轻量 AppConfig：只把 x264 预设换成 ultrafast，其余与默认一致。
-FAST_RENDER_CONFIG = AppConfig(render=RenderConfig(video_preset=TEST_VIDEO_PRESET))
+#:
+#: Patch v4.71：这里的素材与时间轴都是**竖屏 1080×1920**，而全局默认画幅已改为
+#: 16:9 横屏。显式钉成 9:16 才能走到「竖屏封面槽位 + 竖屏片尾」这条历史链路。
+FAST_RENDER_CONFIG = AppConfig(
+    render=RenderConfig(video_preset=TEST_VIDEO_PRESET),
+    video=VideoConfig(aspect_ratio="9:16", width=1080, height=1920),
+)
 
 
 # ---------------------------------------------------------------------------

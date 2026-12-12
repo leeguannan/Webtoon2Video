@@ -30,13 +30,40 @@ interface SeriesBrandingPanelProps {
   seriesId: string;
 }
 
-type SlotKey = 'cover' | 'outro_continue' | 'outro_final';
+type SlotKey =
+  | 'cover'
+  | 'outro_continue'
+  | 'outro_final'
+  | 'cover_landscape'
+  | 'outro_continue_landscape'
+  | 'outro_final_landscape';
+
+/** Patch v4.71：封页文字按画幅各存一套，编辑区用这个开关切换。 */
+type TextOrientation = 'portrait' | 'landscape';
 
 const SLOT_META: Record<SlotKey, { title: string; hint: string; urlField: keyof SeriesBrandingResponse }> = {
-  cover: { title: '通用封页底图', hint: '每话开场自动写上话次标题', urlField: 'cover_url' },
-  outro_continue: { title: '待续结尾图', hint: '连载中各话的默认片尾', urlField: 'outro_continue_url' },
-  outro_final: { title: '完结结尾图', hint: '大结局话次使用', urlField: 'outro_final_url' },
+  cover: { title: '竖屏封页底图', hint: '9:16 · 每话开场自动写话次标题', urlField: 'cover_url' },
+  outro_continue: { title: '竖屏待续结尾图', hint: '9:16 · 连载中各话默认片尾', urlField: 'outro_continue_url' },
+  outro_final: { title: '竖屏完结结尾图', hint: '9:16 · 大结局话次使用', urlField: 'outro_final_url' },
+  cover_landscape: { title: '横屏封页底图', hint: '16:9 · 横屏成片每话开场', urlField: 'cover_landscape_url' },
+  outro_continue_landscape: {
+    title: '横屏待续结尾图',
+    hint: '16:9 · 横屏连载默认片尾',
+    urlField: 'outro_continue_landscape_url',
+  },
+  outro_final_landscape: {
+    title: '横屏完结结尾图',
+    hint: '16:9 · 横屏大结局使用',
+    urlField: 'outro_final_landscape_url',
+  },
 };
+
+/** 横屏槽位（上传区按画幅分组渲染）。 */
+const LANDSCAPE_SLOT_SET: ReadonlySet<SlotKey> = new Set([
+  'cover_landscape',
+  'outro_continue_landscape',
+  'outro_final_landscape',
+]);
 
 const CN_DIGITS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
 const CN_UNITS = ['', '十', '百', '千'];
@@ -117,11 +144,16 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [dragging, setDragging] = useState(false);
+  /** Patch v4.71：封页文字编辑的画幅（竖屏 9:16 / 横屏 16:9 各自一套规格）。 */
+  const [textOrientation, setTextOrientation] = useState<TextOrientation>('portrait');
   const previewBoxRef = useRef<HTMLDivElement | null>(null);
   const fileInputs = useRef<Record<SlotKey, HTMLInputElement | null>>({
     cover: null,
     outro_continue: null,
     outro_final: null,
+    cover_landscape: null,
+    outro_continue_landscape: null,
+    outro_final_landscape: null,
   });
 
   const base = `/api/series/${encodeURIComponent(seriesId)}/branding`;
@@ -162,7 +194,11 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
 
   const patchCoverText = (patch: Partial<CoverTextSpec>) => {
     if (!data) return;
-    setData({ ...data, cover_text: { ...data.cover_text, ...patch } });
+    if (textOrientation === 'landscape') {
+      setData({ ...data, cover_landscape_text: { ...data.cover_landscape_text, ...patch } });
+    } else {
+      setData({ ...data, cover_text: { ...data.cover_text, ...patch } });
+    }
     setDirty(true);
   };
 
@@ -237,6 +273,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
     try {
       const body = {
         cover_text: data.cover_text,
+        cover_landscape_text: data.cover_landscape_text,
         cover_duration_ms: data.cover_duration_ms,
         cover_fade_in_ms: data.cover_fade_in_ms,
         cover_fade_out_ms: data.cover_fade_out_ms,
@@ -281,7 +318,8 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           episode_no: episodeNo,
-          cover_text: data.cover_text,
+          cover_text: activeCoverText,
+          orientation: textOrientation,
         }),
       });
       if (!res.ok) {
@@ -304,9 +342,20 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
     }
   };
 
-  const coverText = data?.cover_text;
-  const previewLabel = coverText
-    ? formatCoverLabel(coverText.template, episodeNo, coverText.use_chinese_numeral)
+  const activeCoverText =
+    textOrientation === 'landscape' ? data?.cover_landscape_text : data?.cover_text;
+  const activeCoverUrl =
+    textOrientation === 'landscape' ? data?.cover_landscape_url : data?.cover_url;
+  const isLandscapeText = textOrientation === 'landscape';
+  /** 预览盒宽度与排版缩放：横屏底图 1920 宽，竖屏 1080 宽。 */
+  const previewBoxWidth = isLandscapeText ? 360 : 240;
+  const previewScale = previewBoxWidth / (isLandscapeText ? 1920 : 1080);
+  const previewLabel = activeCoverText
+    ? formatCoverLabel(
+        activeCoverText.template,
+        episodeNo,
+        activeCoverText.use_chinese_numeral,
+      )
     : '';
 
   return (
@@ -322,7 +371,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
           <div className="min-w-0">
             <div className="text-sm font-semibold text-slate-900">作品封页与结尾片包</div>
             <div className="text-xs text-slate-500 mt-0.5">
-              通用封页自动写话次 · 待续/完结双结尾图 · 淡入淡出转场时长
+              竖屏 9:16 / 横屏 16:9 双版封页与结尾图 · 各自独立写字 · 淡入淡出转场时长
             </div>
           </div>
         </div>
@@ -352,12 +401,13 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
 
           {data && !loading && (
             <>
-              {/* ---- 三图上传区 ---- */}
+              {/* ---- 六图上传区（竖屏 9:16 / 横屏 16:9 各三张） ---- */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 {(Object.keys(SLOT_META) as SlotKey[]).map((slot) => {
                   const meta = SLOT_META[slot];
                   const url = data[meta.urlField] as string | null;
                   const busy = uploadingSlot === slot;
+                  const isLandscapeSlot = LANDSCAPE_SLOT_SET.has(slot);
                   return (
                     <div
                       key={slot}
@@ -365,9 +415,13 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                     >
                       <div className="flex items-baseline justify-between gap-2">
                         <span className="text-xs font-semibold text-slate-800">{meta.title}</span>
-                        <span className="text-[11px] text-slate-400">{meta.hint}</span>
+                        <span className="text-[11px] text-slate-400 text-right">{meta.hint}</span>
                       </div>
-                      <div className="aspect-[9/16] max-h-44 w-full rounded-md border border-slate-200 bg-white overflow-hidden flex items-center justify-center">
+                      <div
+                        className={`${
+                          isLandscapeSlot ? 'aspect-[16/9]' : 'aspect-[9/16] max-h-44'
+                        } w-full rounded-md border border-slate-200 bg-white overflow-hidden flex items-center justify-center`}
+                      >
                         {url ? (
                           <img src={url} alt={meta.title} className="w-full h-full object-contain" />
                         ) : (
@@ -419,12 +473,38 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
 
               {/* ---- 封页写字可视化编辑器 ---- */}
               <div className="rounded-lg border border-slate-200 p-4 space-y-4">
-                <div className="flex items-center justify-between gap-3">
-                  <h4 className="text-sm font-semibold text-slate-900">封页话次文字</h4>
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <h4 className="text-sm font-semibold text-slate-900">封页话次文字</h4>
+                    <div className="inline-flex rounded-md border border-slate-200 overflow-hidden">
+                      {(
+                        [
+                          ['portrait', '竖屏 9:16'],
+                          ['landscape', '横屏 16:9'],
+                        ] as Array<[TextOrientation, string]>
+                      ).map(([value, label]) => (
+                        <button
+                          key={value}
+                          type="button"
+                          onClick={() => {
+                            setTextOrientation(value);
+                            setPreviewUrl(null);
+                          }}
+                          className={`px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                            textOrientation === value
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-white text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={coverText?.enabled ?? true}
+                      checked={activeCoverText?.enabled ?? true}
                       onChange={(e) => patchCoverText({ enabled: e.target.checked })}
                       className="accent-blue-600 cursor-pointer"
                     />
@@ -433,12 +513,12 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)] gap-5">
-                  {/* 9:16 交互预览盒 */}
+                  {/* 交互预览盒（竖屏 9:16 / 横屏 16:9） */}
                   <div className="space-y-2">
                     <div
                       ref={previewBoxRef}
                       onPointerDown={(e) => {
-                        if (!coverText?.enabled) return;
+                        if (!activeCoverText?.enabled) return;
                         setDragging(true);
                         e.currentTarget.setPointerCapture(e.pointerId);
                         updateAnchorFromPointer(e.clientX, e.clientY);
@@ -448,13 +528,15 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                       }}
                       onPointerUp={() => setDragging(false)}
                       onPointerCancel={() => setDragging(false)}
-                      className={`relative aspect-[9/16] w-full max-w-[240px] rounded-lg border border-slate-200 bg-slate-100 overflow-hidden ${
-                        coverText?.enabled ? 'cursor-crosshair touch-none' : 'opacity-60'
+                      className={`relative ${
+                        isLandscapeText ? 'aspect-[16/9] max-w-[360px]' : 'aspect-[9/16] max-w-[240px]'
+                      } w-full rounded-lg border border-slate-200 bg-slate-100 overflow-hidden ${
+                        activeCoverText?.enabled ? 'cursor-crosshair touch-none' : 'opacity-60'
                       }`}
                     >
-                      {data.cover_url ? (
+                      {activeCoverUrl ? (
                         <img
-                          src={data.cover_url}
+                          src={activeCoverUrl}
                           alt="封页底图"
                           className="absolute inset-0 w-full h-full object-contain pointer-events-none"
                           draggable={false}
@@ -462,22 +544,24 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                       ) : (
                         <div className="absolute inset-0 flex items-center justify-center p-3">
                           <span className="text-[11px] text-slate-400 text-center">
-                            上传通用封页底图后在此预览
+                            {isLandscapeText
+                              ? '上传横屏封页底图后在此预览'
+                              : '上传竖屏封页底图后在此预览'}
                           </span>
                         </div>
                       )}
-                      {coverText?.enabled && (
+                      {activeCoverText?.enabled && (
                         <span
                           className="absolute whitespace-nowrap select-none pointer-events-none"
                           style={{
-                            left: `${coverText.x_ratio * 100}%`,
-                            top: `${coverText.y_ratio * 100}%`,
+                            left: `${activeCoverText.x_ratio * 100}%`,
+                            top: `${activeCoverText.y_ratio * 100}%`,
                             transform: 'translate(-50%, -50%)',
-                            fontSize: `${Math.max(10, coverText.font_size * (240 / 1080))}px`,
-                            color: coverText.color,
+                            fontSize: `${Math.max(10, activeCoverText.font_size * previewScale)}px`,
+                            color: activeCoverText.color,
                             WebkitTextStroke:
-                              coverText.stroke_width > 0
-                                ? `${Math.max(0.5, coverText.stroke_width * (240 / 1080))}px ${coverText.stroke_color}`
+                              activeCoverText.stroke_width > 0
+                                ? `${Math.max(0.5, activeCoverText.stroke_width * previewScale)}px ${activeCoverText.stroke_color}`
                                 : undefined,
                           }}
                         >
@@ -500,10 +584,10 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                       />
                       <button
                         type="button"
-                        disabled={previewLoading || !data.cover_url}
+                        disabled={previewLoading || !activeCoverUrl}
                         onClick={() => void requestBackendPreview()}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-white bg-slate-700 rounded-md hover:bg-slate-800 transition-colors disabled:opacity-50 cursor-pointer"
-                        title={data.cover_url ? '调用后端 Pillow 真实渲染' : '请先上传封页底图'}
+                        title={activeCoverUrl ? '调用后端 Pillow 真实渲染' : '请先上传对应画幅的封页底图'}
                       >
                         {previewLoading ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
@@ -517,7 +601,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                       <img
                         src={previewUrl}
                         alt="后端真实渲染预览"
-                        className="w-full max-w-[240px] rounded-lg border border-slate-200"
+                        className="w-full max-w-[360px] rounded-lg border border-slate-200"
                       />
                     )}
                   </div>
@@ -529,7 +613,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="flex items-center justify-between text-xs text-slate-500 mb-1">
                           <span>X 位置</span>
                           <span className="font-mono-tabular text-slate-700">
-                            {Math.round((coverText?.x_ratio ?? 0.5) * 100)}%
+                            {Math.round((activeCoverText?.x_ratio ?? 0.5) * 100)}%
                           </span>
                         </span>
                         <input
@@ -537,7 +621,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                           min={0.05}
                           max={0.95}
                           step={0.01}
-                          value={coverText?.x_ratio ?? 0.5}
+                          value={activeCoverText?.x_ratio ?? 0.5}
                           onChange={(e) => patchCoverText({ x_ratio: Number(e.target.value) })}
                           className="w-full accent-blue-600 cursor-pointer"
                           aria-label="文字横坐标"
@@ -547,7 +631,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="flex items-center justify-between text-xs text-slate-500 mb-1">
                           <span>Y 位置</span>
                           <span className="font-mono-tabular text-slate-700">
-                            {Math.round((coverText?.y_ratio ?? 0.78) * 100)}%
+                            {Math.round((activeCoverText?.y_ratio ?? (isLandscapeText ? 0.82 : 0.78)) * 100)}%
                           </span>
                         </span>
                         <input
@@ -555,7 +639,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                           min={0.05}
                           max={0.95}
                           step={0.01}
-                          value={coverText?.y_ratio ?? 0.78}
+                          value={activeCoverText?.y_ratio ?? (isLandscapeText ? 0.82 : 0.78)}
                           onChange={(e) => patchCoverText({ y_ratio: Number(e.target.value) })}
                           className="w-full accent-blue-600 cursor-pointer"
                           aria-label="文字纵坐标"
@@ -568,7 +652,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="flex items-center justify-between text-xs text-slate-500 mb-1">
                           <span>字号</span>
                           <span className="font-mono-tabular text-slate-700">
-                            {coverText?.font_size ?? 72}px
+                            {activeCoverText?.font_size ?? (isLandscapeText ? 96 : 72)}px
                           </span>
                         </span>
                         <input
@@ -576,7 +660,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                           min={24}
                           max={160}
                           step={1}
-                          value={coverText?.font_size ?? 72}
+                          value={activeCoverText?.font_size ?? (isLandscapeText ? 96 : 72)}
                           onChange={(e) => patchCoverText({ font_size: Number(e.target.value) })}
                           className="w-full accent-blue-600 cursor-pointer"
                           aria-label="字号"
@@ -586,7 +670,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="flex items-center justify-between text-xs text-slate-500 mb-1">
                           <span>描边宽度</span>
                           <span className="font-mono-tabular text-slate-700">
-                            {coverText?.stroke_width ?? 0}px
+                            {activeCoverText?.stroke_width ?? 0}px
                           </span>
                         </span>
                         <input
@@ -594,7 +678,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                           min={0}
                           max={16}
                           step={1}
-                          value={coverText?.stroke_width ?? 0}
+                          value={activeCoverText?.stroke_width ?? 0}
                           onChange={(e) => patchCoverText({ stroke_width: Number(e.target.value) })}
                           className="w-full accent-blue-600 cursor-pointer"
                           aria-label="描边宽度"
@@ -607,7 +691,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="block text-xs text-slate-500 mb-1">文案模板</span>
                         <input
                           type="text"
-                          value={coverText?.template ?? ''}
+                          value={activeCoverText?.template ?? ''}
                           onChange={(e) => patchCoverText({ template: e.target.value })}
                           placeholder="第{ep}话"
                           className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
@@ -620,7 +704,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="block text-xs text-slate-500 mb-1">文字颜色</span>
                         <input
                           type="color"
-                          value={coverText?.color ?? '#FFFFFF'}
+                          value={activeCoverText?.color ?? '#FFFFFF'}
                           onChange={(e) => patchCoverText({ color: e.target.value })}
                           className="w-full h-8 rounded-md border border-slate-300 cursor-pointer bg-white"
                           aria-label="文字颜色"
@@ -630,7 +714,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="block text-xs text-slate-500 mb-1">描边颜色</span>
                         <input
                           type="color"
-                          value={coverText?.stroke_color ?? '#000000'}
+                          value={activeCoverText?.stroke_color ?? '#000000'}
                           onChange={(e) => patchCoverText({ stroke_color: e.target.value })}
                           className="w-full h-8 rounded-md border border-slate-300 cursor-pointer bg-white"
                           aria-label="描边颜色"
@@ -641,7 +725,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                     <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={coverText?.use_chinese_numeral ?? true}
+                        checked={activeCoverText?.use_chinese_numeral ?? true}
                         onChange={(e) =>
                           patchCoverText({ use_chinese_numeral: e.target.checked })
                         }

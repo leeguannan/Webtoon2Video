@@ -16,6 +16,7 @@ import {
   Check,
   Copy,
   Download,
+  Image as ImageIcon,
   Loader2,
   Plus,
   RefreshCw,
@@ -25,9 +26,14 @@ import {
 } from 'lucide-react';
 import type { EpisodeItem, EpisodePublishCopy } from '../../types/studio';
 import {
+  episodePublishCoverDownloadUrl,
   fetchEpisodePublishCopy,
+  fetchEpisodePublishCovers,
   generateEpisodePublishCopy,
+  generateEpisodePublishCovers,
   saveEpisodePublishCopy,
+  type PublishCoverOrientation,
+  type PublishCoverVariant,
 } from '../../api/studioApi';
 
 /** 后端硬下限：发布标签至少 4 个（对齐 core/publish_copy.py 的 MIN_TAG_COUNT）。 */
@@ -131,6 +137,13 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
   /** 刚复制完的按钮（用于「已复制」反馈）。 */
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  /** Patch v4.71：两版发布封面（null=还没生成过）。 */
+  const [covers, setCovers] = useState<{
+    portrait: PublishCoverVariant | null;
+    landscape: PublishCoverVariant | null;
+  }>({ portrait: null, landscape: null });
+  const [coverBusy, setCoverBusy] = useState(false);
+  const [coverWarning, setCoverWarning] = useState<string | null>(null);
 
   const hydrate = useCallback((copy: EpisodePublishCopy | null) => {
     setSaved(copy);
@@ -160,6 +173,17 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
       })
       .finally(() => {
         if (alive) setLoading(false);
+      });
+    // Patch v4.71：封面图是独立产物，读取失败不能让文案面板报错。
+    setCovers({ portrait: null, landscape: null });
+    setCoverWarning(null);
+    fetchEpisodePublishCovers(episode.episode_id)
+      .then((res) => {
+        if (!alive) return;
+        setCovers(res.covers);
+      })
+      .catch(() => {
+        /* 忽略：没生成过封面是常态 */
       });
     return () => {
       alive = false;
@@ -215,6 +239,27 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
       setBusy(null);
     }
   }, [episode.episode_id, hydrate, onCommitted, summary, tags, title]);
+
+  /** Patch v4.71：用已确认的发布标题生成竖屏 + 横屏两版成品封面。 */
+  const handleGenerateCovers = useCallback(async () => {
+    setCoverBusy(true);
+    setActionError(null);
+    setNotice(null);
+    setCoverWarning(null);
+    try {
+      const res = await generateEpisodePublishCovers(episode.episode_id, {
+        orientation: 'both',
+      });
+      setCovers(res.covers);
+      setCoverWarning(res.warning ?? null);
+      const count = [res.covers.portrait, res.covers.landscape].filter(Boolean).length;
+      setNotice(`已生成 ${count} 版发布封面`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCoverBusy(false);
+    }
+  }, [episode.episode_id]);
 
   const handleAddTag = useCallback(() => {
     const value = normalizePublishTag(tagDraft);
@@ -463,6 +508,81 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
                   下载 .txt
                 </button>
               ) : null}
+            </div>
+
+            {/* Patch v4.71：发布成品封面（竖屏 1080×1920 / 横屏 1920×1080） */}
+            <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-600">发布封面图</span>
+                <span className="text-[11px] text-slate-400">
+                  竖屏 1080×1920 · 横屏 1920×1080
+                </span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-slate-500">
+                用**已保存**的发布标题叠在作品封页底图上，竖版与横版各取自己画幅的底图；
+                某一画幅没上传底图就跳过那一版，绝不拿一张硬裁成两版。
+              </p>
+              {title.trim() !== saved.title.trim() ? (
+                <p className="text-[11px] text-amber-700">
+                  当前标题有未保存修改：请先点「保存修改」，封面图才会用确认后的标题。
+                </p>
+              ) : null}
+              {coverWarning ? (
+                <p className="text-[11px] text-amber-700">{coverWarning}</p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={coverBusy || saved.title.trim() === ''}
+                  onClick={() => void handleGenerateCovers()}
+                  className={primaryBtnCls}
+                  title={
+                    saved.title.trim() === ''
+                      ? '请先保存本话发布标题'
+                      : '按已保存标题生成两版封面'
+                  }
+                >
+                  {coverBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ImageIcon className="w-3.5 h-3.5" />
+                  )}
+                  生成双版封面
+                </button>
+                {(['portrait', 'landscape'] as PublishCoverOrientation[]).map((orientation) =>
+                  covers[orientation] ? (
+                    <a
+                      key={orientation}
+                      href={episodePublishCoverDownloadUrl(episode.episode_id, orientation)}
+                      className={ghostBtnCls}
+                      download
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      下载{orientation === 'portrait' ? '竖版' : '横版'} PNG
+                    </a>
+                  ) : null,
+                )}
+              </div>
+              {(covers.portrait || covers.landscape) && (
+                <div className="flex flex-wrap items-start gap-3 pt-1">
+                  {(['portrait', 'landscape'] as PublishCoverOrientation[]).map((orientation) => {
+                    const cover = covers[orientation];
+                    if (!cover) return null;
+                    return (
+                      <figure key={orientation} className="space-y-1">
+                        <img
+                          src={cover.url}
+                          alt={orientation === 'portrait' ? '竖版发布封面' : '横版发布封面'}
+                          className="h-40 w-auto rounded-md border border-slate-200"
+                        />
+                        <figcaption className="text-[10px] text-slate-400">
+                          {cover.width}×{cover.height}
+                        </figcaption>
+                      </figure>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <p className="text-[10px] text-slate-400">

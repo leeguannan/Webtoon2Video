@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 
+from core.config import CoverTextSpec
 from typing import Any
 from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
-    BRANDING_SLOTS,
+    ALL_BRANDING_SLOTS,
     BrandingUpdateRequest,
     BrandingUploadRequest,
     ConfigUpdateRequest,
@@ -228,6 +229,18 @@ async def put_series_branding(
             raise HTTPException(
                 status_code=400, detail=f"封页文字参数不合法：{exc.errors()}"
             ) from exc
+    # Patch v4.71：横屏封页文字规格（与竖屏各自独立，互不覆盖）。
+    landscape_text_patch = updates.pop("cover_landscape_text", None)
+    if landscape_text_patch is not None:
+        try:
+            # model_copy 不做校验，这里显式 validate 才能挡住脏值（如 font_size="很大"）。
+            branding.cover_landscape_text = CoverTextSpec.model_validate(
+                {**branding.cover_landscape_text.model_dump(), **landscape_text_patch}
+            )
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"横屏封页文字参数不合法：{exc.errors()}"
+            ) from exc
     try:
         branding = branding.model_copy(update=updates)
     except ValidationError as exc:
@@ -247,10 +260,10 @@ async def upload_series_branding_image(
     view = request.app.state.view
     if series_id not in view.series_ids():
         raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
-    if payload.slot not in BRANDING_SLOTS:
+    if payload.slot not in ALL_BRANDING_SLOTS:
         raise HTTPException(
             status_code=400,
-            detail=f"非法图片槽位：{payload.slot}（可选：{', '.join(BRANDING_SLOTS)}）",
+            detail=f"非法图片槽位：{payload.slot}（可选：{', '.join(ALL_BRANDING_SLOTS)}）",
         )
     try:
         raw_bytes = decode_base64_image(payload.content_base64)
@@ -278,10 +291,10 @@ async def delete_series_branding_image(request: Request, series_id: str, slot: s
     view = request.app.state.view
     if series_id not in view.series_ids():
         raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
-    if slot not in BRANDING_SLOTS:
+    if slot not in ALL_BRANDING_SLOTS:
         raise HTTPException(
             status_code=400,
-            detail=f"非法图片槽位：{slot}（可选：{', '.join(BRANDING_SLOTS)}）",
+            detail=f"非法图片槽位：{slot}（可选：{', '.join(ALL_BRANDING_SLOTS)}）",
         )
     series_dir = view.registry.series_dir(series_id)
     image_path = series_dir / "assets" / "branding" / f"{slot}.png"
@@ -303,13 +316,34 @@ async def preview_series_cover(
         raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
     series_dir = view.registry.series_dir(series_id)
     branding = load_series_config(series_dir).branding
-    if not branding.cover_image:
-        raise HTTPException(status_code=404, detail="尚未上传通用封页底图")
-    cover_path = series_dir / branding.cover_image
+    # Patch v4.71：按 orientation 选槽位与文字规格；横屏绝不拿竖屏底图硬顶。
+    # 未显式指定时自动判定：已上传横屏封面优先，否则回退竖屏（历史调用零改动）。
+    if payload.orientation is None:
+        is_landscape = bool(branding.cover_landscape_image)
+    else:
+        is_landscape = payload.orientation != "portrait"
+    if is_landscape:
+        slot_field, slot_label = "cover_landscape_image", "横屏封页底图"
+        base_text = branding.cover_landscape_text
+        target_width = int(request.app.state.config.video.width)
+        target_height = int(request.app.state.config.video.height)
+        if target_width <= target_height:  # 配置仍是竖屏时按 16:9 基准预览
+            target_width, target_height = 1920, 1080
+    else:
+        slot_field, slot_label = "cover_image", "通用封页底图"
+        base_text = branding.cover_text
+        target_width = int(request.app.state.config.video.width)
+        target_height = int(request.app.state.config.video.height)
+        if target_width > target_height:
+            target_width, target_height = 1080, 1920
+    rel_slot_path = getattr(branding, slot_field)
+    if not rel_slot_path:
+        raise HTTPException(status_code=404, detail=f"尚未上传{slot_label}")
+    cover_path = series_dir / rel_slot_path
     if not cover_path.is_file():
-        raise HTTPException(status_code=404, detail="封页底图文件缺失，请重新上传")
+        raise HTTPException(status_code=404, detail=f"{slot_label}文件缺失，请重新上传")
 
-    cover_text = branding.cover_text
+    cover_text = base_text
     if payload.cover_text is not None:
         try:
             cover_text = cover_text.model_copy(update=payload.cover_text)
@@ -327,8 +361,8 @@ async def preview_series_cover(
             episode_no=int(payload.episode_no or 1),
             cover_text=cover_text,
             override_text=payload.cover_text_override,
-            width=request.app.state.config.video.width,
-            height=request.app.state.config.video.height,
+            width=target_width,
+            height=target_height,
         )
         return Response(content=tmp_path.read_bytes(), media_type="image/png")
     finally:

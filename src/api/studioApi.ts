@@ -472,6 +472,64 @@ export async function saveEpisodePublishCopy(
 }
 
 // ---------------------------------------------------------------------------
+// Patch v4.71：发布成品封面（竖屏 1080×1920 / 横屏 1920×1080）
+// ---------------------------------------------------------------------------
+/** 某一画幅的成品封面信息；未生成过为 null。 */
+export interface PublishCoverVariant {
+  url: string;
+  width: number;
+  height: number;
+  generated_at: string;
+}
+
+export type PublishCoverOrientation = 'portrait' | 'landscape';
+
+export interface EpisodePublishCoversResponse {
+  episode_id: string;
+  /** 生成时使用的已确认发布标题。 */
+  title: string;
+  covers: {
+    portrait: PublishCoverVariant | null;
+    landscape: PublishCoverVariant | null;
+  };
+  /** 某画幅缺底图被跳过时的说明；全部成功为 null。 */
+  warning?: string | null;
+}
+
+/**
+ * 用已确认的发布标题生成成品封面图。
+ *
+ * 标题未保存时后端返回 400；两版底图都缺时返回 404；渲染失败返回 502，
+ * 错误文案在响应体 ``detail`` 里（由 ``request`` 抛成 Error.message）。
+ */
+export async function generateEpisodePublishCovers(
+  episodeId: string,
+  payload: { orientation?: PublishCoverOrientation | 'both' } = {},
+): Promise<EpisodePublishCoversResponse> {
+  return request<EpisodePublishCoversResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/publish-covers/generate`,
+    { method: 'POST', body: JSON.stringify(payload) },
+  );
+}
+
+/** 查询该话两版封面是否已生成（含防缓存 URL）。 */
+export async function fetchEpisodePublishCovers(
+  episodeId: string,
+): Promise<Omit<EpisodePublishCoversResponse, 'warning'>> {
+  return request<Omit<EpisodePublishCoversResponse, 'warning'>>(
+    `/episodes/${encodeURIComponent(episodeId)}/publish-covers/status`,
+  );
+}
+
+/** 成品封面下载地址（后端以 Content-Disposition 附文件名返回 PNG）。 */
+export function episodePublishCoverDownloadUrl(
+  episodeId: string,
+  orientation: PublishCoverOrientation,
+): string {
+  return `${API_BASE}/episodes/${encodeURIComponent(episodeId)}/publish-covers/${orientation}`;
+}
+
+// ---------------------------------------------------------------------------
 // Patch v4.70：Stage 2 审图期的单格改图（框选裁剪 / 还原 / 横向拆分 / 撤销）
 // ---------------------------------------------------------------------------
 /** 改图后回传的单格最新状态（与 ``02_panels/panels.json`` 同步）。 */

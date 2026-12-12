@@ -298,6 +298,8 @@ class BrandingUpdateRequest(BaseModel):
     """``PUT /api/series/{sid}/branding`` 请求体（字段均可选，只改传入项）。"""
 
     cover_text: dict[str, Any] | None = None
+    #: Patch v4.71：横屏封页文字规格（与竖屏各自独立保存）。
+    cover_landscape_text: dict[str, Any] | None = None
     cover_duration_ms: int | None = None
     cover_fade_in_ms: int | None = None
     cover_fade_out_ms: int | None = None
@@ -316,11 +318,18 @@ class BrandingUploadRequest(BaseModel):
 
 
 class CoverPreviewRequest(BaseModel):
-    """``POST /api/series/{sid}/branding/cover-preview`` 请求体。"""
+    """``POST /api/series/{sid}/branding/cover-preview`` 请求体。
+
+    Patch v4.71：``orientation`` 决定用哪一套封页槽位与文字规格——
+    ``landscape`` 读横屏三槽位 + ``cover_landscape_text``，``portrait`` 读旧竖屏
+    槽位 + ``cover_text``。**缺省 ``None`` 时自动判定**：已上传横屏封面则走横屏，
+    否则回退竖屏（历史调用零改动）。
+    """
 
     episode_no: int | None = None
     cover_text: dict[str, Any] | None = None
     cover_text_override: str | None = None
+    orientation: Literal["portrait", "landscape"] | None = None
 
 
 class BgmUploadRequest(BaseModel):
@@ -376,6 +385,16 @@ class PublishCopyUpdateRequest(BaseModel):
     title: str = ""
     summary: str = ""
     tags: list[str] = Field(default_factory=list)
+
+
+class PublishCoverGenerateRequest(BaseModel):
+    """``POST /api/episodes/{episode_id}/publish-covers/generate`` 请求体（Patch v4.71）。
+
+    ``orientation`` 缺省 ``both`` = 竖屏 1080×1920 与横屏 1920×1080 一次各出一张。
+    **生成前必须已确认发布标题**（服务端读发布文案里的 ``title``，空则 400）。
+    """
+
+    orientation: Literal["portrait", "landscape", "both"] = "both"
 
 
 class _VisionPayload(BaseModel):

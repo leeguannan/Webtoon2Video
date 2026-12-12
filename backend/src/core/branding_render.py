@@ -35,8 +35,18 @@ logger = logging.getLogger(__name__)
 BRANDING_DIR_NAME = "assets/branding"
 #: 单话渲染选项文件名（落在 ``episodes/ep_XXX/`` 下）。
 RENDER_OPTIONS_FILENAME = "render_options.json"
-#: 三个合法图片槽位。
+#: 合法图片槽位（竖屏三槽位，历史契约——**不要往里塞横屏槽位**，
+#: 前端旧版与既有单测都按这份清单遍历）。
 BRANDING_SLOTS = ("cover", "outro_continue", "outro_final")
+#: Patch v4.71：16:9 横屏三槽位。与竖屏槽位各自独立保存，互不覆盖、
+#: 互不硬顶（横屏视频只读这一组，未上传就安全跳过片头/片尾）。
+LANDSCAPE_BRANDING_SLOTS = (
+    "cover_landscape",
+    "outro_continue_landscape",
+    "outro_final_landscape",
+)
+#: 上传/删除端点接受的完整槽位集合（竖屏 + 横屏）。
+ALL_BRANDING_SLOTS = BRANDING_SLOTS + LANDSCAPE_BRANDING_SLOTS
 
 #: 上传图片体积上限（15MB，解码前的 Base64 载荷约束）。
 MAX_BRANDING_BYTES = 15 * 1024 * 1024
@@ -178,12 +188,17 @@ def fit_image_to_canvas(
     width: int = CANVAS_WIDTH,
     height: int = CANVAS_HEIGHT,
 ) -> Image.Image:
-    """把任意比例图片铺成 ``width×height`` 的 9:16 RGB 画布。
+    """把任意比例图片铺成 ``width×height`` 的 RGB 画布。
 
     - 源图比例与目标差距 ``<= 0.03``：直接 Lanczos 拉伸铺满；
     - 否则先 cover-crop 放大裁切 → GaussianBlur(30) → 压暗到 62% 做柔暗底，
       再把源图 :func:`ImageOps.contain` 等比居中贴上——既无黑边，也不会裁掉
       用户预留的写字区域。
+
+    **Patch v4.71（横屏纯黑底）**：``width > height`` 时改用 **纯黑底**
+    （``#000000``）+ ``ImageOps.contain`` 等比居中，不再做高斯模糊柔暗垫底，
+    与横屏正片的纯黑背景审美一致、导出更快。竖屏（``width <= height``）
+    **逐字保留原有行为**，历史封页图与单测不变。
     """
     with Image.open(image_path) as opened:
         source = ImageOps.exif_transpose(opened)
@@ -191,6 +206,18 @@ def fit_image_to_canvas(
 
     target_ratio = width / height
     source_ratio = source.width / source.height
+
+    if width > height:
+        # ---- Patch v4.71：横屏纯黑底 + 等比内接（绝不裁切、绝不互裁）----
+        background = Image.new("RGB", (width, height), (0, 0, 0))
+        contained = ImageOps.contain(source, (width, height), method=Image.LANCZOS)
+        offset = ((width - contained.width) // 2, (height - contained.height) // 2)
+        if contained.mode == "RGBA":
+            background.paste(contained, offset, contained)
+        else:
+            background.paste(contained.convert("RGB"), offset)
+        return background
+
     if abs(source_ratio - target_ratio) <= 0.03:
         return source.convert("RGB").resize((width, height), Image.LANCZOS)
 
@@ -205,6 +232,184 @@ def fit_image_to_canvas(
     else:
         background.paste(contained.convert("RGB"), offset)
     return background
+
+
+# ---------------------------------------------------------------------------
+# Patch v4.71：正片免责水印 / 成品封面图
+# ---------------------------------------------------------------------------
+
+
+#: 免责水印的基准画布宽度（1920 = 横屏基准，字号/边距都按它标定）。
+DISCLAIMER_BASE_WIDTH = 1920
+
+
+def render_disclaimer_overlay(
+    text: str,
+    out_path: str | Path,
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    font_name: str | None = None,
+) -> Path:
+    """渲染一张 ``width×height`` 的**透明底**免责水印 PNG（左上角一行小字）。
+
+    样式按 1920 基准标定后按 ``width / 1920`` 等比缩放：
+    字号约 22px、白色 58% 不透明、2px 浅黑描边、落点 ``x=36, y=28``。
+    横屏正片左上角是纯黑边区域，因此水印不压漫画内容；
+    Stage 7 只需以 ``overlay=0:0`` 贴在画面最上层（位于背景与前景之后，
+    不随前景镜头抖动/扫镜晃动）。
+    """
+    scale = max(0.1, float(width) / float(DISCLAIMER_BASE_WIDTH))
+    font_size = max(9, int(round(22 * scale)))
+    stroke_width = max(1, int(round(2 * scale)))
+    x = int(round(36 * scale))
+    y = int(round(28 * scale))
+
+    canvas = Image.new("RGBA", (int(width), int(height)), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    font: ImageFont.ImageFont
+    try:
+        font = load_font(resolve_font_path(font_name or DEFAULT_FONT_NAME), font_size)
+    except Exception:  # noqa: BLE001 - 字体环境不可控，回退内置位图字体
+        logger.warning("branding: 免责水印字体不可用，回退 Pillow 内置位图字体")
+        font = ImageFont.load_default()
+
+    draw.text(
+        (x, y),
+        str(text),
+        font=font,
+        fill=(255, 255, 255, int(round(0.58 * 255))),
+        stroke_width=stroke_width,
+        stroke_fill=(0, 0, 0, 110),
+        anchor="lt",
+    )
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, format="PNG")
+    return out_path
+
+
+def _fit_cover_title_block(
+    title: str,
+    font_path: Path,
+    *,
+    max_width: float,
+    base_size: int,
+    stroke_width: int,
+    max_lines: int = 3,
+) -> tuple[ImageFont.FreeTypeFont, list[str]]:
+    """把确认标题折成最多 ``max_lines`` 行，并按行数收敛字号（绝不溢出画面）。
+
+    竖屏 1080×1920 的封面在平台侧会被裁成 3:4，因此标题必须稳定落在中心
+    安全区内；横屏 1920×1080 的留白更宽。这里先按 ``base_size`` 折行，
+    行数超过 ``max_lines`` 就按比例缩字号重试（最多 6 轮），
+    缩到下限仍放不下时截断到 ``max_lines`` 行——宁可少一行，也不让字跑出画面。
+    """
+    from core.subtitle_render import wrap_text
+
+    size = max(12, int(base_size))
+    lines: list[str] = [title]
+    font = load_font(font_path, size)
+    for _ in range(6):
+        font = load_font(font_path, size)
+        lines = wrap_text(title, font, max_width, stroke_width=stroke_width)
+        widest = max((font.getlength(line) for line in lines), default=0.0)
+        if (widest + 2 * stroke_width <= max_width and len(lines) <= max_lines) or size <= 12:
+            break
+        size = max(12, int(size * 0.86))
+    return font, lines[:max_lines]
+
+
+def render_publish_cover_image(
+    image_path: str | Path,
+    out_path: str | Path,
+    *,
+    episode_no: int,
+    cover_text: CoverTextSpec,
+    confirmed_title: str,
+    target_width: int,
+    target_height: int,
+    override_text: str | None = None,
+) -> Path:
+    """渲染「第xxx话 + 已确认标题」的成品封面图（Patch v4.71）。
+
+    **必须由用户先确认并保存发布标题**（空标题抛 :class:`ValueError`，
+    Web 层转 400）。底图按目标画幅用 :func:`fit_image_to_canvas` 贴合：
+    竖屏 1080×1920 用竖屏封面底图、横屏 1920×1080 用横屏封面底图，
+    **绝不互裁、绝不拿一张硬顶另一张**。
+
+    排版：两段文字在中心安全区垂直居中（标题块整体略偏下，视觉更稳），
+    白字 + 黑描边 + 轻微阴影；标题自动折行（最多 3 行）、超宽自动缩字号。
+    """
+    title = str(confirmed_title or "").strip()
+    if not title:
+        raise ValueError("请先确认并保存本话标题后再生成封面图")
+
+    width = max(2, int(target_width))
+    height = max(2, int(target_height))
+    canvas = fit_image_to_canvas(image_path, width=width, height=height).convert("RGB")
+    draw = ImageDraw.Draw(canvas)
+
+    fill = _safe_hex_color(cover_text.color, "#FFFFFF")
+    stroke_fill = _safe_hex_color(cover_text.stroke_color, "#000000")
+    stroke_width = max(0, int(cover_text.stroke_width))
+
+    font_path = resolve_font_path(cover_text.font_name)
+    # 竖屏：中心 3:4 安全区（宽 ≈ 0.86W）；横屏：左右各留 8%。
+    safe_w = float(width) * (0.86 if height > width else 0.84)
+    ep_size = max(28, int(round(96 * (width / 1080.0)))) if height > width else 84
+    title_base = max(22, int(round(64 * (width / 1080.0)))) if height > width else 58
+
+    ep_label = format_cover_label(episode_no, cover_text, override_text)
+    ep_font = load_font(font_path, ep_size)
+    title_font, title_lines = _fit_cover_title_block(
+        title,
+        font_path,
+        max_width=safe_w,
+        base_size=title_base,
+        stroke_width=stroke_width,
+        max_lines=3,
+    )
+
+    ep_gap = int(round(ep_font.size * 0.28))
+    title_line_h = int(round(title_font.size * 1.22))
+    block_h = ep_font.size + ep_gap + title_line_h * len(title_lines)
+    # 标题块整体略偏下（视觉重心在画面下方 1/2.2 处）。
+    center_y = height * (0.60 if height > width else 0.58)
+    y = max(int(height * 0.06), int(center_y - block_h / 2.0))
+
+    def _draw_line(text: str, font: ImageFont.ImageFont, top: int) -> None:
+        text_w = font.getlength(text)
+        x = (width - text_w) / 2.0
+        shadow = max(1, int(round(font.size * 0.06)))
+        draw.text(
+            (x + shadow, top + shadow),
+            text,
+            font=font,
+            fill=(0, 0, 0, 160),
+            anchor="lt",
+        )
+        draw.text(
+            (x, top),
+            text,
+            font=font,
+            fill=fill,
+            anchor="lt",
+            stroke_width=stroke_width,
+            stroke_fill=stroke_fill,
+        )
+
+    _draw_line(ep_label, ep_font, y)
+    y += ep_font.size + ep_gap
+    for line in title_lines:
+        _draw_line(line, title_font, y)
+        y += title_line_h
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, format="PNG")
+    return out_path
 
 
 def render_cover_image(
@@ -350,15 +555,34 @@ def resolve_effective_branding(
     series_config: SeriesConfig,
     options: EpisodeRenderOptions,
     series_dir: str | Path,
+    *,
+    is_landscape: bool = False,
 ) -> EffectiveBranding:
     """合并作品级片包配置与单话覆盖项，得到 Stage 7 可直接消费的决策对象。
 
     任何底图文件缺失都降级为「不启用」而不是抛异常，保证流水线不中断。
+
+    **Patch v4.71（横竖两套槽位互不硬顶）**：``is_landscape=True`` 时
+    只取横屏三槽位（``cover_landscape_image`` /
+    ``outro_continue_landscape_image`` / ``outro_final_landscape_image``）
+    与 ``cover_landscape_text``——横屏视频**绝不**拿竖屏 ``cover_image`` 硬顶
+    （未上传就安全跳过片头）。``is_landscape=False``（默认，历史行为）
+    仍读竖屏三槽位与 ``cover_text``，既有调用与单测零改动。
     """
     branding: SeriesBrandingConfig = series_config.branding
     series_dir = Path(series_dir)
 
-    cover_path = _resolve_image(series_dir, branding.cover_image)
+    if is_landscape:
+        cover_path = _resolve_image(series_dir, branding.cover_landscape_image)
+        cover_text = branding.cover_landscape_text
+        continue_image = branding.outro_continue_landscape_image
+        final_image = branding.outro_final_landscape_image
+    else:
+        cover_path = _resolve_image(series_dir, branding.cover_image)
+        cover_text = branding.cover_text
+        continue_image = branding.outro_continue_image
+        final_image = branding.outro_final_image
+
     cover_enabled = bool(options.cover_enabled and cover_path is not None)
 
     outro_mode: Literal["none", "continue", "final"] = (
@@ -367,9 +591,9 @@ def resolve_effective_branding(
         else options.outro_mode
     )
     if outro_mode == "continue":
-        outro_path = _resolve_image(series_dir, branding.outro_continue_image)
+        outro_path = _resolve_image(series_dir, continue_image)
     elif outro_mode == "final":
-        outro_path = _resolve_image(series_dir, branding.outro_final_image)
+        outro_path = _resolve_image(series_dir, final_image)
     else:
         outro_path = None
     if outro_path is None:
@@ -381,7 +605,7 @@ def resolve_effective_branding(
         cover_duration_ms=branding.cover_duration_ms,
         cover_fade_in_ms=branding.cover_fade_in_ms,
         cover_fade_out_ms=branding.cover_fade_out_ms,
-        cover_text=branding.cover_text,
+        cover_text=cover_text,
         cover_text_override=options.cover_text_override,
         outro_mode=outro_mode,
         outro_image_path=outro_path,
@@ -393,9 +617,11 @@ def resolve_effective_branding(
 
 __all__ = [
     "BRANDING_DIR_NAME",
+    "ALL_BRANDING_SLOTS",
     "BRANDING_SLOTS",
     "CANVAS_HEIGHT",
     "CANVAS_WIDTH",
+    "DISCLAIMER_BASE_WIDTH",
     "MAX_BRANDING_BYTES",
     "RENDER_OPTIONS_FILENAME",
     "EffectiveBranding",
@@ -406,7 +632,9 @@ __all__ = [
     "int_to_chinese",
     "load_episode_render_options",
     "render_cover_image",
+    "render_disclaimer_overlay",
     "render_outro_image",
+    "render_publish_cover_image",
     "resolve_effective_branding",
     "save_branding_image",
     "save_episode_render_options",

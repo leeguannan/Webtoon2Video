@@ -105,19 +105,40 @@ class ModelConfig(_StrictModel):
 
 
 class VideoConfig(_StrictModel):
-    """成片画幅：v2.4 锁定仅输出 9:16 竖屏。"""
+    """成片画幅与正片水印。
 
-    aspect_ratio: Literal["9:16"] = "9:16"
-    width: int = 1080
-    height: int = 1920
+    **Patch v4.71**：正式成片默认切换为 **16:9 横屏（1920×1080 / 30fps）**，
+    草稿档随之变成 960×540 / 15fps。原有 **9:16 竖屏（1080×1920）** 分支
+    完整保留——把 ``aspect_ratio`` 填回 ``"9:16"`` 并把宽高写回
+    ``1080 / 1920`` 即可随时回退，渲染链路按 ``width > height`` 自动路由。
+    """
+
+    aspect_ratio: Literal["16:9", "9:16"] = "16:9"
+    width: int = 1920
+    height: int = 1080
     fps: int = 30
+    #: Patch v4.71：正片免责水印开关（默认开启；封页与片尾图不叠水印）。
+    disclaimer_enabled: bool = True
+    #: 免责水印文案；作品级可用 ``SeriesConfig.disclaimer_text`` 覆盖。
+    disclaimer_text: str = "故事纯属虚构 切勿带入现实"
+    #: 横屏正片底色（纯黑 #000000 = 不铺模糊背景，画面干净且渲染更快）。
+    landscape_bg_color: str = "#000000"
 
     @model_validator(mode="after")
     def _check_aspect_ratio(self) -> "VideoConfig":
-        # 9:16 → width / height == 9 / 16 → width * 16 == height * 9
-        if self.width * 16 != self.height * 9:
+        if self.aspect_ratio == "9:16":
+            # 9:16 → width / height == 9 / 16 → width * 16 == height * 9
+            if self.width * 16 != self.height * 9:
+                raise ValueError(
+                    f"画幅声明为 9:16，但宽高比不符（width * 16 == height * 9），"
+                    f"当前为 {self.width}x{self.height}"
+                )
+            return self
+        # 16:9 → width * 9 == height * 16
+        if self.width * 9 != self.height * 16:
             raise ValueError(
-                f"画幅必须是 9:16（width * 16 == height * 9），当前为 {self.width}x{self.height}"
+                f"画幅声明为 16:9，但宽高比不符（width * 9 == height * 16），"
+                f"当前为 {self.width}x{self.height}"
             )
         return self
 
@@ -355,11 +376,20 @@ class SeriesBrandingConfig(_StrictModel):
     """
 
     #: 通用封页底图（相对作品目录，如 ``assets/branding/cover.png``）。
+    #:
+    #: **竖屏槽位**（Patch v4.71 起只用于「成品区竖屏封面图」导出，
+    #: 不再被横屏视频片头硬顶；保留字段是为了旧 ``series_config.yaml`` 向后兼容）。
     cover_image: str | None = None
-    #: 「待续」结尾图。
+    #: 「待续」结尾图（竖屏）。
     outro_continue_image: str | None = None
-    #: 「完结」结尾图。
+    #: 「完结」结尾图（竖屏）。
     outro_final_image: str | None = None
+    #: Patch v4.71：横屏封页底图（16:9，用于横屏视频片头 + 成品区横屏封面图）。
+    cover_landscape_image: str | None = None
+    #: Patch v4.71：横屏「待续」结尾图（16:9）。
+    outro_continue_landscape_image: str | None = None
+    #: Patch v4.71：横屏「完结」结尾图（16:9）。
+    outro_final_landscape_image: str | None = None
     #: 封页引导总时长（含淡入、停顿与叠化转场）。
     cover_duration_ms: int = Field(default=2000, ge=500, le=8000)
     #: 封页从黑场柔和淡入时长。
@@ -374,8 +404,12 @@ class SeriesBrandingConfig(_StrictModel):
     outro_fade_out_ms: int = Field(default=600, ge=0, le=2500)
     #: 作品默认结尾模式（单话可在 render_options 里覆盖）。
     default_outro_mode: Literal["none", "continue", "final"] = "continue"
-    #: 封页话次文字规格。
+    #: 封页话次文字规格（竖屏 1080×1920 标定）。
     cover_text: CoverTextSpec = Field(default_factory=CoverTextSpec)
+    #: Patch v4.71：横屏封页话次文字规格（1920×1080 标定，与竖屏各自独立保存）。
+    cover_landscape_text: CoverTextSpec = Field(
+        default_factory=lambda: CoverTextSpec(font_size=96, y_ratio=0.82)
+    )
 
 
 class SeriesConfig(_StrictModel):
@@ -392,6 +426,9 @@ class SeriesConfig(_StrictModel):
     tts: SeriesTTSConfig | None = None
     #: Patch v4.5：作品级通用封页写字 + 双结尾图 + 平滑转场片包。
     branding: SeriesBrandingConfig = Field(default_factory=SeriesBrandingConfig)
+    #: Patch v4.71：作品级免责水印文案覆盖（None = 沿用全局 ``video.disclaimer_text``）。
+    #: 空串等价于「本作品不叠加水印」，与全局开关 ``video.disclaimer_enabled`` 配合生效。
+    disclaimer_text: str | None = None
     #: Patch v4.16：作品级角色别名表（角色名 → 规范名或别名列表）。
     #:
     #: 例：``{"恩彗": ["恩慧", "恩惠"]}`` 或 ``{"恩惠": "恩彗"}``。

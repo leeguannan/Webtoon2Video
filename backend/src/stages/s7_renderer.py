@@ -44,6 +44,7 @@ from typing import Any, Literal
 from core.branding_render import (
     load_episode_render_options,
     render_cover_image,
+    render_disclaimer_overlay,
     render_outro_image,
     resolve_effective_branding,
 )
@@ -728,6 +729,7 @@ def _prepare_background(
     background_darken: float,
     ffmpeg_bin: str = "ffmpeg",
     fast_draft: bool = False,
+    bg_color: str | None = None,
 ) -> Path:
     """把「放大裁切 + 高斯模糊 + 暗化降饱和」的背景一次性渲染成静态图。
 
@@ -742,7 +744,31 @@ def _prepare_background(
 
     **Patch v4.52（草稿档）**：``fast_draft=True`` 时模糊降级为 ``boxblur=10:2``，
     背景只作氛围垫底，不必付出正式版的高斯模糊开销。
+
+    **Patch v4.71（横屏纯黑底）**：``width > height`` 时不再对漫画图做
+    放大 + 高斯模糊，直接产出一张 ``width×height`` 的纯色（默认 ``#000000``）
+    RGB 底图——渲染更快、画面干净，且前景等比居中后左右留黑边也不刺眼。
+    竖屏（``width <= height``）沿用原滤镜链，历史行为逐字不变。
     """
+    if width > height:
+        color = _normalize_hex_color(bg_color, "#000000")
+        run_ffmpeg(
+            [
+                "-y",
+                "-hide_banner",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={color}:s={int(width)}x{int(height)}:d=1",
+                "-frames:v",
+                "1",
+                str(out_path),
+            ],
+            ffmpeg_bin=ffmpeg_bin,
+            timeout_s=300,
+        )
+        return out_path
+
     blur_filter = _DRAFT_BACKGROUND_BLUR_FILTER if fast_draft else BACKGROUND_BLUR_FILTER
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
@@ -764,6 +790,37 @@ def _prepare_background(
         timeout_s=300,
     )
     return out_path
+
+
+def _normalize_hex_color(value: str | None, fallback: str = "#000000") -> str:
+    """把 ``#RRGGBB`` / ``#RGB`` / ``0xRRGGBB`` 归一成 FFmpeg 的 ``0xRRGGBB``。
+
+    非法值静默回退 ``fallback``（配置写错不该让整话渲染失败）。
+    """
+    raw = str(value or "").strip()
+    if raw.startswith("0x") or raw.startswith("0X"):
+        raw = "#" + raw[2:]
+    if re.fullmatch(r"#[0-9a-fA-F]{3}", raw):
+        raw = "#" + "".join(ch * 2 for ch in raw[1:])
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", raw):
+        return "0x" + raw[1:]
+    return "0x" + fallback.lstrip("#")
+
+
+def _file_signature(path: Path | None) -> str:
+    """把文件（mtime, size）压成短串，供分段缓存键做「素材已换」判定。
+
+    文件不存在或路径为空时返回 ``"-"``——水印关闭与「水印图缺失」在视觉上
+    等价（都不叠），共用 `"-"` 键是安全的；文件在但读不到 mtime 时同样降级，
+    宁可少命中缓存也不复用错的画面。
+    """
+    if path is None:
+        return "-"
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return "-"
+    return f"{stat.st_mtime_ns}:{stat.st_size}"
 
 
 def _prepare_subtitle_png(
@@ -1012,6 +1069,8 @@ def _render_segment(
     # ---- Patch v4.60：动态字幕（libass 烧录 / PNG overlay 降级）----
     enable_dynamic_subtitles: bool = False,
     subtitle_ass_path: Path | None = None,
+    # ---- Patch v4.71：正片免责水印（默认 None = 历史行为，画面逐帧不变）----
+    disclaimer_png: Path | None = None,
 ) -> Path:
     """渲染一个分段，输出带音轨的独立 mp4。
 
@@ -1141,6 +1200,16 @@ def _render_segment(
             "-t", f"{eff_outro_ms / 1000.0:.3f}", "-i", str(outro_png),
         ]
 
+    # ---- Patch v4.71：免责水印静态图输入（整段一张，overlay 一次）----
+    disclaimer_index: int | None = None
+    if disclaimer_png is not None:
+        disclaimer_index = next_input
+        next_input += 1
+        args += [
+            "-loop", "1", "-framerate", str(fps),
+            "-t", f"{seg_total_s:.3f}", "-i", str(disclaimer_png),
+        ]
+
     bgm_index = next_input
     voice_index = bgm_index
     sfx_index = voice_index + 1
@@ -1266,6 +1335,16 @@ def _render_segment(
                 f"enable='between(t,{start:.3f},{end:.3f})'[{next_label}]"
             )
             video_label = next_label
+
+    # ---- Patch v4.71：正片免责水印（整段恒定，叠在字幕之上、结尾片包之下）----
+    # 透明 PNG 以 overlay=0:0 贴在画面最上层：位于背景与前景之后，因此
+    # 不随前景镜头的推拉/扫镜一起晃动，观感是「干净的一行小字」。
+    if disclaimer_index is not None:
+        chains.append(
+            f"[{disclaimer_index}:v]format=yuva420p,scale={width}:{height}[vdisc]"
+        )
+        chains.append(f"[{video_label}][vdisc]overlay=0:0:repeatlast=1[vwatermark]")
+        video_label = "vwatermark"
 
     # ---- 结尾：正文末帧之上叠化浮现 → 停留 → 随 fade out 淡出至黑场 ----
     if outro_active:
@@ -1424,6 +1503,9 @@ def render_timeline(
     depth_cache_dir: str = "",
     depth_parallax_strength: float = DEFAULT_DEPTH_STRENGTH,
     enable_dynamic_subtitles: bool = False,
+    # ---- Patch v4.71：正片免责水印 + 横屏纯黑底 ----
+    disclaimer_png: Path | None = None,
+    background_color: str = "#000000",
 ) -> Path:
     """按时间轴渲染成片，返回成片路径。
 
@@ -1582,6 +1664,7 @@ def render_timeline(
                 background_darken=background_darken,
                 ffmpeg_bin=ffmpeg_bin,
                 fast_draft=fast_draft,
+                bg_color=background_color,
             )
             background_cache[path] = cached
         background_paths.append(cached)
@@ -1745,6 +1828,8 @@ def render_timeline(
                 },
                 "enable_dynamic_subtitles": enable_dynamic_subtitles,
                 "subtitle_ass_path": subtitle_ass_path,
+                # Patch v4.71：免责水印整片恒定，所有分段都要叠。
+                "disclaimer_png": disclaimer_png,
             }
 
             if not enable_segment_cache:
@@ -1799,6 +1884,9 @@ def render_timeline(
                             f"depth={int(bool(enable_depth_parallax))}",
                             f"dynsub={int(bool(enable_dynamic_subtitles))}",
                             f"baked={','.join(str(i) for i in sorted(seg_scene_indices & set(motion_frame_dirs)))}",
+                            # Patch v4.71：水印图变了（文案/字号/画幅）缓存必须失效。
+                            f"wm={_file_signature(disclaimer_png)}",
+                            f"bg={background_color}",
                         ]
                     )
                 ),
@@ -2044,7 +2132,39 @@ def render_episode(
         # ---- Patch v4.5：作品级封页写字 + 双结尾图片包（底图缺失只跳过、不中断）----
         series_config = load_series_config(series_dir)
         episode_options = load_episode_render_options(episode_dir)
-        effective = resolve_effective_branding(series_config, episode_options, series_dir)
+        effective = resolve_effective_branding(
+            series_config,
+            episode_options,
+            series_dir,
+            # Patch v4.71：横屏只认横屏三槽位，绝不拿竖屏封面硬顶。
+            is_landscape=bool(out_w > out_h),
+        )
+
+        # ---- Patch v4.71：正片免责水印（横屏 16:9 默认开；文案可作品级覆盖）----
+        # 竖屏（out_w <= out_h）完全不生成、不叠加，历史成片逐帧不变。
+        disclaimer_composed: Path | None = None
+        if out_w > out_h:
+            series_override = getattr(series_config, "disclaimer_text", None)
+            if series_override is not None:
+                disclaimer_text = str(series_override).strip()
+            else:
+                disclaimer_text = str(
+                    getattr(settings.video, "disclaimer_text", "") or ""
+                ).strip()
+            if (
+                bool(getattr(settings.video, "disclaimer_enabled", True))
+                and disclaimer_text
+            ):
+                try:
+                    disclaimer_composed = render_disclaimer_overlay(
+                        disclaimer_text,
+                        work_dir / "disclaimer.png",
+                        width=out_w,
+                        height=out_h,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 水印是增强项，失败只降级
+                    print(f"[s7] 警告：免责水印渲染失败，本话不叠水印：{exc}")
+                    disclaimer_composed = None
 
         cover_composed: Path | None = None
         if effective.cover_enabled and effective.cover_image_path is not None:
@@ -2214,6 +2334,11 @@ def render_episode(
             ),
             enable_dynamic_subtitles=bool(
                 getattr(settings.render, "enable_dynamic_subtitles", False)
+            ),
+            # Patch v4.71：免责水印（None = 不叠）+ 横屏纯黑背景色。
+            disclaimer_png=disclaimer_composed,
+            background_color=str(
+                getattr(settings.video, "landscape_bg_color", "#000000") or "#000000"
             ),
         )
 

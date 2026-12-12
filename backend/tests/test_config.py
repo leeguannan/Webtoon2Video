@@ -46,8 +46,13 @@ def test_default_config_values() -> None:
     assert config.models.script == "qwen3.7-plus"
     assert config.models.story_model == "qwen4-max"
     assert config.models.tts == "qwen3-tts-flash"
-    assert config.video.aspect_ratio == "9:16"
-    assert (config.video.width, config.video.height, config.video.fps) == (1080, 1920, 30)
+    # Patch v4.71：默认画幅改为 16:9 横屏（1920×1080），竖屏仍是合法回退档。
+    assert config.video.aspect_ratio == "16:9"
+    assert (config.video.width, config.video.height, config.video.fps) == (1920, 1080, 30)
+    # Patch v4.71：正片免责水印默认开启且文案跨作品通用。
+    assert config.video.disclaimer_enabled is True
+    assert config.video.disclaimer_text == "故事纯属虚构 切勿带入现实"
+    assert config.video.landscape_bg_color == "#000000"
     assert config.concurrency.series == 8
     assert config.concurrency.stage == 6
     assert config.pronunciation_overrides == {}
@@ -92,10 +97,14 @@ def test_unknown_config_key_is_rejected(tmp_path: Path) -> None:
 
 
 def test_non_9x16_video_config_is_rejected() -> None:
+    # Patch v4.71：两种声明各自按宽高比校验，写错一定要报错。
     with pytest.raises(ValueError):
         VideoConfig(aspect_ratio="9:16", width=1920, height=1080)
     with pytest.raises(ValueError):
-        VideoConfig(aspect_ratio="16:9")  # type: ignore[arg-type]
+        VideoConfig(aspect_ratio="16:9", width=1080, height=1920)
+    # 合法组合都能通过。
+    assert VideoConfig(aspect_ratio="16:9").width == 1920
+    assert VideoConfig(aspect_ratio="9:16", width=1080, height=1920).height == 1920
 
 
 def test_config_path_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

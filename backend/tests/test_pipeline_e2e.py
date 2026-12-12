@@ -275,7 +275,7 @@ def _e2e_run_result(tmp_path_factory: pytest.TempPathFactory) -> _E2ERunResult:
     return _E2ERunResult(result=result, workspace=workspace, out_dir=out_dir, tts=tts)
 
 
-def test_w2v_run_produces_nine_by_sixteen_video(_e2e_run_result: _E2ERunResult) -> None:
+def test_w2v_run_produces_landscape_video(_e2e_run_result: _E2ERunResult) -> None:
     result = _e2e_run_result.result
     workspace = _e2e_run_result.workspace
     out_dir = _e2e_run_result.out_dir
@@ -310,7 +310,8 @@ def test_w2v_run_produces_nine_by_sixteen_video(_e2e_run_result: _E2ERunResult) 
         streams = _probe(out_path)["streams"]
         video_stream = next(s for s in streams if s["codec_type"] == "video")
         audio_stream = next(s for s in streams if s["codec_type"] == "audio")
-        assert (video_stream["width"], video_stream["height"]) == (1080, 1920)
+        # Patch v4.71：默认成片改成 16:9 横屏（1920×1080）。
+        assert (video_stream["width"], video_stream["height"]) == (1920, 1080)
         assert video_stream["codec_name"] == "h264"
         assert audio_stream["codec_name"] == "aac"
 

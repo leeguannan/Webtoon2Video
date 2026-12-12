@@ -488,7 +488,8 @@ def test_export_zip_without_videos_returns_404(client: TestClient, workspace: Pa
 
 def test_get_config_returns_studio_shape(client: TestClient) -> None:
     payload = client.get("/api/config").json()
-    assert payload["aspectRatio"] == "9:16"
+    # Patch v4.71：默认画幅改为 16:9 横屏（1920×1080）。
+    assert payload["aspectRatio"] == "16:9"
     # Patch v4.22：默认识图模型升级为 qwen3.7-plus，下拉候选一并回显。
     assert payload["visionModel"] == "qwen3.7-plus"
     assert "qwen3.7-plus" in payload["visionModelOptions"]

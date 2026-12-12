@@ -531,7 +531,7 @@ export const ConfigDictView: React.FC<ConfigDictViewProps> = ({
                 输出视频画幅（已锁定）
               </label>
               <div className="w-full px-3 py-2 text-xs font-mono-tabular bg-slate-100 border border-slate-200 rounded-lg text-slate-700">
-                9:16 竖屏成片 (1080×1920)
+                成片画幅（默认 16:9 · 1920×1080）
               </div>
               <p className="text-[11px] text-slate-400 mt-1">
                 契合条漫竖向构图，保留完整分镜不裁切

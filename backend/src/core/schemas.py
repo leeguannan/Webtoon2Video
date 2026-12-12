@@ -583,7 +583,11 @@ class SfxEvent(BaseModel):
 
 class RenderTimeline(BaseModel):
     episode_id: str
-    aspect_ratio: Literal["9:16"] = "9:16"
+    #: Patch v4.71：画幅放开为 16:9 / 9:16。**默认仍是 1080×1920**——
+    #: Stage 6 一定会把 ``config.video.width/height`` 显式写进时间轴，
+    #: 这里的默认值只服务于手写/旧档兼容，不能跟着 VideoConfig 一起改默认，
+    #: 否则「不传宽高的旧时间轴 + 竖屏素材」会拼出尺寸不一致的滤镜图。
+    aspect_ratio: Literal["9:16", "16:9"] = "9:16"
     width: int = 1080
     height: int = 1920
     fps: int = 30

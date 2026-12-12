@@ -169,7 +169,7 @@ const PreviewTabImpl: React.FC<PreviewTabProps> = (props) => {
                   </div>
                   <span className="text-[11px] text-slate-500">
                     {hasFinalVideo
-                      ? '正式高清 1080×1920 · 30fps 已就绪'
+                      ? '正式高清 1920×1080 · 30fps 已就绪'
                       : hasDraftVideo
                         ? '审片草稿 540×960 · 15fps 已就绪（未写入 exports/）'
                         : '本话尚未出片，先跑 S7 再来试看'}
@@ -186,11 +186,11 @@ const PreviewTabImpl: React.FC<PreviewTabProps> = (props) => {
                           真实成片试看（{playableQuality === 'draft'
                             ? '审片草稿 540×960 · 15fps'
                             : playableQuality === 'final'
-                              ? '正式高清 1080×1920 · 30fps'
+                              ? '正式高清 1920×1080 · 30fps'
                               : '自动选择最新一版'}）
                         </span>
                         <span className="px-2.5 py-1 text-[11px] font-mono-tabular bg-slate-800 text-slate-200 rounded-md">
-                          9:16 竖屏
+                          默认 16:9
                         </span>
                       </div>
                       {/* 真实 mp4 播放器：t= 时间戳用于绕过缓存，出片后能立刻看到新版本 */}
@@ -215,11 +215,11 @@ const PreviewTabImpl: React.FC<PreviewTabProps> = (props) => {
                       成片运镜与 ASS 字幕实时模拟播放器
                     </span>
                     <span className="px-2.5 py-1 text-[11px] font-mono-tabular bg-slate-800 text-slate-200 rounded-md">
-                      9:16 竖屏 · 1080×1920 · 30fps
+                      默认 16:9 · 1920×1080 · 30fps
                     </span>
                   </div>
 
-                  {/* Viewport Frame (Locked 9:16 Vertical Standard) */}
+                  {/* Viewport Frame：沿用 9:16 竖屏框预览，横屏成片按 object-contain 正确留黑边 */}
                   <div className="relative overflow-hidden rounded-xl border border-slate-700 bg-black flex items-center justify-center w-[280px] aspect-[9/16]">
                     {currentVideoSegment?.panel ? (
                       <>
@@ -366,7 +366,7 @@ const PreviewTabImpl: React.FC<PreviewTabProps> = (props) => {
                                 's7_renderer'
                               )
                             }
-                            title="审核无误后按正式高清 1080×1920 · 30fps 重跑这一步，成片同步至 exports/"
+                            title="审核无误后按正式高清 1920×1080 · 30fps 重跑这一步，成片同步至 exports/"
                             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                           >
                             <Sparkles className="w-3.5 h-3.5" />
@@ -400,7 +400,7 @@ const PreviewTabImpl: React.FC<PreviewTabProps> = (props) => {
                     ) : (
                       <>
                         <p className="text-xs leading-relaxed text-emerald-900">
-                          正式高清成片已就绪（1080×1920 · 30fps），已同步至 `exports/`。
+                          正式高清成片已就绪（1920×1080 · 30fps），已同步至 `exports/`。
                         </p>
                         <div className="flex flex-wrap items-center gap-2">
                           <button
@@ -519,9 +519,9 @@ const PreviewTabImpl: React.FC<PreviewTabProps> = (props) => {
 
                   <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 leading-relaxed">
                     <strong className="text-slate-900 block mb-1">
-                      9:16 竖屏渲染与导出说明：
+                      成片画幅与导出说明：
                     </strong>
-                    系统统一锁定 9:16（1080×1920）竖屏标准以完整呈现条漫构图。成品默认保存在{' '}
+                    默认 16:9（1920×1080）横屏标准：主画面等比缩进安全框、四周纯黑留边；竖屏作品可在配置里切回 9:16。成品默认保存在{' '}
                     <code className="font-mono-tabular text-slate-800">07_out/*.mp4</code>，并支持浏览器一键下载 MP4、外挂 ASS 字幕或解说文稿。
                   </div>
                 </div>

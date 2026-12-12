@@ -97,6 +97,50 @@ ASS_MARGIN_V = 250
 ASS_FONT_SIZE = 56
 PNG_MARGIN_H = 65
 
+# --------------------------------------------------------------------------
+# Patch v4.71：16:9 横屏字幕版式（1920×1080 标定）
+# --------------------------------------------------------------------------
+#: 横屏单行字幕必须压得比竖屏小：画面更宽，人眼离字幕更远。
+LANDSCAPE_ASS_FONT_SIZE = 46
+#: 横屏字幕左右留 160px——避开画面安全框（1360 居中）之外的纯黑区。
+LANDSCAPE_ASS_MARGIN_L = 160
+LANDSCAPE_ASS_MARGIN_R = 160
+#: 横屏底部纯黑区约 134px，字幕贴底 48px，落在 y ≈ 986~1032。
+LANDSCAPE_ASS_MARGIN_V = 48
+LANDSCAPE_PNG_MARGIN_H = 160
+
+
+def subtitle_layout(
+    width: int,
+    height: int,
+    *,
+    font_size: int | None = None,
+    margin_v: int | None = None,
+    margin_h: int | None = None,
+) -> tuple[int, int, int, int, int]:
+    """按画幅返回字幕版式 ``(font_size, margin_v, margin_h, margin_l, margin_r)``。
+
+    竖屏（``width <= height``）返回 v3.0-8 的抖音安全分区常量——
+    **历史行为逐字不变**；横屏（``width > height``）返回 1920×1080 基准的
+    更小字号与更宽边距，让单行字幕稳定落在画面底部纯黑区。
+    显式传入的 ``font_size`` / ``margin_v`` / ``margin_h`` 优先于默认值。
+    """
+    if int(width) > int(height):
+        return (
+            LANDSCAPE_ASS_FONT_SIZE if font_size is None else int(font_size),
+            LANDSCAPE_ASS_MARGIN_V if margin_v is None else int(margin_v),
+            LANDSCAPE_PNG_MARGIN_H if margin_h is None else int(margin_h),
+            LANDSCAPE_ASS_MARGIN_L,
+            LANDSCAPE_ASS_MARGIN_R,
+        )
+    return (
+        ASS_FONT_SIZE if font_size is None else int(font_size),
+        ASS_MARGIN_V if margin_v is None else int(margin_v),
+        PNG_MARGIN_H if margin_h is None else int(margin_h),
+        ASS_MARGIN_L,
+        ASS_MARGIN_R,
+    )
+
 #: Patch v2.6-5：``focus_hint`` → 取景带（相对坐标 ``x, y, w, h``）。
 #: ``full`` 不在此表中——它沿用 Stage 3 的主体框，渲染端不裁切。
 FOCUS_BANDS: dict[str, tuple[float, float, float, float]] = {
@@ -1426,8 +1470,8 @@ def render_ass(
     timeline: RenderTimeline,
     *,
     font_name: str = DEFAULT_FONT_NAME,
-    font_size: int = ASS_FONT_SIZE,
-    margin_v: int = ASS_MARGIN_V,
+    font_size: int | None = None,
+    margin_v: int | None = None,
 ) -> str:
     """生成标准 ASS 字幕文本（外挂字幕交付物）。
 
@@ -1440,7 +1484,16 @@ def render_ass(
 
     **注意**：本机 ffmpeg 没有 libass，成片字幕由 Stage 7 用 PNG overlay 烧录；
     本文件供外挂播放器 / 剪辑软件 / 平台上传使用。
+
+    **Patch v4.71**：``font_size`` / ``margin_v`` 默认 ``None``，由
+    :func:`subtitle_layout` 按 ``timeline.width/height`` 自动选竖屏/横屏版式。
     """
+    layout_font_size, layout_margin_v, _margin_h, margin_l, margin_r = subtitle_layout(
+        int(timeline.width),
+        int(timeline.height),
+        font_size=font_size,
+        margin_v=margin_v,
+    )
     lines: list[str] = [
         "[Script Info]",
         "; 由 Stage 6（Audio-First 时间轴）自动生成，请勿手工编辑",
@@ -1459,9 +1512,9 @@ def render_ass(
             "Alignment, MarginL, MarginR, MarginV, Encoding"
         ),
         (
-            f"Style: Default,{font_name},{int(font_size)},&H00FFFFFF,&H000000FF,"
+            f"Style: Default,{font_name},{int(layout_font_size)},&H00FFFFFF,&H000000FF,"
             f"&H00121216,&H80000000,0,0,0,0,100,100,0,0,1,4,2,2,"
-            f"{ASS_MARGIN_L},{ASS_MARGIN_R},{int(margin_v)},1"
+            f"{margin_l},{margin_r},{int(layout_margin_v)},1"
         ),
         "",
         "[Events]",
@@ -1484,7 +1537,7 @@ def render_dynamic_ass(
     timeline: RenderTimeline,
     *,
     font_name: str = DEFAULT_FONT_NAME,
-    font_size: int = ASS_FONT_SIZE,
+    font_size: int | None = None,
 ) -> str | None:
     """生成带 ``\\kf`` 逐字扫色的动态字幕 ASS（失败返回 ``None``）。
 
@@ -1505,13 +1558,18 @@ def render_dynamic_ass(
             words[str(audio.beat_id)] = list(stamps)
 
     try:
+        layout_font_size, _margin_v, _margin_h, _margin_l, _margin_r = subtitle_layout(
+            int(timeline.width),
+            int(timeline.height),
+            font_size=font_size,
+        )
         return build_dynamic_ass(
             list(timeline.subtitles),
             word_timestamps_by_beat=words,
             width=int(timeline.width),
             height=int(timeline.height),
             font_name=font_name,
-            font_size=int(font_size),
+            font_size=int(layout_font_size),
         )
     except Exception as exc:  # pragma: no cover - 生成失败回退静态 ASS
         print(f"[s6] 动态字幕 ASS 生成失败，回退静态 ASS：{exc}", file=sys.stderr)
@@ -1523,9 +1581,9 @@ def render_subtitle_pngs(
     out_dir: str | Path,
     *,
     font_name: str = DEFAULT_FONT_NAME,
-    font_size: int = ASS_FONT_SIZE,
-    margin_v: int = ASS_MARGIN_V,
-    margin_h: int = PNG_MARGIN_H,
+    font_size: int | None = None,
+    margin_v: int | None = None,
+    margin_h: int | None = None,
     stroke_width: int = 4,
 ) -> list[Path]:
     """为每条字幕渲染一张 **1080×1920 RGBA 透明 PNG**。
@@ -1535,7 +1593,17 @@ def render_subtitle_pngs(
 
     Patch v3.0-8：``margin_v=250`` 让文字块下沿落在 ``y=1670``，
     与外挂 ASS 的 ``MarginV`` 保持同一安全分区。
+
+    **Patch v4.71**：三个版式参数默认 ``None``，由 :func:`subtitle_layout`
+    按 ``timeline.width/height`` 自动选竖屏 / 横屏基准。
     """
+    layout_font_size, layout_margin_v, layout_margin_h, _l, _r = subtitle_layout(
+        int(timeline.width),
+        int(timeline.height),
+        font_size=font_size,
+        margin_v=margin_v,
+        margin_h=margin_h,
+    )
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
@@ -1548,9 +1616,9 @@ def render_subtitle_pngs(
                 width=int(timeline.width),
                 height=int(timeline.height),
                 font_name=font_name,
-                font_size=int(font_size),
-                margin_v=int(margin_v),
-                margin_h=int(margin_h),
+                font_size=int(layout_font_size),
+                margin_v=int(layout_margin_v),
+                margin_h=int(layout_margin_h),
                 stroke_width=int(stroke_width),
             )
         except SubtitleRenderError as exc:
@@ -1571,7 +1639,7 @@ def run_stage6(
     height: int = DEFAULT_HEIGHT,
     fps: int = DEFAULT_FPS,
     font_name: str = DEFAULT_FONT_NAME,
-    font_size: int = ASS_FONT_SIZE,
+    font_size: int | None = None,
     enable_scene_transitions: bool = False,
     scene_transition_default: str = "fadeblack",
     scene_transition_duration_ms: int = 250,
@@ -1673,6 +1741,7 @@ __all__ = [
     "script_path_for",
     "select_sfx_events",
     "subtitle_dir_for",
+    "subtitle_layout",
     "subtitle_png_path_for",
     "vision_path_for",
     "wav_duration_ms",
