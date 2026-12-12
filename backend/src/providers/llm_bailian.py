@@ -150,7 +150,7 @@ class BailianClient(LLMClient):
         ).rstrip("/")
         self._timeout_s = timeout_s if timeout_s is not None else (api.timeout_s if api else 180.0)
         self._max_retries = (
-            max_retries if max_retries is not None else (api.max_retries if api else 3)
+            max_retries if max_retries is not None else (api.max_retries if api else 1)
         )
         self._retry_backoff_s = (
             retry_backoff_s

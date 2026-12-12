@@ -257,6 +257,8 @@ from stages.s4_parts.s4_storyboard_scope import (
     allocate_scene_beat_budgets,
     locate_quote_panels,
     split_scene_for_4b,
+    # Patch v4.73：多轮补写后仍缺失台词的确定性兜底补齐。
+    inject_missing_locked_quotes,
     _scene_hit_beats,
 )  # noqa: F401
 
@@ -410,6 +412,8 @@ _FACADE_EXPORTS = (
     allocate_scene_beat_budgets,
     locate_quote_panels,
     split_scene_for_4b,
+    # Patch v4.73：多轮补写后仍缺失台词的确定性兜底补齐。
+    inject_missing_locked_quotes,
     json,
     Collection,
     Mapping,
@@ -743,9 +747,11 @@ def compute_episode_beat_budget(
 
 
 def compute_story_word_budget(
-    active_scene_count: int, valid_panel_count: int
+    active_scene_count: int,
+    valid_panel_count: int,
+    locked_quote_chars: int = 0,
 ) -> tuple[int, int]:
-    """按幕数与有效分镜数计算单话故事正文字数预算，返回 ``(下限, 上限)``。
+    """按幕数、有效分镜数与必保台词字数计算故事正文字数预算。
 
     Patch v4.72：旧公式只看幕数（``scenes * 130`` / ``scenes * 210``），
     「3 幕 84 格」这种「幕少但分镜极密」的话会被压到 ``600~1000 字``，
@@ -755,20 +761,66 @@ def compute_story_word_budget(
     * ``low = max(600, scenes * 130, round(panels * 10))``；
     * ``high = max(1000, low + 300, min(3200, max(scenes * 210, round(panels * 22))))``。
 
-    兼容性：``(1, 3)`` → ``(600, 1000)``、``(5, 15)`` → ``(650, 1050)``、
-    ``(8, 75)`` → ``(1040, 1680)``，与旧公式在常规话数上完全一致。
+    Patch v4.73：再纳入``locked_quote_chars``（必保台词核心字数合计）。
+    台词密集的话单靠分镜数算预算仍然不够——实测「3 幕 84 格」的第一幕
+    有 103 句必保原话、核心 1755 字，而旧预算上限只有 1848 字，模型要么
+    把台词合并成转述、要么整句删掉，4B 再怎么补也补不回来。所以台词部分
+    按 ``1.15`` / ``1.6`` 倍水位给足，并把上限从 3200 放宽到 6000。
+
+    兼容性：不传 ``locked_quote_chars`` 时行为与旧公式完全一致
+    （``(1, 3)`` → ``(600, 1000)``、``(5, 15)`` → ``(650, 1050)``、
+    ``(8, 75)`` → ``(1040, 1680)``）。
     """
     scenes = max(1, int(active_scene_count))
     panels = max(0, int(valid_panel_count))
+    quotes = max(0, int(locked_quote_chars))
     low = max(600, scenes * 130, round(panels * 10))
     high = max(
         1000,
         low + 300,
         min(3200, max(scenes * 210, round(panels * 22))),
     )
+    if quotes > 0:
+        low = max(low, round(quotes * 1.15))
+        high = max(high, round(quotes * 1.6))
+    # 上限放宽到 6000 字，仍给一个封顶避免单话无限膨胀。
+    high = min(max(high, low), 6000)
     if high < low:
         high = low
     return low, high
+
+
+def compute_scene_story_word_budgets(
+    active_scenes: Sequence[StoryboardScene],
+    total: tuple[int, int],
+) -> list[tuple[int, int]]:
+    """把整话正文预算按各幕必保台词字数占比分配到每一幕。
+
+    Patch v4.73：整话预算够，并不代表每章都够——实测 ep_018 的三章正文是
+    ``1960 / 115 / 221`` 字，后两章远低于整话下限。这里按「台词字数 + 一个
+    最小基数」分配，让台词多的幕拿到更长篇幅，同时保证每幕至少有
+    ``MIN`` 字可用。
+
+    返回与 ``active_scenes`` 一一对应的 ``(下限, 上限)`` 列表。
+    """
+    scenes = list(active_scenes or ())
+    if not scenes:
+        return []
+    low_total, high_total = max(1, int(total[0])), max(1, int(total[1]))
+    weights = [
+        # 台词字数 + 60 字基数：没有台词的幕也保底拿到一小段叙述空间。
+        sum(len(_quote_core(str(quote))) for quote in (scene.locked_quotes or ()))
+        + 60
+        for scene in scenes
+    ]
+    weight_sum = sum(weights) or len(scenes)
+    budgets: list[tuple[int, int]] = []
+    for weight in weights:
+        share = weight / weight_sum
+        scene_low = max(120, round(low_total * share))
+        scene_high = max(scene_low + 60, round(high_total * share))
+        budgets.append((scene_low, scene_high))
+    return budgets
 
 #: Patch v4.72：覆盖不足时最多补写几轮（每轮补完都重新做覆盖复检）。
 COVERAGE_MAX_RETRIES = 2
@@ -2051,13 +2103,25 @@ async def write_episode_script(
     )
     overview_text = _overview_brief(overview)
 
+    # Patch v4.73：正文预算必须把必保台词字数算进去，否则台词密集的幕
+    # 会被逼成「合并转述」或整句删除，4B 无论怎么补写都补不回原话。
+    locked_quote_chars = sum(
+        len(_quote_core(str(quote)))
+        for scene in (active_scenes if scene_mode else [])
+        for quote in (scene.locked_quotes or ())
+    )
     story_word_low, story_word_high = compute_story_word_budget(
-        max(1, len(active_scenes)), len(ordered_panel_ids)
+        max(1, len(active_scenes)), len(ordered_panel_ids), locked_quote_chars
     )
     story_word_budget = f"{story_word_low}~{story_word_high} 字"
+    scene_word_budgets = compute_scene_story_word_budgets(
+        active_scenes if scene_mode else [],
+        (story_word_low, story_word_high),
+    )
     storyboard_constraints = _storyboard_constraints_block(
         active_scenes if scene_mode else [],
         reference_only_ids,
+        scene_word_budgets=scene_word_budgets,
     )
     # Patch v4.45：4A 也拿到画外语义参考（整话范围），被剔除字卡上的剧情
     # 仍在故事反写里被讲出来，只是不会成为画面。
@@ -2594,15 +2658,21 @@ async def write_episode_script(
                     if not pending_quotes and covered:
                         continue
                     owners = locate_quote_panels(plan_scene, panel_map)
-                    collected: list[dict] = []
                     for batch_quotes in _split_pending_quotes(pending_quotes):
                         batch_window = _quote_batch_window(
                             window, batch_quotes, owners
                         )
+                        # Patch v4.73：4B 顶部的「绝不改写故事」会让模型拒绝
+                        # 补写正文里没有的原话，这里必须显式说明「对白还原不是
+                        # 改写」，否则多轮补写会一直空转（ep_018 实测 3 轮 0 进展）。
                         reason = (
                             "上一稿漏掉了本幕必保台词「"
                             + "、".join(batch_quotes)
-                            + "」，请把这几句原样念出，并完整讲述本幕冲突与反转。"
+                            + "」。**必须**把这几个句子原样念进解说句：它们来自"
+                            "分镜原文，属于**对白还原**，不算改写故事——即使上面的"
+                            "故事正文没有逐字写到，也要按这里的原话补进去，不得"
+                            "改写、不得合并成转述、不得省略。这是本稿唯一允许超出"
+                            "正文的例外。同时完整讲述本幕冲突与反转。"
                             if batch_quotes
                             else "上一稿未覆盖本幕分镜，请完整讲述本幕冲突与反转。"
                         )
@@ -2648,14 +2718,24 @@ async def write_episode_script(
                         # Patch v4.13：补写的解说句同样归属本幕。
                         _assign_scene_id(new_beats, plan_scene)
                         _clamp_beat_speed_overrides(new_beats)
-                        collected.extend(new_beats)
-                    if not collected:
-                        continue
-                    # Patch v4.72：多轮补写用增量合并——已念到必保台词的旧句
-                    # 必须保留，否则第 2 轮会把第 1 轮的成果抹掉，永远补不齐。
-                    merged_beats = _merge_scene_beats(
-                        merged_beats, plan_scene, collected, ordered_panel_ids
-                    )
+                        # Patch v4.73：合并作用域**严格限定到本批分镜窗口**，
+                        # 整幕对象单独传入（保留判断要吃整幕的全部必保台词）。
+                        #
+                        # 旧实现把各批的 new_beats 攒成 collected 一次性合并，
+                        # 并且按 ``scene_id`` 判定作用域——同幕被切出的其它子段
+                        # 的旧句会被这批补写整段删掉（第 1 轮补好的句子在第 2 轮
+                        # 被抹掉，ep_018 实测 85 句只剩 2 句）。现在按批、窗口级
+                        # 合并，同幕其它子段与其它分镜的解说绝不会被牵连。
+                        batch_scope = plan_scene.model_copy(
+                            update={"panel_ids": list(batch_window)}
+                        )
+                        merged_beats = _merge_scene_beats(
+                            merged_beats,
+                            batch_scope,
+                            new_beats,
+                            ordered_panel_ids,
+                            full_scene=scene,
+                        )
             for index, beat in enumerate(merged_beats, start=1):
                 beat["beat_id"] = f"b{index}"
             _canonicalize_beat_panel_ids(merged_beats, valid_panel_ids)
@@ -2719,15 +2799,82 @@ async def write_episode_script(
                         file=sys.stderr,
                     )
         # Patch v4.72：多轮补写后仍缺的必保台词必须显式曝光，不许静默吞掉。
-        for scene in validate_storyboard_coverage(merged_beats, active_scenes):
+        # Patch v4.73：曝光之后**立刻**走确定性兜底补入——只报错不补齐，
+        # 成片里那几句就会凭空消失（ep_018 实测 85 句只剩 2 句）。
+        missing_after = validate_storyboard_coverage(merged_beats, active_scenes)
+        for scene in missing_after:
             remaining = find_missing_locked_quotes(merged_beats, scene)
             print(
                 f"[s4_scriptwriter] 第 {scene.scene_index} 幕"
                 f"（{scene.title or '未命名'}）经 {COVERAGE_MAX_RETRIES + 1} 轮补写"
-                f"仍有 {len(remaining)} 条必保台词未念到："
+                f"仍有 {len(remaining)} 条必保台词未念到（将执行确定性兜底补入）："
                 + "；".join(remaining),
                 file=sys.stderr,
             )
+        if missing_after:
+            injected_beats, injected_records = inject_missing_locked_quotes(
+                merged_beats,
+                active_scenes,
+                panel_map,
+                ordered_panel_ids,
+            )
+            if injected_records:
+                merged_beats = injected_beats
+                print(
+                    f"[s4_scriptwriter] 确定性兜底补入 {len(injected_records)} 条"
+                    "必保台词（按分镜原文与真实归属面板插入）："
+                    + "；".join(
+                        f"第 {scene_index} 幕「{quote}」→ {'、'.join(panels)}"
+                        for scene_index, quote, panels in injected_records
+                    ),
+                    file=sys.stderr,
+                )
+                # 补插后立刻重跑收口链，确保顺序 / 说话人 / 拆句全部合法。
+                _canonicalize_beat_panel_ids(merged_beats, valid_panel_ids)
+                merged_beats = split_mixed_quote_beats(
+                    merged_beats, characters=context.characters
+                )
+                merged_beats = deduplicate_adjacent_beats(merged_beats)
+                merged_beats = apply_dialogue_turn_state_machine(
+                    merged_beats, characters=context.characters
+                )
+                merged_beats = apply_dialogue_speaker_inheritance(merged_beats)
+                merged_beats = sanitize_spoiler_dialogue_leads(merged_beats)
+                merged_beats = sanitize_spoiler_dialogue_paraphrases(merged_beats)
+                merged_beats = sanitize_telegraphic_leads(merged_beats)
+                merged_beats = _renumber_beats(
+                    _order_beats_by_scene(
+                        merged_beats, active_scenes if scene_mode else None
+                    )
+                )
+                inject_errors = validate_beat_alignment(
+                    merged_beats,
+                    ordered_panel_ids,
+                    important_panel_ids=important_panel_ids,
+                )
+                if inject_errors:
+                    print(
+                        "[s4_scriptwriter] 兜底补入后仍有 "
+                        f"{len(inject_errors)} 项顺位异常：{inject_errors}",
+                        file=sys.stderr,
+                    )
+                still_missing = validate_storyboard_coverage(
+                    merged_beats, active_scenes
+                )
+                if still_missing:
+                    print(
+                        "[s4_scriptwriter] 兜底补入后仍有 "
+                        f"{len(still_missing)} 幕未完全覆盖："
+                        + "、".join(
+                            f"第 {scene.scene_index} 幕" for scene in still_missing
+                        ),
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        "[s4_scriptwriter] 兜底补入后镜头组覆盖校验通过。",
+                        file=sys.stderr,
+                    )
 
     # Patch v4.6：叙事节奏自动留白。短剧本（<6 拍且非多幕）保持模型原始停顿，
     # 避免把一两句话的短解说也按长篇节奏拉开；S4 阶段尚无真实 TTS 时长，

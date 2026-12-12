@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from core.normalize import (
@@ -17,11 +18,13 @@ from core.normalize import (
     coerce_int,
     coerce_str,
     coerce_str_list,
+    to_simplified_chinese,
 )
 from core.memory import Stage4Context
 from core.panel_ids import PanelIdResolver, panel_sort_key
 from core.panel_scope import order_beats_by_scene
 from core.schemas import (
+    MINIMAX_STABLE_EMOTIONS,
     EpisodeStoryboard,
     PanelVisionInfo,
     StoryboardScene,
@@ -50,9 +53,20 @@ def _strip_punctuation(text: str) -> str:
 
 
 
+@lru_cache(maxsize=8192)
+def _simplified_quote_core(text: str) -> str:
+    """去标点 + 简繁统一后的核心文本（带缓存，避免大批量比对反复跑 OpenCC）。"""
+    return _strip_punctuation(to_simplified_chinese(text))
+
+
 def _quote_core(quote: str) -> str:
-    """必保原话的核心片段（去标点后的正文）。"""
-    return _strip_punctuation(quote)
+    """必保原话的核心片段（去标点后的正文，Patch v4.73 起统一简繁）。
+
+    Patch v4.73：台本里用户手录的台词可能是繁体，而模型产出恒为简体；
+    两侧不统一就永远比不中，表现为「85 句必保台词大量判定为漏念」。
+    这里统一转简体后再去标点，纯简体文本原样返回（零回归）。
+    """
+    return _simplified_quote_core(coerce_str(quote))
 
 
 
@@ -78,8 +92,12 @@ def _scene_hit_beats(
 
 
 def _scene_spoken_text(hit: Sequence[dict[str, Any]]) -> str:
-    """把命中幕的解说句拼成一段去标点的「已念文本」。"""
-    return _strip_punctuation(
+    """把命中幕的解说句拼成一段去标点的「已念文本」（Patch v4.73：统一简繁）。
+
+    口径必须与 :func:`_quote_core` 完全一致（都转简体），否则台词是繁体、
+    解说是简体时永远判为漏念。
+    """
+    return _simplified_quote_core(
         " ".join(
             f"{coerce_str(beat.get('narration_text'))}"
             f"{coerce_str(beat.get('tts_text'))}"
@@ -227,9 +245,15 @@ def locate_quote_panels(
 ) -> dict[str, list[str]]:
     """Patch v4.72：把每条必保台词归属到「出现这句对白的分镜」。
 
-    比对口径：分镜 ``dialogues[].text`` 去标点后与台词核心文本互相包含。
+    比对口径：分镜 ``dialogues[].text`` 去标点后与台词核心文本互相包含；
+    Patch v4.73 起两侧都先做简繁统一（台本台词可能是繁体、分镜气泡恒为简体）。
+
+    Patch v4.73：长句（核心文本 ``>= 8`` 字）额外支持「前 8 字锚点命中」——
+    用户微调一两个字、或繁简用字差异（如「裡/里」）时整句包含会失效，
+    归属不到就全部落进 ``leftovers`` 强塞到最后一个子段，台词与画面对不上。
+
     归属不到任何单格对白的（人工手录台词 / S3 改写过）返回空列表，
-    由调用方按「最后一个子段 + 覆盖补写」兜底，绝不静默丢弃。
+    由调用方按「最后一个子段 + 覆盖补写 + 确定性兜底」补齐，绝不静默丢弃。
     """
     result: dict[str, list[str]] = {}
     for quote in _quote_core_list(scene.locked_quotes):
@@ -239,7 +263,7 @@ def locate_quote_panels(
             panel = panel_map.get(panel_id)
             if panel is None:
                 continue
-            texts = _strip_punctuation(
+            texts = _simplified_quote_core(
                 " ".join(
                     coerce_str(getattr(bubble, "text", ""))
                     for bubble in (getattr(panel, "dialogues", ()) or ())
@@ -249,8 +273,183 @@ def locate_quote_panels(
                 continue
             if core in texts or (len(texts) >= 4 and texts in core):
                 owners.append(panel_id)
+                continue
+            # Patch v4.73：长句辅助定位（前 8 字锚点），避免整幕台词掉进末子段。
+            if len(core) >= 8 and core[:8] in texts:
+                owners.append(panel_id)
         result[quote] = owners
     return result
+
+
+# ---------------------------------------------------------------------------
+# Patch v4.73：模型多轮补写后仍缺失的必保台词 → 确定性兜底补齐（0 丢失）
+# ---------------------------------------------------------------------------
+#: 分镜气泡情绪 → MiniMax 稳定声场情绪的收敛表（气泡取值只有 7 种，
+#: 送音只认 :data:`core.schemas.MINIMAX_STABLE_EMOTIONS` 这 8 种）。
+_BUBBLE_EMOTION_MAP = {
+    "calm": "calm",
+    "happy": "happy",
+    "angry": "angry",
+    "sad": "sad",
+    "shocked": "surprised",
+    "whisper": "calm",
+    "tense": "fearful",
+}
+
+
+def _common_prefix_len(left: str, right: str) -> int:
+    """两段文本的最长公共前缀长度。"""
+    limit = min(len(left), len(right))
+    index = 0
+    while index < limit and left[index] == right[index]:
+        index += 1
+    return index
+
+
+def _match_quote_bubble(
+    panel: PanelVisionInfo | None,
+    quote: str,
+) -> tuple[str, str]:
+    """在分镜的气泡里找到这句台词，取其说话人与情绪。
+
+    匹配口径：去标点（并统一简繁）后互相包含（分数取较短者长度），
+    否则退化为最长公共前缀。匹配不到气泡时返回 ``("未知角色", "calm")``。
+    """
+    core = _quote_core(quote)
+    best_score = 0
+    best_speaker = ""
+    best_emotion = ""
+    for bubble in (getattr(panel, "dialogues", ()) or ()):
+        text = _quote_core(coerce_str(getattr(bubble, "text", "")))
+        if not text:
+            continue
+        if core and text and (core in text or text in core):
+            score = min(len(core), len(text))
+        else:
+            score = _common_prefix_len(core, text)
+        if score > best_score:
+            best_score = score
+            best_speaker = coerce_str(getattr(bubble, "speaker_guess", ""))
+            best_emotion = coerce_str(getattr(bubble, "emotion", ""))
+    speaker = best_speaker or "未知角色"
+    emotion = _BUBBLE_EMOTION_MAP.get(best_emotion, "calm")
+    if emotion not in MINIMAX_STABLE_EMOTIONS:
+        emotion = "calm"
+    return speaker, emotion
+
+
+def _quote_display_text(quote: str) -> str:
+    """台词的展示形态（带中文双引号；首尾已有引号则不重复包裹）。"""
+    text = coerce_str(quote).strip()
+    if not text:
+        return ""
+    if text.startswith("“") and text.endswith("”"):
+        return text
+    return f"“{text}”"
+
+
+def _inject_insert_index(
+    beats: Sequence[dict[str, Any]],
+    scene: StoryboardScene,
+    owner_panel_id: str,
+    order: Mapping[str, int],
+) -> int:
+    """兜底句在数组里的插入位置。
+
+    规则：插到「所属幕内分镜位置 ``<= owner_panel_id``」的**最后**一条 beat
+    之后；若该幕还没有更早位置的 beat，则插到该幕首条之前。
+    这样全话分镜顺序严格单调不倒流。
+    """
+    scene_panels = set(scene.panel_ids or [])
+    owner_position = order.get(owner_panel_id, len(order))
+    insert_at: int | None = None
+    for index, beat in enumerate(beats):
+        ids = set(coerce_str_list(beat.get("target_panel_ids") or []))
+        if not (ids & scene_panels):
+            continue
+        positions = [order.get(panel_id, len(order)) for panel_id in ids]
+        if not positions:
+            continue
+        if min(positions) <= owner_position:
+            insert_at = index + 1
+    if insert_at is not None:
+        return insert_at
+    for index, beat in enumerate(beats):
+        ids = set(coerce_str_list(beat.get("target_panel_ids") or []))
+        if ids & scene_panels:
+            return index
+    return len(beats)
+
+
+def inject_missing_locked_quotes(
+    beats: Sequence[dict[str, Any]],
+    active_scenes: Sequence[StoryboardScene],
+    panel_map: Mapping[str, PanelVisionInfo],
+    ordered_panel_ids: Sequence[str],
+) -> tuple[list[dict[str, Any]], list[tuple[int, str, list[str]]]]:
+    """Patch v4.73：模型多轮补写后仍缺失的必保台词，**确定性兜底补齐**。
+
+    模型补写是概率过程：题材越怪、台词越长、幕越大，漏词几乎必然发生
+    （ep_018 实测：85 句必保台词跑满 3 轮补写仍丢 83 句）。旧实现只把漏词
+    写进 stderr 日志就收工，成片里那几句就此消失——用户看到的是「台词凭空
+    蒸发」。这里在多轮补写结束、覆盖校验仍报缺失时，用**分镜原文**把漏掉的
+    台词逐句补回成独立 beat：
+
+    * 归属面板：:func:`locate_quote_panels` 找到出现这句对白的分镜；找不到
+      时回退到该幕有效分镜的中间格（保证有画面可配）。
+    * 说话人与情绪：取该格 ``dialogues`` 里重合度最高的那个气泡；匹配不到
+      时用 ``未知角色`` / ``calm``。
+    * 插入位置：按分镜顺序精准插入，保证全话分镜时间顺序严格单调不倒流。
+
+    返回 ``(补齐后的 beats, [(幕序号, 台词, [归属分镜]), ...])``。
+    """
+    result = [beat for beat in beats if isinstance(beat, dict)]
+    records: list[tuple[int, str, list[str]]] = []
+    order = {panel_id: index for index, panel_id in enumerate(ordered_panel_ids)}
+    for scene in active_scenes:
+        if not scene.enabled or not scene.must_cover:
+            continue
+        missing = find_missing_locked_quotes(result, scene)
+        if not missing:
+            continue
+        owners = locate_quote_panels(scene, panel_map)
+        scene_panels = [
+            panel_id
+            for panel_id in dict.fromkeys(scene.panel_ids or [])
+            if panel_id in order
+        ]
+        for quote in missing:
+            owner = next(
+                (
+                    panel_id
+                    for panel_id in (owners.get(quote) or [])
+                    if panel_id in order
+                ),
+                "",
+            )
+            if not owner and scene_panels:
+                # 归属不到单格对白（人工手录 / S3 改写）：回退到该幕中间格。
+                # 宁可位置不够精准，也不能让这句台词凭空消失。
+                owner = scene_panels[len(scene_panels) // 2]
+            if not owner:
+                continue
+            speaker, emotion = _match_quote_bubble(panel_map.get(owner), quote)
+            beat: dict[str, Any] = {
+                "beat_id": "b_inject",
+                "narration_text": _quote_display_text(quote),
+                "tts_text": None,
+                "speaker_role": speaker,
+                "emotion": emotion,
+                "emotion_source": "auto",
+                "target_panel_ids": [owner],
+                "scene_id": scene.scene_id,
+                "pause_after_ms": 350,
+                "motion": "static",
+            }
+            insert_at = _inject_insert_index(result, scene, owner, order)
+            result = result[:insert_at] + [beat] + result[insert_at:]
+            records.append((int(scene.scene_index or 0), str(quote), [owner]))
+    return result, records
 
 
 def split_scene_for_4b(
@@ -316,12 +515,16 @@ def split_scene_for_4b(
 def _storyboard_constraints_block(
     active_scenes: Sequence[StoryboardScene],
     reference_only_ids: Iterable[str] | None = None,
+    scene_word_budgets: Sequence[tuple[int, int]] | None = None,
 ) -> str:
     """给 4A 故事反写的「分幕约束」文本。
 
     Patch v4.36：``reference_only_ids`` 是「只在 4A 讲故事时作参考、不会出镜」
     的分镜（被移出/跳过的）。它们的台词仍是真实剧情，必须让模型结合理解并
     把必要台词融入相邻的启用镜头所在章节，但**不得**为它们单独开章。
+
+    Patch v4.73：``scene_word_budgets`` 是整话正文预算按各幕台词量分好的
+    ``(下限, 上限)`` 列表，逐幕写进约束里，避免「整话预算够、单章却写不够」。
     """
     reference_only = sorted({str(item) for item in (reference_only_ids or ())})
     if not active_scenes:
@@ -345,6 +548,7 @@ def _storyboard_constraints_block(
         "（下列幕标题里的地点只是**分幕定位参考**，禁止直接照抄当解说句开头；"
         "时间、地点要按口语说完整，例如「都已经到了深夜，医院的走廊里……」）",
     ]
+    budgets = list(scene_word_budgets or ())
     for index, scene in enumerate(active_scenes, start=1):
         panel_ids = list(scene.panel_ids or [])
         span = f"{panel_ids[0]} ~ {panel_ids[-1]}" if panel_ids else "（无分镜）"
@@ -352,6 +556,12 @@ def _storyboard_constraints_block(
             f"- 第 {index} 幕（{scene.title or '未命名幕'}）："
             f"分镜 {span}，共 {len(panel_ids)} 格"
         )
+        if index - 1 < len(budgets):
+            word_low, word_high = budgets[index - 1]
+            lines.append(
+                f"  · 本章篇幅：约 {word_low}~{word_high} 字"
+                "（按本幕台词量分配；台词多的幕就写长，不要把台词合并成转述）"
+            )
         if scene.user_note:
             lines.append(f"  · 必讲要点：{scene.user_note}")
         if scene.locked_quotes:
@@ -1096,54 +1306,97 @@ def _merge_scene_beats(
     scene: StoryboardScene,
     new_beats: Sequence[dict[str, Any]],
     ordered_panel_ids: Sequence[str],
+    *,
+    full_scene: StoryboardScene | None = None,
 ) -> list[dict[str, Any]]:
-    """Patch v4.72：多轮补写的**增量合并**（区别于整幕重讲的 ``_splice_scene_beats``）。
+    """Patch v4.73：多轮/多批补写的**增量合并**（作用域严格限定到分镜窗口）。
 
-    多轮补写每轮只补「真正还没被念到」的那批台词。如果每轮都按整幕重讲
-    把该幕旧句全删掉，那第 1 轮补好的句子会被第 2 轮抹掉——实测表现为
-    「补写跑满 3 轮仍缺词」。所以这里只剔除两类旧句：
+    Patch v4.72 的实现有两个致命伤（ep_018 实测：85 句必保台词大量丢失）：
 
-    * 与新补写句**文本重复**的（同一句被讲两遍）；
-    * 既不重复、也**没念到任何一条必保台词**的残句（首稿半幕解说的残渣，
-      保留它会重现 v4.0 的「同一幕被讲两遍」）。
+    1. **跨子段互删**：旧实现按 ``scene_id`` 判定「属于本幕」，于是同一幕被
+       切出的**其它子段**（甚至别的分镜窗口）的旧句会被这批补写整段删掉——
+       第 1 轮补好的句子在第 2 轮被抹掉，多轮补写永远补不齐。
+    2. **误杀已覆盖旧句**：旧实现只用严格 ``core in narration_core`` 判定
+       「这句念到了某条必保台词」，与真正的覆盖校验口径（:func:`_quote_spoken`，
+       支持长句「头 8 + 尾 6」双锚点）**不一致**，于是「已经通过覆盖校验的
+       旧句」会被误判成残句删掉。
 
-    已经念到某条必保台词的旧句必须留下，否则补写永远补不齐。
+    本版规则：
+
+    * **作用域**：`scope_scene.panel_ids` 非空时，只有 ``target_panel_ids``
+      与之有交集的旧 beat 才在本次合并范围内；``panel_ids`` 为空才回退到
+      ``scene_id`` 判定。绝不跨子段、跨窗口互删。
+    * **保留判断**：吃 ``full_scene``（整幕）的全部 ``locked_quotes``，并用
+      与覆盖校验一致的 :func:`_quote_spoken` 判定——念到任意一条必保台词的
+      旧句一律保留。
+    * **去重**：只有当新句**逐字包含**该台词核心时才丢弃旧句，避免同一句
+      被讲两遍；新句只靠锚点撞车时旧句仍保留。
     """
     if not new_beats:
         return beats
     order = {panel_id: index for index, panel_id in enumerate(ordered_panel_ids)}
     default = len(ordered_panel_ids)
-    scene_panels = set(scene.panel_ids or [])
+    scope_panels = set(scene.panel_ids or [])
     scene_id = scene.scene_id or ""
+    quote_source = full_scene if full_scene is not None else scene
     quoted_cores = [
-        _quote_core(quote) for quote in (scene.locked_quotes or []) if _quote_core(quote)
+        _quote_core(quote)
+        for quote in (quote_source.locked_quotes or [])
+        if _quote_core(quote)
     ]
-    new_keys = {
-        _quote_core(str(beat.get("narration_text") or "")) for beat in new_beats
+    new_spoken_cores = [_scene_spoken_text([beat]) for beat in new_beats]
+    new_strict_cores = {
+        core
+        for core in quoted_cores
+        if any(core in spoken for spoken in new_spoken_cores)
     }
 
-    def _is_scene_beat(beat: dict[str, Any]) -> bool:
+    def _is_scope_beat(beat: dict[str, Any]) -> bool:
         ids = set(coerce_str_list(beat.get("target_panel_ids") or []))
-        same_panels = bool(scene_panels) and bool(ids & scene_panels)
-        same_scene = bool(scene_id) and beat.get("scene_id") == scene_id
-        return same_panels or same_scene
+        if scope_panels:
+            # Patch v4.73：作用域只看分镜窗口，绝不按 scene_id 跨子段捞人。
+            return bool(ids & scope_panels)
+        return bool(scene_id) and beat.get("scene_id") == scene_id
 
     kept: list[dict[str, Any]] = []
     survivors: list[dict[str, Any]] = []
     insert_at: int | None = None
     for beat in beats:
-        if not _is_scene_beat(beat):
+        if not _is_scope_beat(beat):
             kept.append(beat)
             continue
         if insert_at is None:
             insert_at = len(kept)
-        narration_core = _quote_core(str(beat.get("narration_text") or ""))
-        if narration_core in new_keys:
+        spoken = _scene_spoken_text([beat])
+        if not spoken:
             continue
-        if any(core in narration_core for core in quoted_cores):
-            survivors.append(beat)
+        spoken_cores = [
+            core for core in quoted_cores if _quote_spoken(core, spoken)
+        ]
+        if not spoken_cores:
+            # 残句：首稿半幕解说的残渣。保留它会重现「同一幕被讲两遍」。
+            continue
+        if all(core in new_strict_cores for core in spoken_cores):
+            # 新句已逐字把这几条台词都念了，旧句重复 → 丢弃，避免同一句讲两遍。
+            continue
+        # Patch v4.73：念到必保台词的旧句一律保留（跨轮次、跨子段都不许误杀）。
+        survivors.append(beat)
     if insert_at is None:
+        # 本窗口没有任何旧句：按分镜顺序把新句插到「窗口起点之后」的第一条，
+        # 避免直接挂到全话末尾造成顺位倒挂。
+        scope_positions = [
+            order.get(panel_id, default) for panel_id in scope_panels
+        ]
+        scope_start = min(scope_positions) if scope_positions else default
         insert_at = len(kept)
+        for index, beat in enumerate(kept):
+            positions = [
+                order.get(panel_id, default)
+                for panel_id in coerce_str_list(beat.get("target_panel_ids") or [])
+            ]
+            if positions and min(positions) > scope_start:
+                insert_at = index
+                break
 
     merged_scene = survivors + list(new_beats)
     merged_scene.sort(

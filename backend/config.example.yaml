@@ -12,7 +12,7 @@ api:
   # API Key 从该环境变量读取，不落在配置文件里
   api_key_env: DASHSCOPE_API_KEY
   timeout_s: 180.0
-  max_retries: 3
+  max_retries: 1
   retry_backoff_s: 1.0
   # Patch v3.4 Patch 16：MiniMax Speech 2.8 独立于百炼的一套凭据
   # （Key 放在项目根 .env 的 MINIMAX_API_KEY 里，不落在本文件）

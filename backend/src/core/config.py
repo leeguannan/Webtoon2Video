@@ -60,7 +60,9 @@ class ApiConfig(_StrictModel):
     base_url: str = DEFAULT_API_BASE_URL
     api_key_env: str = DEFAULT_API_KEY_ENV
     timeout_s: float = 180.0
-    max_retries: int = 3
+    #: 单次 LLM 调用失败后的重试次数。实测 3 次重试只把失败等待放大三倍、
+    #: 不改变结果（v4.72 线上一次 13 分钟内 4 次尝试全失败），故收紧为 1。
+    max_retries: int = 1
     retry_backoff_s: float = 1.0
     #: Patch v3.4 Patch 16：MiniMax Speech 2.8 接口根地址（与百炼互不影响）。
     minimax_base_url: str = DEFAULT_MINIMAX_BASE_URL
