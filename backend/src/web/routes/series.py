@@ -6,10 +6,16 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+
 from fastapi import APIRouter, Request
 
 from core.config import CoverTextSpec, CoverTitleSpec
+from stages import episode_source
+from stages.episode_source import MAX_ZIP_BYTES as MAX_SOURCE_ZIP_BYTES
 from typing import Any
+from web.schemas import EpisodeSourceImportRequest, EpisodeSourceUploadRequest
 from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
     ALL_BRANDING_SLOTS,
     BrandingUpdateRequest,
@@ -430,6 +436,129 @@ async def preview_series_cover(
         return Response(content=tmp_path.read_bytes(), media_type="image/png")
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------
+# Patch v4.75：单话「人工素材」导入（锁定话次的人工来源覆盖层）
+# --------------------------------------------------------------------------
+@router.get("/api/series/{series_id}/sources")
+async def list_episode_sources(request: Request, series_id: str) -> dict[str, Any]:
+    """列出作品下已人工导入素材的话次。"""
+    view = request.app.state.view
+    if series_id not in view.series_ids():
+        raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
+    records = episode_source.list_sources(view.registry.series_dir(series_id))
+    return {
+        "series_id": series_id,
+        "sources": [record.model_dump() for record in records.values()],
+    }
+
+
+def _require_catalog_episode(view: Any, series_id: str, episode_no: int) -> Any:
+    """校验话次存在于目录（人工导入不新增话次，只覆盖已有话）。"""
+    catalog = view.catalog(series_id)
+    episode = None
+    if catalog is not None:
+        episode = next(
+            (item for item in catalog.episodes if item.episode_no == episode_no), None
+        )
+    if episode is None:
+        raise HTTPException(
+            status_code=404, detail=f"目录中没有第 {episode_no} 话：{series_id}"
+        )
+    return episode
+
+
+@router.post("/api/series/{series_id}/episodes/{episode_no}/source")
+async def import_episode_source(
+    request: Request,
+    series_id: str,
+    episode_no: int,
+    payload: EpisodeSourceImportRequest,
+) -> dict[str, Any]:
+    """导入某话的人工素材（本地目录 / 本机 ZIP）。``dry_run`` 只预检不落盘。
+
+    导入成功即停止：**不触发**任何阶段任务，S2 之后由用户手动运行。
+    """
+    view = request.app.state.view
+    if series_id not in view.series_ids():
+        raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
+    episode = _require_catalog_episode(view, series_id, episode_no)
+    path = payload.path.strip()
+    if not path:
+        raise HTTPException(status_code=400, detail="请填写本地目录或 ZIP 文件路径")
+    try:
+        result = episode_source.import_episode_source(
+            view.registry.series_dir(series_id),
+            episode_no,
+            path,
+            episode_id=episode.episode_id,
+            dry_run=payload.dry_run,
+            overwrite=payload.overwrite,
+        )
+    except episode_source.EpisodeSourceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    body = result.to_payload()
+    body["episode"] = view.episode_item(series_id, episode_no)
+    return body
+
+
+@router.post("/api/series/{series_id}/episodes/{episode_no}/source/upload")
+async def upload_episode_source(
+    request: Request,
+    series_id: str,
+    episode_no: int,
+    payload: EpisodeSourceUploadRequest,
+) -> dict[str, Any]:
+    """从浏览器上传 ZIP 导入某话素材（base64，只用一次即删临时文件）。"""
+    view = request.app.state.view
+    if series_id not in view.series_ids():
+        raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
+    episode = _require_catalog_episode(view, series_id, episode_no)
+    try:
+        data = base64.b64decode(payload.content_base64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"ZIP 内容解码失败：{exc}") from exc
+    if not data:
+        raise HTTPException(status_code=400, detail="上传内容为空")
+    if len(data) > MAX_SOURCE_ZIP_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"ZIP 超过 {MAX_SOURCE_ZIP_BYTES // (1024 * 1024)}MB 上限",
+        )
+    with tempfile.TemporaryDirectory(prefix="w2v-source-zip-") as tmp:
+        archive = Path(tmp) / (payload.filename or f"ep_{episode_no:03d}.zip")
+        archive.write_bytes(data)
+        try:
+            result = episode_source.import_episode_source(
+                view.registry.series_dir(series_id),
+                episode_no,
+                archive,
+                episode_id=episode.episode_id,
+                dry_run=payload.dry_run,
+                overwrite=payload.overwrite,
+            )
+        except episode_source.EpisodeSourceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    body = result.to_payload()
+    body["episode"] = view.episode_item(series_id, episode_no)
+    return body
+
+
+@router.delete("/api/series/{series_id}/episodes/{episode_no}/source")
+async def delete_episode_source(
+    request: Request, series_id: str, episode_no: int, purge_raw: bool = True
+) -> dict[str, Any]:
+    """删除某话的人工素材，回到「完全按站点目录判断」的状态。"""
+    view = request.app.state.view
+    if series_id not in view.series_ids():
+        raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
+    removed = episode_source.delete_source(
+        view.registry.series_dir(series_id), episode_no, purge_raw=purge_raw
+    )
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"第 {episode_no} 话没有导入素材")
+    return {"series_id": series_id, "episode_no": episode_no, "removed": True}
 
 
 @router.get("/api/config")

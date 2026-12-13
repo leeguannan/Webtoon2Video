@@ -14,6 +14,7 @@ import {
   Sparkles,
   ShieldAlert,
   ShieldCheck,
+  Upload,
 } from 'lucide-react';
 import type {
   EpisodeItem,
@@ -27,6 +28,7 @@ import type {
 import { isFinalReady } from '../types/studio';
 import { formatMs, parseEpisodeRangeExpression } from '../utils/pronunciation';
 import { formatBytes } from '../utils/format';
+import { EpisodeSourceDialog } from './EpisodeSourceDialog';
 import { SeriesBrandingPanel } from './SeriesBrandingPanel';
 import { SeriesTtsPanel } from './SeriesTtsPanel';
 
@@ -54,6 +56,10 @@ interface CatalogViewProps {
    */
   renderQuality?: RenderQuality;
   onChangeRenderQuality?: (quality: RenderQuality) => void;
+  /**
+   * Patch v4.75：导入某话素材后刷新作品数据（``is_locked`` / 素材张数会变）。
+   */
+  onRefreshSeries?: (seriesId: string) => void | Promise<void>;
   /** Patch v4.52：从指定阶段重跑（可指定画质），用于「转高清」快捷入口。 */
   onRerunFromStage?: (
     episodeId: string,
@@ -87,6 +93,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   renderQuality = 'final',
   onChangeRenderQuality,
   onRerunFromStage,
+  onRefreshSeries,
 }) => {
   const [urlInput, setUrlInput] = useState(series.list_url);
   const [rangeInput, setRangeInput] = useState('1-3');
@@ -94,6 +101,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   /** Patch v4.11：批量清理的内联二次确认条与忙碌态。 */
   const [cleanupConfirm, setCleanupConfirm] = useState(false);
   const [cleanupBusy, setCleanupBusy] = useState(false);
+  /** Patch v4.75：正在给哪一话导入素材（null = 弹窗关闭）。 */
+  const [sourceEpisode, setSourceEpisode] = useState<EpisodeItem | null>(null);
 
   const filteredEpisodes = series.episodes.filter((ep) => {
     if (filter === 'done') return ep.status === 'done' && !ep.is_locked;
@@ -137,6 +146,22 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     const maxEp = Math.max(...series.episodes.map((ep) => ep.episode_no), 1);
     const nos = parseEpisodeRangeExpression(rangeInput, maxEp);
     onApplyRangeSelection(nos);
+  };
+
+  /** Patch v4.75：人工素材徽标（这一话的图不是抓的，是自己导的）。 */
+  const renderSourceBadge = (ep: EpisodeItem) => {
+    if (ep.source_type !== 'manual') return null;
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 whitespace-nowrap"
+        title={`${ep.source_origin ? `来源：${ep.source_origin}` : '人工导入'}｜${
+          ep.source_imported_at || ''
+        }`}
+      >
+        <Upload className="w-3 h-3" />
+        已导入素材 · {ep.source_image_count ?? 0} 张
+      </span>
+    );
   };
 
   const renderStatusText = (ep: EpisodeItem) => {
@@ -585,6 +610,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       <div className="flex flex-col items-start gap-1">
                         {renderStatusText(ep)}
                         {renderMemoryBadge(ep)}
+                        {renderSourceBadge(ep)}
                         {/* Patch v4.52：出片画质标签 + 「转高清」快捷入口 */}
                         {ep.render_status &&
                           !ep.render_status.final_ready &&
@@ -625,6 +651,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     </td>
                     <td className="py-3 pl-3 pr-5 text-right">
                       <div className="inline-flex items-center justify-end gap-3">
+                        {/* Patch v4.75：已导入素材的话次给一个紧凑的重导入口（图标，占位固定）。
+                            锁定行的入口在下面顶替「进入审核台」，不额外占列宽。 */}
+                        {ep.source_type === 'manual' && !ep.is_locked && (
+                          <button
+                            type="button"
+                            onClick={() => setSourceEpisode(ep)}
+                            aria-label={`重导第 ${ep.episode_no} 话素材`}
+                            title="这一话的图是人工导入的，可以重新导入替换"
+                            className="inline-flex items-center text-slate-400 hover:text-indigo-600 transition-colors shrink-0 cursor-pointer"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         {/* Patch v4.5：单话结尾图模式，切换即自动保存，仅重跑 S7 生效 */}
                         <select
                           aria-label={`第 ${ep.episode_no} 话结尾图模式`}
@@ -670,15 +709,29 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                             导出 MP4
                           </button>
                         )}
-                        <button
-                          type="button"
-                          disabled={ep.is_locked}
-                          onClick={() => onOpenEpisode(ep.episode_id)}
-                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 disabled:text-slate-400 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          进入审核台
-                          <ArrowRight className="w-3.5 h-3.5" />
-                        </button>
+                        {/* Patch v4.75：锁定话次原本只能看到一个点不动的「进入审核台」，
+                            这里直接用「导入素材」顶替同一个位置——既告诉用户下一步能做什么，
+                            也不额外占用操作列的宽度。 */}
+                        {ep.is_locked ? (
+                          <button
+                            type="button"
+                            onClick={() => setSourceEpisode(ep)}
+                            title="从本机目录或 ZIP 导入这一话的原始图片（只做 Stage 1，不自动往下跑）"
+                            className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-700 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            导入素材
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onOpenEpisode(ep.episode_id)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            进入审核台
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -688,6 +741,18 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           </table>
         </div>
       </section>
+
+      {/* Patch v4.75：单话人工素材导入（锁定话次的第二来源） */}
+      {sourceEpisode && (
+        <EpisodeSourceDialog
+          seriesId={series.series_id}
+          episode={sourceEpisode}
+          onClose={() => setSourceEpisode(null)}
+          onChanged={async () => {
+            await onRefreshSeries?.(series.series_id);
+          }}
+        />
+      )}
     </div>
   );
 };

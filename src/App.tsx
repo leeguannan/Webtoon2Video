@@ -2162,6 +2162,7 @@ export default function App() {
               onExportSeriesZip={handleExportSeriesZip}
               onUpdateEpisodeRenderOptions={handleUpdateEpisodeRenderOptions}
               onCleanupSeriesIntermediates={handleCleanupSeriesIntermediates}
+              onRefreshSeries={refreshSeries}
             />
           )}
 

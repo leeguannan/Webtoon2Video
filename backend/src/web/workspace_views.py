@@ -45,7 +45,7 @@ from core.schemas import (
     StoryBibleV2,
     load_model,
 )
-from stages import s0_catalog, s5_tts, s6_timeline, s7_renderer
+from stages import episode_source, s0_catalog, s5_tts, s6_timeline, s7_renderer
 from web.job_runner import STAGE_DEFS, EpisodeState, JobRunner
 from web.schemas import _VisionPayload
 
@@ -256,6 +256,11 @@ class WorkspaceView:
         logs = list(state.logs) if state else []
         # Patch v4.67：发布文案读档容错（缺档 / 坏档 = None，不抛异常）。
         publish_copy = load_publish_copy(episode_dir)
+        # Patch v4.75：人工素材层。有素材的话次即视为「可操作」——
+        # catalog.json 里站点快照的 is_locked 仍然保留原样，这里只是叠加。
+        source = episode_source.load_source(
+            self.registry.series_dir(series_id), episode_no
+        )
 
         return {
             "episode_no": episode_no,
@@ -263,7 +268,11 @@ class WorkspaceView:
             "title": episode.title if episode else f"第 {episode_no} 话",
             "publish_date": episode.publish_date if episode else "",
             "viewer_url": self.episode_viewer_url(series_id, episode_no, episode),
-            "is_locked": bool(episode.is_locked) if episode else False,
+            "is_locked": False if source is not None else (bool(episode.is_locked) if episode else False),
+            "source_type": source.source_type if source is not None else "",
+            "source_origin": source.origin if source is not None else "",
+            "source_imported_at": source.imported_at if source is not None else "",
+            "source_image_count": source.image_count if source is not None else 0,
             "selected": False,
             "current_stage": current_stage or "s0_catalog",
             "status": status,

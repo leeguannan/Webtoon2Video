@@ -43,6 +43,7 @@ from core.publish_copy import (
 from core.schemas import NarrationScript, VisionWindowOutput, load_model, save_model
 from core.style_profiles import resolve_series_style_profile
 from stages import (
+    episode_source,
     s0_catalog,
     s1_crawler,
     s2_segmenter,
@@ -915,6 +916,25 @@ class JobRunner:
         from core.http_client import build_client
 
         raw_dir = s1_crawler.raw_dir_for(series_dir, episode.episode_no)
+        # Patch v4.75：人工素材层优先。素材是用户提供的本地图，站点锁不锁与它无关，
+        # 因此这里既不判 is_locked 也不起网络请求，只把 sources/ 里的图重建回 01_raw/。
+        imported = episode_source.manual_source_dir(series_dir, episode.episode_no)
+        if imported is not None:
+            result = await s1_crawler.crawl_episode(
+                None,  # type: ignore[arg-type] - 本地重建分支不使用 client
+                episode,
+                raw_dir,
+                concurrency=self.config.concurrency.stage,
+                imported_source_dir=imported,
+            )
+            if result.failures:
+                raise JobError(f"人工素材重建失败：{result.failures[0]}")
+            self._log(
+                state,
+                f"[Stage 1] 使用人工导入素材（{len(result.saved) + len(result.skipped)} 张，"
+                f"来源 {imported}）",
+            )
+            return
         async with build_client() as client:
             result = await s1_crawler.crawl_episode(
                 client,

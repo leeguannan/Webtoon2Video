@@ -321,6 +321,31 @@ class BrandingUploadRequest(BaseModel):
     filename: str | None = None
 
 
+class EpisodeSourceImportRequest(BaseModel):
+    """``POST /api/series/{sid}/episodes/{no}/source`` 请求体（Patch v4.75）。
+
+    只收**本机路径**：本地目录，或已下载到本机的 ZIP 文件。浏览器里拖进来的
+    ZIP 走 ``.../source/upload``（base64，与作品图片上传同口径）。
+    ``dry_run`` 缺省为 ``True``：先预检张数 / 格式 / 分辨率，用户确认后再真正落盘。
+    """
+
+    path: str = ""
+    dry_run: bool = True
+    overwrite: bool = False
+
+
+class EpisodeSourceUploadRequest(BaseModel):
+    """``POST /api/series/{sid}/episodes/{no}/source/upload`` 请求体。
+
+    只接受 ZIP（不做多图拖拽上传）。``content_base64`` 为 ZIP 文件内容。
+    """
+
+    filename: str = ""
+    content_base64: str
+    dry_run: bool = True
+    overwrite: bool = False
+
+
 class CoverPreviewRequest(BaseModel):
     """``POST /api/series/{sid}/branding/cover-preview`` 请求体。
 

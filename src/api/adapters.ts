@@ -139,6 +139,11 @@ export type RawEpisode = {
   blocked_by_episode_no?: number | null;
   /** Patch v4.67：单话「AI 发布文案」（尚未生成过时为 null）。 */
   publish_copy?: EpisodePublishCopy | null;
+  /** Patch v4.75：人工素材来源（无素材时 source_type 为空串）。 */
+  source_type?: string;
+  source_origin?: string;
+  source_imported_at?: string;
+  source_image_count?: number;
 };
 
 export type RawSeries = {
@@ -346,6 +351,11 @@ export function toSeriesItem(raw: RawSeries, prev?: SeriesItem): SeriesItem {
       blocked_by_episode_no: item.blocked_by_episode_no,
       // Patch v4.67：发布文案缺档 / 坏档一律降级为 null，绝不抛异常。
       publish_copy: toPublishCopy(item.publish_copy),
+      // Patch v4.75：人工素材来源原样透传（只在 is_locked 已被覆盖为 false 时有值）。
+      source_type: item.source_type === 'manual' ? 'manual' : '',
+      source_origin: item.source_origin ?? '',
+      source_imported_at: item.source_imported_at ?? '',
+      source_image_count: item.source_image_count ?? 0,
     };
     const old = prevEpisodes.find((ep) => ep.episode_id === next.episode_id);
     if (!old) return next;

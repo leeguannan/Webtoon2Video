@@ -345,13 +345,32 @@ async def crawl_episode(
     *,
     concurrency: int = 8,
     deep_verify: bool = True,
+    imported_source_dir: Path | None = None,
 ) -> CrawlResult:
-    """抓取单话的全部原始图片到 ``raw_dir``。"""
+    """抓取单话的全部原始图片到 ``raw_dir``。
+
+    :param imported_source_dir: Patch v4.75 人工素材层目录。给了就走「本地重建」
+        分支——从 ``sources/ep_XXX/`` 硬链接回 ``01_raw/``，**完全不发网络请求**，
+        也不看 ``is_locked``（素材是用户自己提供的，站点锁不锁与它无关）。
+    """
     target_dir = Path(raw_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     result = CrawlResult(
         episode_no=episode.episode_no, episode_id=episode.episode_id, raw_dir=target_dir
     )
+
+    if imported_source_dir is not None:
+        from stages.episode_source import materialize_raw_dir  # 延迟导入避免循环依赖
+
+        saved, skipped = materialize_raw_dir(Path(imported_source_dir), target_dir)
+        if not saved and not skipped:
+            result.failures.append(
+                {"url": str(imported_source_dir), "error": "人工素材目录里没有可用图片"}
+            )
+            return result
+        result.saved = saved
+        result.skipped = skipped
+        return result
 
     if episode.is_locked or not (episode.viewer_url or "").strip():
         # 付费 / 锁定章节没有正片内容，发请求只会拿到预告页或直接 403。
@@ -407,7 +426,13 @@ async def crawl_episodes(
     concurrency: int = 8,
     deep_verify: bool = True,
 ) -> list[CrawlResult]:
-    """按话次批量下载到 ``series_dir/episodes/ep_XXX/01_raw/``。"""
+    """按话次批量下载到 ``series_dir/episodes/ep_XXX/01_raw/``。
+
+    Patch v4.75：已人工导入素材的话次自动走本地重建（不起网络请求），
+    其余话次行为与以前完全一致。
+    """
+    from stages.episode_source import manual_source_dir  # 延迟导入避免循环依赖
+
     results: list[CrawlResult] = []
     for episode in episodes:
         results.append(
@@ -417,6 +442,7 @@ async def crawl_episodes(
                 raw_dir_for(series_dir, episode.episode_no),
                 concurrency=concurrency,
                 deep_verify=deep_verify,
+                imported_source_dir=manual_source_dir(series_dir, episode.episode_no),
             )
         )
     return results

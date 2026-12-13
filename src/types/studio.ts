@@ -708,6 +708,48 @@ export interface EpisodeItem {
   publish_copy: EpisodePublishCopy | null;
   /** Patch v4.70：存在可撤销的横向拆分快照（审图台显示「撤销上次拆分」）。 */
   has_split_backup?: boolean;
+  /**
+   * Patch v4.75：人工素材来源。``'manual'`` 表示这一话的图来自用户自己导入，
+   * 站点目录里即便标着锁定（``is_locked``）也已被覆盖为可操作。
+   */
+  source_type?: 'manual' | '';
+  /** Patch v4.75：导入时的原始路径（目录绝对路径或 ZIP 文件名）。 */
+  source_origin?: string;
+  /** Patch v4.75：导入时间（ISO 8601）。 */
+  source_imported_at?: string;
+  /** Patch v4.75：导入的图片张数。 */
+  source_image_count?: number;
+}
+
+/** Patch v4.75：一话人工素材的落盘元数据（后端 ``sources/ep_XXX/source.json``）。 */
+export interface EpisodeSourceRecord {
+  episode_no: number;
+  episode_id: string;
+  source_type: string;
+  origin: string;
+  imported_at: string;
+  image_count: number;
+  total_bytes: number;
+  formats: string[];
+}
+
+/** Patch v4.75：导入 / 预检的返回结果。 */
+export interface EpisodeSourceImportResult {
+  episode_no: number;
+  dry_run: boolean;
+  image_count: number;
+  total_bytes: number;
+  formats: string[];
+  sample_names: string[];
+  sample_width: number;
+  sample_height: number;
+  failures: Array<{ name: string; error: string }>;
+  warnings: string[];
+  overwritten: boolean;
+  record: EpisodeSourceRecord | null;
+  raw_dir: string;
+  /** 导入后该话的最新状态（前端可直接刷新整部作品）。 */
+  episode?: EpisodeItem;
 }
 
 /**

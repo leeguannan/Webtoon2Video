@@ -15,6 +15,8 @@ import type {
   EpisodeMemoryDraftResponse,
   EpisodeMemoryDraftUpdate,
   EpisodePublishCopy,
+  EpisodeSourceImportResult,
+  EpisodeSourceRecord,
   MemoryAuditReport,
   MemoryConfirmPayload,
   ScriptBeat,
@@ -634,3 +636,70 @@ export async function undoSplitPanels(
   );
 }
 
+/* --------------------------------------------------------------------------
+ * Patch v4.75：单话「人工素材」导入（锁定话次的人工来源覆盖层）
+ * ------------------------------------------------------------------------ */
+
+/**
+ * 预检 / 导入某话素材（本地目录或本机 ZIP 路径）。
+ *
+ * ``dryRun`` 为真时只回报张数、格式、分辨率与失败项，不落任何文件；
+ * 用户确认后再以 ``dryRun: false`` 调一次真正导入。
+ */
+export async function importEpisodeSource(
+  seriesId: string,
+  episodeNo: number,
+  payload: { path: string; dryRun?: boolean; overwrite?: boolean },
+): Promise<EpisodeSourceImportResult> {
+  return request<EpisodeSourceImportResult>(
+    `/series/${encodeURIComponent(seriesId)}/episodes/${episodeNo}/source`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        path: payload.path,
+        dry_run: payload.dryRun ?? true,
+        overwrite: payload.overwrite ?? false,
+      }),
+    },
+  );
+}
+
+/** 从浏览器选中的 ZIP 导入某话素材（base64 上传，后端只用一次即删临时文件）。 */
+export async function uploadEpisodeSourceZip(
+  seriesId: string,
+  episodeNo: number,
+  payload: { filename: string; contentBase64: string; dryRun?: boolean; overwrite?: boolean },
+): Promise<EpisodeSourceImportResult> {
+  return request<EpisodeSourceImportResult>(
+    `/series/${encodeURIComponent(seriesId)}/episodes/${episodeNo}/source/upload`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        filename: payload.filename,
+        content_base64: payload.contentBase64,
+        dry_run: payload.dryRun ?? true,
+        overwrite: payload.overwrite ?? false,
+      }),
+    },
+  );
+}
+
+/** 列出某部作品已导入素材的话次。 */
+export async function fetchEpisodeSources(
+  seriesId: string,
+): Promise<{ series_id: string; sources: EpisodeSourceRecord[] }> {
+  return request<{ series_id: string; sources: EpisodeSourceRecord[] }>(
+    `/series/${encodeURIComponent(seriesId)}/sources`,
+  );
+}
+
+/** 删除某话的人工素材（该话回到「完全按站点目录判断」的状态）。 */
+export async function deleteEpisodeSource(
+  seriesId: string,
+  episodeNo: number,
+): Promise<{ series_id: string; episode_no: number; removed: boolean }> {
+  return request<{ series_id: string; episode_no: number; removed: boolean }>(
+    `/series/${encodeURIComponent(seriesId)}/episodes/${episodeNo}/source`,
+    { method: 'DELETE' },
+  );
+}
