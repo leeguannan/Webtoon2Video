@@ -183,6 +183,10 @@ def panel_untranslated_hangul_fields(panel: PanelVisionInfo) -> list[str]:
     只检查输出契约里的四个正文字段：``scene_summary`` /
     ``dialogues[].text`` / ``dialogues[].speaker_guess`` / ``sfx_list``。
     仅告警、不抛错——保持 vision.json 的结构契约稳定，不让一条漏译阻断流水线。
+
+    Patch v4.76：``dialogues[].original_text`` **故意不在检查范围内**。它是气泡
+    原文的逐字照录（韩文 / 日文 / 英文原句），本来就该是外文；把它算成「漏译」
+    会让每一格都产生误报，反而淹没真正的翻译遗漏。
     """
     offenders: list[str] = []
     if contains_hangul(panel.scene_summary or ""):

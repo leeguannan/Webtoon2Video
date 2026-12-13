@@ -179,6 +179,18 @@ class PanelDialoguePatch(BaseModel):
     emotion: Literal[
         "calm", "happy", "angry", "sad", "shocked", "whisper", "tense"
     ] = "calm"
+    #: Patch v4.76：气泡原文。人工只改译文时原文要原样带回，否则一次保存
+    #: 就把校对用的原文弄丢了。缺省空串表示这格本来就没采集到原文。
+    original_text: str = ""
+
+
+class PanelReviewRequest(BaseModel):
+    """``PATCH /api/episodes/{ep_id}/panels/{panel_id}/review`` 请求体（Patch v4.76）。
+
+    只记录「人工是否已逐格核对过这一格」，不动 ``vision.json`` 任何内容。
+    """
+
+    reviewed: bool = True
 
 
 class PanelFlagRequest(BaseModel):
@@ -446,3 +458,7 @@ class _VisionPayload(BaseModel):
     timeline_type: str = "present"
     #: Patch v4.58：Stage 3 后置核查告警（性别/外貌冲突、未出场说话人等）。
     vision_warnings: list[str] = Field(default_factory=list)
+    #: Patch v4.76：非剧情页类型与纯字卡标记——逐格检视器要据此解释
+    #: 「这一格为什么会被下游跳过」。旧 vision.json 缺省为 none / False。
+    non_story_type: str = "none"
+    is_pure_text_card: bool = False

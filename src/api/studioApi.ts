@@ -19,6 +19,7 @@ import type {
   EpisodeSourceRecord,
   MemoryAuditReport,
   MemoryConfirmPayload,
+  PanelReviewResponse,
   ScriptBeat,
   SeriesStyleProfileResponse,
   SfxEnvelopeProfile,
@@ -622,6 +623,26 @@ export async function splitPanelImage(
     {
       method: 'POST',
       body: JSON.stringify({ split_y: splitY }),
+    },
+  );
+}
+
+/**
+ * 标记 / 取消「这一格已经人工逐格核对过」（Patch v4.76）。
+ *
+ * 只写话次根目录的 ``panel_review_marks.json``，不动识图结果，因此重跑
+ * Stage 3 也不会把核对进度冲掉；进度落盘所以换浏览器、重开页面都还在。
+ */
+export async function setPanelReviewed(
+  episodeId: string,
+  panelId: string,
+  reviewed: boolean,
+): Promise<PanelReviewResponse> {
+  return request<PanelReviewResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/panels/${encodeURIComponent(panelId)}/review`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ reviewed }),
     },
   );
 }

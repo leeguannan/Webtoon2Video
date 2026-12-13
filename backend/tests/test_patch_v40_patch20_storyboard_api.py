@@ -157,7 +157,13 @@ def test_get_storyboard_auto_builds_when_missing(
     assert "p_009" not in covered
     # 缩略图索引带新路由的 image_url
     panel_one = payload["panels_index"]["p_001"]
-    assert panel_one["image_url"] == f"/api/episodes/{episode_id}/panels/p_001.png"
+    # Patch v4.76：image_url 追加了 `?v=<原图 mtime>` 缓存击穿参数
+    # （裁剪/拆分/还原后浏览器与 .thumbs 缓存都会失效重取），
+    # 端点路径本身不变，因此只比路径、再单独校验版本参数形态。
+    image_url = panel_one["image_url"]
+    path_part, _, query = image_url.partition("?")
+    assert path_part == f"/api/episodes/{episode_id}/panels/p_001.png"
+    assert query == "" or (query.startswith("v=") and query[2:].isdigit())
     assert panel_one["dialogues"][0]["text"] == "p_001 的台词。"
     # 已落盘，下次 GET 直接读文件
     assert path.is_file()

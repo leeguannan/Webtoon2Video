@@ -1973,6 +1973,12 @@ def normalize_panel_payload(payload: dict[str, Any], *, panel_id: str) -> dict[s
                 "speaker_guess": coerce_str(entry.get("speaker_guess") or entry.get("speaker")),
                 "text": text,
                 "emotion": normalize_enum(entry.get("emotion"), EMOTION_VALUES, "calm"),
+                # Patch v4.76：气泡原文逐字照录——**不做繁简转换、不 trim 内部空白**，
+                # 只去掉首尾空白。它是全链路唯一允许残留外文的字段，仅供审核台
+                # 逐格核对译文；下游字幕 / 配音仍只读 ``text``。
+                "original_text": coerce_str(
+                    entry.get("original_text") or entry.get("source_text")
+                ).strip(),
             }
         )
 

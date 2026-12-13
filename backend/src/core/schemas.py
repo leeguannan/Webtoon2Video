@@ -108,6 +108,16 @@ class DialogueBubble(BaseModel):
     speaker_guess: str
     text: str
     emotion: Literal["calm", "happy", "angry", "sad", "shocked", "whisper", "tense"] = "calm"
+    #: Patch v4.76：气泡**原文**（原文语种逐字照录，不做繁简转换、不意译）。
+    #:
+    #: 唯一用途是让审核台「逐格检视器」把原句与 ``text`` 并排显示，供人工
+    #: 对照核对译文；它是全链路**唯一允许残留外文**的字段。下游任何环节
+    #: （Stage 4 剧本 / 旁白 / 字幕 / TTS）**不得**读取该字段——字幕与读音
+    #: 仍只取 ``text``，双文本分离原则不变。
+    #:
+    #: 旧 ``vision.json`` 没有该键时按 ``""`` 处理（向后兼容），前端显示
+    #: 「原文未采集」而不是空白。
+    original_text: str = ""
 
 
 class PanelVisionInfo(BaseModel):

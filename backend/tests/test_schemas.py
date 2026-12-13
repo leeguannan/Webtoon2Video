@@ -76,7 +76,9 @@ FIELD_LOCKS: list[tuple[type, tuple[str, ...]]] = [
             "edge_density",
         ),
     ),
-    (DialogueBubble, ("speaker_guess", "text", "emotion")),
+    # Patch v4.76：``original_text`` 追加在末尾（气泡原文，仅供人工逐格核对；
+    # 前三个字段的名字与顺序不变，旧 vision.json 与旧调用方照常工作）。
+    (DialogueBubble, ("speaker_guess", "text", "emotion", "original_text")),
     (
         PanelVisionInfo,
         (

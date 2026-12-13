@@ -68,6 +68,14 @@ export interface DialogueBubble {
   speaker_guess: string;
   text: string;
   emotion: 'calm' | 'happy' | 'angry' | 'sad' | 'shocked' | 'whisper' | 'tense';
+  /**
+   * Patch v4.76：气泡**原文**（原文语种逐字照录，不意译、不繁简转换）。
+   *
+   * 只给「逐格检视器」把原句与译文并排显示，供人工核对；字幕与配音一律
+   * 只读 `text`。旧话次没有采集原文时为空串/undefined，界面显示
+   * 「原文未采集」。
+   */
+  original_text?: string;
 }
 
 export interface PanelItem {
@@ -1132,6 +1140,37 @@ export interface StoryboardPanelInfo {
   dialogues: DialogueBubble[];
   /** Patch v4.58：识图存疑告警（逐格标黄，人工可一键纠偏）。 */
   vision_warnings?: string[];
+  // ---- Patch v4.76：逐格检视器所需字段（缺图时 width/height 为 null）----
+  /** 原图像素宽（用于按真实长宽比渲染，不再裁切）。 */
+  width?: number | null;
+  /** 原图像素高。 */
+  height?: number | null;
+  /** 条漫超长格子标记。 */
+  is_tall_panel?: boolean;
+  /** 该格是否已有 Stage 3 识图结果。 */
+  has_vision?: boolean;
+  /** 过渡空页（纯白/版权页等），下游会跳过。 */
+  is_transition_blank?: boolean;
+  /** 纯字卡（只有文字框，没有人物动作）。 */
+  is_pure_text_card?: boolean;
+  /** 非剧情页类型，据此解释「这格为什么被跳过」。 */
+  non_story_type?: 'none' | 'transition_blank' | 'copyright_notice' | 'promo_banner' | 'sfx_only';
+  /** 拟声词/音效（已本地化为中文）。 */
+  sfx_list?: string[];
+  /** 时空类型（回忆/闪回/梦境）。 */
+  timeline_type?: 'present' | 'flashback' | 'dream' | 'unknown';
+  /** 该格在原始切图中的纵向切片区间。 */
+  source_slice_range?: number[];
+  /** 人工是否已逐格核对过这一格（Patch v4.76）。 */
+  reviewed?: boolean;
+}
+
+/** PATCH /episodes/{id}/panels/{panel_id}/review 的响应体（Patch v4.76）。 */
+export interface PanelReviewResponse {
+  panel_id: string;
+  reviewed: boolean;
+  /** 本话当前已核对的格数。 */
+  reviewed_count: number;
 }
 
 /** PATCH /episodes/{id}/panels/{panel_id} 的请求体（Patch v4.58）。 */

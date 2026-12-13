@@ -1159,6 +1159,17 @@ const EpisodeStudioViewImpl: React.FC<EpisodeStudioViewProps> = (props) => {
                   knownCharacters={s.roleNames}
                   onUpdatePanelVision={s.onUpdatePanelVision}
                   onReplaceVisionSpeaker={s.onReplaceVisionSpeaker}
+                  // Patch v4.76：逐格检视器用「名字 + 性别 + 外貌锚点」帮人工判断
+                  // 画面里的人与说话人是否对得上（认错人是识图最大的一类错误）。
+                  characterProfiles={s.seriesTts?.characters?.map((c) => ({
+                    name: c.name,
+                    aliases: c.aliases ?? [],
+                    visual_traits: c.traits ?? '',
+                    current_status: '',
+                    first_seen_ep: 0,
+                    last_seen_ep: 0,
+                    gender: c.gender,
+                  }))}
                 />
               </div>
             )}

@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 
 from typing import Any
 
-from core import panel_edit
+from core import panel_edit, review_marks
 from core.io_utils import write_json_atomic
 from core.manifest import ManifestManager
 from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
@@ -22,6 +22,7 @@ from web.server import (  # noqa: F401  门面：复用 server.py 的模块级�
     PANEL_SUFFIXES,
     PanelCropRequest,
     PanelFlagRequest,
+    PanelReviewRequest,
     PanelSplitRequest,
     Path,
     Query,
@@ -244,6 +245,34 @@ async def get_episode_panel_file(
     )
 
 
+@router.patch("/api/episodes/{episode_id}/panels/{panel_id}/review")
+async def set_panel_review(
+    request: Request,
+    episode_id: str,
+    panel_id: str,
+    payload: PanelReviewRequest,
+) -> dict[str, Any]:
+    """标记 / 取消「这一格已经人工逐格核对过」（Patch v4.76）。
+
+    只写话次根目录的 ``panel_review_marks.json``，**不碰** ``vision.json``：
+
+    * 核对进度是人的工作痕迹，不该和识图结果混在一起，也不该被一次
+      ``reset_from_stage("s3_vision")`` 顺手清掉；
+    * 重跑识图后如果确实要重新核对，用户逐格取消勾选即可。
+
+    合法性与"有没有识图"无关——Stage 2 刚切完图也可以先标，方便边切边筛废格。
+    """
+    view = request.app.state.view
+    located = view.find_episode(episode_id)
+    if located is None:
+        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
+    series_id, episode_no = located
+    result = review_marks.set_panel_reviewed(
+        view.episode_dir(series_id, episode_no), panel_id, bool(payload.reviewed)
+    )
+    return result
+
+
 @router.patch("/api/episodes/{episode_id}/panels/{panel_id}")
 async def flag_panel(
     request: Request,
@@ -293,6 +322,9 @@ async def flag_panel(
                             ),
                             "text": text,
                             "emotion": item.emotion,
+                            # Patch v4.76：原文原样带回——人工只改译文时绝不能
+                            # 顺手把校对用的原文抹掉。原文不做繁简转换。
+                            "original_text": (item.original_text or "").strip(),
                         }
                     )
                 panel["dialogues"] = new_dialogues

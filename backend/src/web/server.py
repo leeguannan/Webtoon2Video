@@ -131,6 +131,7 @@ from core.sfx_normalizer import (
     probe_sfx_health,
 )
 from core.io_utils import write_json_atomic
+from core.review_marks import reviewed_panel_ids
 from core.schemas import (
     ArcSummary,
     CharacterProfile,
@@ -188,6 +189,7 @@ from web.schemas import (
     PanelCropRequest as PanelCropRequest,
     PanelDialoguePatch as PanelDialoguePatch,
     PanelFlagRequest as PanelFlagRequest,
+    PanelReviewRequest as PanelReviewRequest,
     PanelSplitRequest as PanelSplitRequest,
     PronunciationRulesRequest as PronunciationRulesRequest,
     PublishCopyUpdateRequest as PublishCopyUpdateRequest,
@@ -2428,23 +2430,62 @@ def _storyboard_payload(
     series_id: str,
     episode_no: int,
 ) -> dict[str, Any]:
-    """组装镜头编排响应：storyboard 本体 + 每格缩略图/摘要/对白索引。"""
-    panels_index: dict[str, dict[str, Any]] = {}
-    file_by_id = {
-        # Patch v4.70：panels() 的 image_url 现在带 ``?v=`` 缓存击穿参数，
-        # 取文件名前必须先剥掉 query，否则会拼出 ``p_001.png?v=...`` 这种假文件名。
-        item["panel_id"]: Path(str(item["image_url"]).split("?", 1)[0]).name
-        for item in view.panels(series_id, episode_no)
+    """组装镜头编排响应：storyboard 本体 + 每格缩略图/摘要/对白索引。
+
+    Patch v4.76：逐格检视弹窗要在大图旁边显示尺寸、音效、时空标签、非剧情
+    类型与核对状态，这些数据 ``_panels_bundle`` 一次就能全给出来，因此这里
+    不再分别调用 ``panels()`` 与 ``_vision_panels()``（旧实现会把
+    ``vision.json`` 解析两遍）。
+
+    仍然以 Stage 3 的面板列表为主轴：编制上引用了某格但图片已被删掉时，
+    前端还能看到它的摘要与对白（只是没有缩略图），不至于整格凭空消失。
+    """
+    panel_items, vision_panels = view._panels_bundle(series_id, episode_no)
+    item_by_id: dict[str, dict[str, Any]] = {
+        str(item["panel_id"]): item for item in panel_items
     }
-    for panel in view._vision_panels(view.episode_dir(series_id, episode_no)):
-        filename = file_by_id.get(panel.panel_id, f"{panel.panel_id}.png")
+    reviewed = reviewed_panel_ids(view.episode_dir(series_id, episode_no))
+    panels_index: dict[str, dict[str, Any]] = {}
+    for panel in vision_panels:
+        item = item_by_id.get(panel.panel_id)
+        if item is not None:
+            # ``panels()`` 的 image_url 指向 /workspace 静态目录，带 ?v= 缓存击穿参数，
+            # 但静态目录不认 ?w=（缩略图不会生效）。这里改回 /api 的缩略图端点，
+            # 同时把 ?v= 原样带过去，裁剪/拆分/还原后浏览器缓存照样失效。
+            raw_url = str(item.get("image_url") or "")
+            base, _, query = raw_url.partition("?")
+            filename = Path(base).name
+            version = ""
+            for pair in query.split("&"):
+                if pair.startswith("v=") and len(pair) > 2:
+                    version = pair[2:]
+            image_url = f"/api/episodes/{episode_id}/panels/{filename}"
+            if version:
+                image_url = f"{image_url}?v={version}"
+        else:
+            filename = f"{panel.panel_id}.png"
+            image_url = f"/api/episodes/{episode_id}/panels/{filename}"
         panels_index[panel.panel_id] = {
             "panel_id": panel.panel_id,
-            "image_url": f"/api/episodes/{episode_id}/panels/{filename}",
+            "image_url": image_url,
             "scene_summary": panel.scene_summary,
             "dialogues": [item.model_dump() for item in panel.dialogues],
             # Patch v4.58：识图存疑告警随分幕编排一起下发，前端逐格标黄。
             "vision_warnings": list(getattr(panel, "vision_warnings", ()) or ()),
+            # Patch v4.76：逐格检视所需字段（缺图时回落为 None / 默认值）。
+            "width": int(item["width"]) if item else None,
+            "height": int(item["height"]) if item else None,
+            "is_tall_panel": bool(item.get("is_tall_panel")) if item else False,
+            "has_vision": True,
+            "is_transition_blank": bool(panel.is_transition_blank),
+            "is_pure_text_card": bool(getattr(panel, "is_pure_text_card", False)),
+            "non_story_type": str(getattr(panel, "non_story_type", "none") or "none"),
+            "sfx_list": list(panel.sfx_list),
+            "timeline_type": str(getattr(panel, "timeline_type", "present") or "present"),
+            "source_slice_range": (
+                list(item.get("source_slice_range") or []) if item else []
+            ),
+            "reviewed": panel.panel_id in reviewed,
         }
     payload = storyboard.model_dump()
     payload["panels_index"] = panels_index

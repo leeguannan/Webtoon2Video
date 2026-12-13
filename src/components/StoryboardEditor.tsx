@@ -6,8 +6,10 @@ import {
   ArrowRight,
   ArrowUp,
   CheckCircle2,
+  Check,
   ChevronDown,
   ChevronRight,
+  Expand,
   Film,
   FileText,
   Loader2,
@@ -23,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  CharacterProfile,
   DialogueBubble,
   EpisodeItem,
   EpisodeStoryboard,
@@ -33,6 +36,11 @@ import type {
   StoryboardPanelInfo,
   StoryboardScene,
 } from '../types/studio';
+import { setPanelReviewed } from '../api/studioApi';
+import {
+  PanelInspectorModal,
+  type InspectorSceneInfo,
+} from './PanelInspectorModal';
 
 /**
  * Patch v4.25：缩略图 URL 助手。
@@ -48,6 +56,38 @@ function panelThumbUrl(url: string, width: number): string {
 
 /** Patch v4.58：说话人后缀（独白 / 回忆）——批量纠偏时按主名汇总候选。 */
 const SPEAKER_SUFFIX_RE = /\s*[（(](内心独白|回忆)[）)]\s*$/;
+
+/**
+ * Patch v4.76：卡片网格的逐格筛选项。
+ *
+ * 一话常有 150~300 格，逐格核对时真正需要细看的往往只有一部分：
+ * 没核过的、识图存疑的、有对白的。这里只影响**卡片显示**，
+ * 不影响弹窗的翻页顺序（弹窗永远按整话自然序走，与用户要求一致）。
+ */
+export type PanelFilter = 'all' | 'unreviewed' | 'warned' | 'dialogue';
+
+/** 某一格是否命中当前筛选。 */
+function matchesPanelFilter(
+  filter: PanelFilter,
+  info?: StoryboardPanelInfo
+): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'unreviewed') return !info?.reviewed;
+  if (filter === 'warned') return (info?.vision_warnings?.length ?? 0) > 0;
+  return (info?.dialogues?.length ?? 0) > 0;
+}
+
+/**
+ * Patch v4.76：按原图真实长宽比算缩略图显示高度。
+ *
+ * 旧实现固定 `h-56 + object-cover`，条漫的超长格子会被上下裁掉一大截——
+ * 恰恰是核对画面时最不能丢的部分。这里按宽度等比算高度并夹在
+ * 96~360px 之间：长格看得见全貌，短格也不会塌成一条线。
+ */
+function thumbHeight(width?: number | null, height?: number | null): number {
+  if (!width || !height || width <= 0 || height <= 0) return 224;
+  return Math.round(Math.min(360, Math.max(96, (176 * height) / width)));
+}
 
 /** 去掉「(内心独白)」这类后缀，取说话人主名。 */
 function baseSpeakerName(speaker: string): string {
@@ -108,6 +148,13 @@ interface StoryboardEditorProps {
    * Patch v4.58：纠偏落盘后把受影响面板快照同步回父级 EpisodeItem.panels。
    */
   onVisionPanelsPatched?: (updatedPanels: PanelVisionUpdateResponse[]) => void;
+  /**
+   * Patch v4.76：作品角色档案（含外貌锚点）。
+   *
+   * 逐格检视器用它把 `speaker_guess` 展开成「这个人是谁」（性别 + 外貌），
+   * 便于判断画面里的人与说话人是否对得上——认错人是识图最大的一类错误。
+   */
+  characterProfiles?: CharacterProfile[];
 }
 
 type BusyKind = '' | 'loading' | 'saving' | 'reset' | 'phase1' | 'full';
@@ -408,6 +455,11 @@ interface SceneCardProps {
     replaceInSummary: boolean
   ) => Promise<ReplaceVisionSpeakerResponse | null>;
   onVisionPanelsPatched?: (updatedPanels: PanelVisionUpdateResponse[]) => void;
+  // ---- Patch v4.76：逐格检视 ----
+  /** 打开逐格检视器（传入被点的分镜 ID）。 */
+  onOpenInspector: (panelId: string) => void;
+  /** 卡片网格的逐格筛选。 */
+  panelFilter: PanelFilter;
 }
 
 const SceneCard = React.memo(function SceneCard({
@@ -437,6 +489,8 @@ const SceneCard = React.memo(function SceneCard({
   onUpdatePanelVision,
   onReplaceVisionSpeaker,
   onVisionPanelsPatched,
+  onOpenInspector,
+  panelFilter,
 }: SceneCardProps) {
   // Patch v4.58：单格内联纠偏 + 本幕批量纠偏。
   // 一次只展开一格，避免 200~300 格的话次把页面撑爆。
@@ -455,6 +509,28 @@ const SceneCard = React.memo(function SceneCard({
   const sceneSpeakerNames = useMemo(
     () => collectSceneSpeakerNames(scene, panelIndex),
     [scene, panelIndex]
+  );
+
+  /** Patch v4.76：本幕已核对的格数（按幕内格子计，含同一格的重复引用）。 */
+  const reviewedCount = useMemo(
+    () => scene.panel_ids.filter((id) => panelIndex[id]?.reviewed).length,
+    [scene.panel_ids, panelIndex]
+  );
+
+  /**
+   * Patch v4.76：当前筛选下本幕可见的格子。
+   *
+   * 先带真实 `localIdx` 展开再过滤——这样「移除 / 上移 / 拆新幕」拿到的仍是
+   * 幕内真实下标，不会有"筛掉两格之后点移除删错了格"的问题。
+   */
+  const visiblePanels = useMemo(
+    () =>
+      scene.panel_ids
+        .map((panelId, localIdx) => ({ panelId, localIdx }))
+        .filter(({ panelId }) =>
+          matchesPanelFilter(panelFilter, panelIndex[panelId])
+        ),
+    [scene.panel_ids, panelIndex, panelFilter]
   );
 
   const startEdit = (panelId: string) => {
@@ -517,6 +593,26 @@ const SceneCard = React.memo(function SceneCard({
         <span className="inline-flex items-center justify-center min-w-[3.5rem] px-2 py-1 rounded-md bg-slate-900 text-white text-xs font-semibold">
           第 {scene.scene_index} 幕
         </span>
+        {/* Patch v4.76：本幕核对进度——逐格核对时最需要的"我还剩几格"。 */}
+        <button
+          type="button"
+          onClick={() => {
+            // 点进度条直接进入本幕第一格未核对的分镜，省去手动找位置。
+            const target =
+              scene.panel_ids.find((id) => !panelIndex[id]?.reviewed) ??
+              scene.panel_ids[0];
+            if (target) onOpenInspector(target);
+          }}
+          className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border cursor-pointer ${
+            reviewedCount === scene.panel_ids.length
+              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+          }`}
+          title="点击进入本幕第一格未核对的分镜"
+        >
+          <Check className="w-3 h-3" />
+          已核 {reviewedCount}/{scene.panel_ids.length}
+        </button>
         <input
           value={scene.title}
           onChange={(e) => patchScene(scene.scene_id, { title: e.target.value })}
@@ -683,13 +779,23 @@ const SceneCard = React.memo(function SceneCard({
         </p>
       )}
 
-      {/* 缩略图网格 */}
+      {/* 缩略图网格
+          Patch v4.76：改 `object-cover` 为按真实长宽比 `object-contain`——条漫的
+          超长格子以前会被上下裁掉，恰恰是核对画面时最不能丢的部分。
+          图片本身现在也是「逐格检视器」的入口。 */}
       <div className="p-4 flex gap-3 overflow-x-auto">
-        {scene.panel_ids.map((panelId, localIdx) => {
+        {visiblePanels.length === 0 && (
+          <p className="px-1 py-6 text-xs text-slate-400">
+            本幕 {scene.panel_ids.length} 格都不符合当前筛选
+          </p>
+        )}
+        {visiblePanels.map(({ panelId, localIdx }) => {
           const info = panelIndex[panelId];
           const isLastPanel = scene.panel_ids.length <= 1;
           const isEditing = editingPanelId === panelId;
           const warnings = info?.vision_warnings ?? [];
+          const reviewed = Boolean(info?.reviewed);
+          const imageHeight = thumbHeight(info?.width, info?.height);
           return (
             // 同一分镜可以在本幕出现多次（多句解说复用同一画面），
             // 所以 key 必须带索引，否则 React 会报重复 key。
@@ -698,16 +804,39 @@ const SceneCard = React.memo(function SceneCard({
               className={`shrink-0 space-y-1.5 ${isEditing ? 'w-[22rem]' : 'w-44'}`}
             >
               <div className="relative group">
-                <img
-                  src={panelThumbUrl(info?.image_url ?? '', 360)}
-                  alt={panelId}
-                  referrerPolicy="no-referrer"
-                  loading="lazy"
-                  decoding="async"
-                  className="w-44 h-56 object-cover rounded-lg border border-slate-200 bg-slate-100"
-                />
-                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[10px] font-mono-tabular">
+                <button
+                  type="button"
+                  onClick={() => onOpenInspector(panelId)}
+                  title="点击逐格检视：大图 + 画面描述 + 角色 + 对白原文"
+                  className="block w-44 cursor-zoom-in rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                >
+                  <img
+                    src={panelThumbUrl(info?.image_url ?? '', 360)}
+                    alt={panelId}
+                    referrerPolicy="no-referrer"
+                    loading="lazy"
+                    decoding="async"
+                    style={{ height: imageHeight }}
+                    className="w-44 object-contain rounded-lg border border-slate-200 bg-slate-100"
+                  />
+                </button>
+                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[10px] font-mono-tabular pointer-events-none">
                   {panelId}
+                </span>
+                {/* Patch v4.76：已核对角标——放顶部居中，避开左上序号、
+                    右上「移除」与左下的识图存疑角标。 */}
+                {reviewed && (
+                  <span className="absolute top-1.5 left-1/2 -translate-x-1/2 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600/95 text-white text-[10px] font-medium shadow-xs pointer-events-none">
+                    <Check className="w-3 h-3" />
+                    已核对
+                  </span>
+                )}
+                {/* 悬浮提示：把"可点击"讲清楚，否则用户不会想到点图 */}
+                <span className="pointer-events-none absolute inset-0 flex items-end justify-center pb-9 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[10px]">
+                    <Expand className="w-3 h-3" />
+                    检视
+                  </span>
                 </span>
                 {/* Patch v4.58：识图存疑告警角标（性别/外貌冲突、未出场说话人）。
                     Patch v4.58 修复：原位置 top-1.5 right-1.5 与「移除」按钮重叠，
@@ -1135,6 +1264,7 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
   onUpdatePanelVision,
   onReplaceVisionSpeaker,
   onVisionPanelsPatched,
+  characterProfiles,
 }) => {
   const [data, setData] = useState<EpisodeStoryboard | null>(null);
   const [scenes, setScenes] = useState<StoryboardScene[]>([]);
@@ -1160,6 +1290,16 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
    * 旧话次的纠偏结果会残留到新话次（跨话次串数据）。
    */
   const [visionPatches, setVisionPatches] = useState<Record<string, StoryboardPanelInfo>>({});
+
+  // ---- Patch v4.76：逐格检视 ----
+  /** 弹窗是否打开。 */
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  /** 当前正在检视的分镜 ID（弹窗的下标由它派生，避免两份状态不同步）。 */
+  const [inspectorPanelId, setInspectorPanelId] = useState('');
+  /** 核对进度的本地覆盖（后端已落盘，这里只为「点完即见」，不重复拉整份 storyboard）。 */
+  const [reviewedOverrides, setReviewedOverrides] = useState<Record<string, boolean>>({});
+  /** 卡片网格的逐格筛选。 */
+  const [panelFilter, setPanelFilter] = useState<PanelFilter>('all');
 
   const request = useCallback(
     async (suffix: string, init?: RequestInit): Promise<EpisodeStoryboard | StoryboardGenerateResponse> => {
@@ -1192,6 +1332,10 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
       // Patch v4.58 修复：拿到新的 storyboard 时清掉上一份本地纠偏覆盖，
       // 否则旧话次/旧数据的纠偏结果会残留（跨话次串数据）。
       setVisionPatches({});
+      // Patch v4.76：核对进度覆盖同理，必须随话次一起清掉。
+      setReviewedOverrides({});
+      setInspectorOpen(false);
+      setInspectorPanelId('');
       onScenesLoaded?.(payload.scenes.length);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1204,6 +1348,10 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
     // Patch v4.58 修复：切换话次时先清空本地纠偏覆盖，避免上一话次的
     // 纠偏结果串到新话次（load() 成功时也会清一次，覆盖加载失败的场景）。
     setVisionPatches({});
+    // Patch v4.76：核对进度与检视器状态同样按话次隔离。
+    setReviewedOverrides({});
+    setInspectorOpen(false);
+    setInspectorPanelId('');
     void load();
     // 切换话次时重新拉取；onScenesLoaded 引用稳定即可。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1286,21 +1434,105 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
   /** 面板索引（幕卡片要共享同一份引用，否则 memo 会失效）。 */
   const panelIndex = useMemo(() => {
     const base = data?.panels_index ?? {};
-    if (Object.keys(visionPatches).length === 0) return base;
-    const merged: Record<string, StoryboardPanelInfo> = { ...base, ...visionPatches };
+    const hasPatches = Object.keys(visionPatches).length > 0;
+    const hasReviewed = Object.keys(reviewedOverrides).length > 0;
+    if (!hasPatches && !hasReviewed) return base;
+    const merged: Record<string, StoryboardPanelInfo> = { ...base };
     // Patch v4.58 修复：覆盖项若没有缩略图地址，绝不能用空串盖掉原图的。
     Object.keys(visionPatches).forEach((panelId) => {
-      const original = base[panelId]?.image_url;
-      const patched = merged[panelId];
-      if (original && !patched?.image_url) {
-        merged[panelId] = { ...patched, image_url: original };
-      }
+      const original = base[panelId];
+      const patched = visionPatches[panelId];
+      merged[panelId] = {
+        ...patched,
+        image_url: patched.image_url || original?.image_url || '',
+        // Patch v4.76：纠偏响应不带核对状态，沿用原值否则一改摘要角标就消失。
+        reviewed: reviewedOverrides[panelId] ?? original?.reviewed,
+      };
+    });
+    // Patch v4.76：核对状态覆盖（不改其它字段）。
+    Object.keys(reviewedOverrides).forEach((panelId) => {
+      const current = merged[panelId];
+      if (!current) return;
+      merged[panelId] = { ...current, reviewed: reviewedOverrides[panelId] };
     });
     return merged;
-  }, [data, visionPatches]);
+  }, [data, visionPatches, reviewedOverrides]);
 
   /** 逐幕的顺序/重复引用提示（镜像后端校验，只提示不阻断保存）。 */
   const sceneIssues = useMemo(() => findSceneOrderIssues(scenes), [scenes]);
+
+  /**
+   * Patch v4.76：整话自然序的分镜清单——逐格检视器的翻页主轴。
+   *
+   * 与 `allPanelIds`（按 ID 排序）不同，这里按**编排顺序**（幕序 → 幕内顺序）
+   * 排，因为用户核对时要顺着剧情走。同一格在一幕里被复用多次只保留首次出现，
+   * 否则翻页会在同一格上停两次；编排里还没归幕的格子追加在末尾，
+   * 保证每一格都能被检视到。
+   */
+  const inspectorPanelIds = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    scenes.forEach((scene) => {
+      scene.panel_ids.forEach((panelId) => {
+        if (seen.has(panelId)) return;
+        seen.add(panelId);
+        ordered.push(panelId);
+      });
+    });
+    allPanelIds.forEach((panelId) => {
+      if (seen.has(panelId)) return;
+      seen.add(panelId);
+      ordered.push(panelId);
+    });
+    return ordered;
+  }, [scenes, allPanelIds]);
+
+  /** `panel_id` → 所属幕（检视器显示「第 k 幕 · 本幕第 i/n 格」并画胶片条）。 */
+  const sceneOfPanel = useMemo(() => {
+    const map: Record<string, InspectorSceneInfo> = {};
+    scenes.forEach((scene) => {
+      scene.panel_ids.forEach((panelId) => {
+        // 跨幕重复引用后端本来就不允许；万一有，以首次出现的幕为准。
+        if (map[panelId]) return;
+        map[panelId] = {
+          sceneIndex: scene.scene_index,
+          title: scene.title,
+          panelIds: scene.panel_ids,
+        };
+      });
+    });
+    return map;
+  }, [scenes]);
+
+  const inspectedIndex = Math.max(0, inspectorPanelIds.indexOf(inspectorPanelId));
+  const reviewedTotal = useMemo(
+    () => inspectorPanelIds.filter((id) => panelIndex[id]?.reviewed).length,
+    [inspectorPanelIds, panelIndex]
+  );
+
+  /** 打开逐格检视器。 */
+  const openInspector = useCallback((panelId: string) => {
+    if (!panelId) return;
+    setInspectorPanelId(panelId);
+    setInspectorOpen(true);
+  }, []);
+
+  /**
+   * Patch v4.76：标记 / 取消单格核对。
+   *
+   * 落盘在后端（`panel_review_marks.json`），本地只做覆盖以免整份 storyboard
+   * 重拉。失败时把错误抛给检视器显示，绝不静默吞掉——用户以为核过了其实没存
+   * 是最糟的情况。
+   */
+  const handleToggleReviewed = useCallback(
+    async (panelId: string, reviewed: boolean) => {
+      const res = await setPanelReviewed(episode.episode_id, panelId, reviewed);
+      setReviewedOverrides((prev) => ({ ...prev, [res.panel_id]: res.reviewed }));
+    },
+    [episode.episode_id]
+  );
+
+  /** 检视器里的「钉入本幕原话」——定位到该格所属的幕（见下方 toggleQuote 之后）。 */
 
   const patchScene = useCallback((sceneId: string, patch: Partial<StoryboardScene>) => {
     setScenes((prev) => prev.map((scene) => (scene.scene_id === sceneId ? { ...scene, ...patch } : scene)));
@@ -1386,6 +1618,25 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
     );
     setQuoteDraft((prev) => ({ ...prev, [sceneId]: '' }));
   }, [quoteDraft]);
+
+  /** Patch v4.76：检视器里的「钉入本幕原话」——定位到该格所属的幕。 */
+  const toggleQuoteForPanel = useCallback(
+    (panelId: string, quote: string) => {
+      const target = scenes.find((scene) => scene.panel_ids.includes(panelId));
+      if (!target) return;
+      toggleQuote(target.scene_id, quote);
+    },
+    [scenes, toggleQuote]
+  );
+
+  const isQuoteLockedForPanel = useCallback(
+    (panelId: string, quote: string) => {
+      const target = scenes.find((scene) => scene.panel_ids.includes(panelId));
+      const text = quote.trim();
+      return Boolean(target?.locked_quotes.includes(text));
+    },
+    [scenes]
+  );
 
   const handleSave = useCallback(async () => {
     setBusy('saving');
@@ -1609,6 +1860,55 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
         </div>
       )}
 
+      {/* Patch v4.76：逐格核对工具条。
+          外语原版漫画必须一格一格核对译文，所以这里给的是"工作队列"入口：
+          从第一个没核过的格子开始，配筛选与进度，核过的格子随时可点回来复查。 */}
+      <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-white border border-slate-200 rounded-xl">
+        <button
+          type="button"
+          onClick={() => {
+            const next =
+              inspectorPanelIds.find((id) => !panelIndex[id]?.reviewed) ??
+              inspectorPanelIds[0];
+            if (next) openInspector(next);
+          }}
+          disabled={inspectorPanelIds.length === 0}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+          title="打开逐格检视器，从第一个未核对的分镜开始"
+        >
+          <Expand className="w-3.5 h-3.5" />
+          逐格核对
+        </button>
+        <span className="font-mono-tabular text-[11px] text-slate-600">
+          已核 {reviewedTotal}/{inspectorPanelIds.length}
+          {reviewedTotal === inspectorPanelIds.length && inspectorPanelIds.length > 0
+            ? ' · 全部核完'
+            : ''}
+        </span>
+        <span className="flex-1" />
+        {(
+          [
+            ['all', '全部'],
+            ['unreviewed', '只看未核对'],
+            ['warned', '只看识图存疑'],
+            ['dialogue', '只看有对白'],
+          ] as [PanelFilter, string][]
+        ).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            onClick={() => setPanelFilter(value)}
+            className={`px-2 py-1 rounded-md text-[11px] border cursor-pointer ${
+              panelFilter === value
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
       {/* 场景卡片流 */}
       <div className="space-y-4">
         {scenes.map((scene, sceneIdx) => (
@@ -1655,9 +1955,29 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
                 : undefined
             }
             onVisionPanelsPatched={applyVisionPatches}
+            onOpenInspector={openInspector}
+            panelFilter={panelFilter}
           />
         ))}
       </div>
+
+      {/* Patch v4.76：逐格检视器（大图 + 描述 + 角色 + 对白原文） */}
+      <PanelInspectorModal
+        open={inspectorOpen && inspectorPanelIds.length > 0}
+        onClose={() => setInspectorOpen(false)}
+        panelIds={inspectorPanelIds}
+        index={inspectedIndex}
+        onSelectIndex={(next) => {
+          const target = inspectorPanelIds[next];
+          if (target) setInspectorPanelId(target);
+        }}
+        panelIndex={panelIndex}
+        sceneOfPanel={sceneOfPanel}
+        characterProfiles={characterProfiles}
+        onToggleReviewed={handleToggleReviewed}
+        isQuoteLocked={isQuoteLockedForPanel}
+        onToggleQuote={toggleQuoteForPanel}
+      />
     </div>
   );
 };

@@ -620,12 +620,24 @@ class WorkspaceView:
 
     # ---- 面板 ----
     def panels(self, series_id: str, episode_no: int) -> list[dict[str, Any]]:
+        return self._panels_bundle(series_id, episode_no)[0]
+
+    def _panels_bundle(
+        self, series_id: str, episode_no: int
+    ) -> tuple[list[dict[str, Any]], list[Any]]:
+        """一次扫描同时产出「面板摘要列表」与「Stage 3 面板对象列表」。
+
+        Patch v4.76：镜头编排响应既要 ``panels()`` 的尺寸/音效/时空等字段，
+        又要 ``_vision_panels()`` 的完整对象。旧实现分别调两次，
+        ``03_vision/vision.json`` 被 JSON 解析两次——一次编排页加载就多花
+        几十毫秒。这里合并成一次，``panels()`` 保持原签名不变。
+        """
         episode_dir = self.episode_dir(series_id, episode_no)
         panels_dir = episode_dir / "02_panels"
         metas = s6_timeline.scan_panels(panels_dir)
-        if not metas:
-            return []
         vision_panels = self._vision_panels(episode_dir)
+        if not metas:
+            return [], vision_panels
         used: set[int] = set()
         result: list[dict[str, Any]] = []
         for index, meta in enumerate(metas):
@@ -661,6 +673,18 @@ class WorkspaceView:
                     ),
                     "sfx_list": list(vision.sfx_list) if vision else [],
                     "focus_region": focus,
+                    # Patch v4.76：非剧情页类型与纯字卡标记——逐格检视器要据此
+                    # 提示「这一格为什么会被跳过」（版权页/过渡空页/纯字卡）。
+                    "non_story_type": (
+                        str(getattr(vision, "non_story_type", "none") or "none")
+                        if vision
+                        else "none"
+                    ),
+                    "is_pure_text_card": (
+                        bool(getattr(vision, "is_pure_text_card", False))
+                        if vision
+                        else False
+                    ),
                     # Patch v4.58：时空类型 + Stage 3 后置核查告警下发给前端。
                     "timeline_type": (
                         str(getattr(vision, "timeline_type", "present") or "present")
@@ -672,7 +696,7 @@ class WorkspaceView:
                     ),
                 }
             )
-        return result
+        return result, vision_panels
 
     def _vision_panels(self, episode_dir: Path) -> list[Any]:
         path = episode_dir / "03_vision" / "vision.json"
