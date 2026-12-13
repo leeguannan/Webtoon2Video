@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 
-from core.config import CoverTextSpec
+from core.config import CoverTextSpec, CoverTitleSpec
 from typing import Any
 from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
     ALL_BRANDING_SLOTS,
@@ -38,6 +38,7 @@ from web.server import (  # noqa: F401  门面：复用 server.py 的模块级�
     load_series_config,
     recommended_voice_for_tts_model,
     render_cover_image,
+    render_publish_cover_image,
     resolve_voice_for_tts_model,
     save_branding_image,
     suggest_style_profile_from_url_or_genre,
@@ -241,6 +242,34 @@ async def put_series_branding(
             raise HTTPException(
                 status_code=400, detail=f"横屏封页文字参数不合法：{exc.errors()}"
             ) from exc
+    # Patch v4.74：发布成品封面「标题」排版（竖屏 / 横屏各自独立）。
+    # 用 ``model_fields_set`` 判定「显式传入」，因此 ``{"x_ratio": null}`` 这种
+    # 恢复自动跟随时不会被 ``exclude_none`` 吞掉。``cover_text`` 的坐标同样
+    # 作用于片头封页——两处共用一套「第X话」位置。
+    for field_name, label in (
+        ("cover_title", "发布封面标题排版"),
+        ("cover_landscape_title", "横屏发布封面标题排版"),
+    ):
+        if field_name not in payload.model_fields_set:
+            continue
+        title_patch = getattr(payload, field_name)
+        if title_patch is None:
+            continue
+        base_title = getattr(branding, field_name)
+        try:
+            # model_copy 不做校验，显式 validate 才能挡住脏值（如 y_ratio="很高"）。
+            setattr(
+                branding,
+                field_name,
+                CoverTitleSpec.model_validate(
+                    {**base_title.model_dump(), **title_patch}
+                ),
+            )
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"{label}参数不合法：{exc.errors()}"
+            ) from exc
+        updates.pop(field_name, None)
     try:
         branding = branding.model_copy(update=updates)
     except ValidationError as exc:
@@ -346,24 +375,58 @@ async def preview_series_cover(
     cover_text = base_text
     if payload.cover_text is not None:
         try:
-            cover_text = cover_text.model_copy(update=payload.cover_text)
+            # Patch v4.74：显式 validate，脏值（如 font_size="很大"）直接 400，
+            # 而不是带着非法值进 Pillow 变成 500。
+            cover_text = CoverTextSpec.model_validate(
+                {**base_text.model_dump(), **payload.cover_text}
+            )
         except ValidationError as exc:
             raise HTTPException(
                 status_code=400, detail=f"封页文字参数不合法：{exc.errors()}"
             ) from exc
 
+    # Patch v4.74：发布封面预览的标题排版（只在 mode="publish" 时用）。
+    base_title = branding.cover_landscape_title if is_landscape else branding.cover_title
+    title_spec = base_title
+    if payload.cover_title is not None:
+        try:
+            title_spec = CoverTitleSpec.model_validate(
+                {**base_title.model_dump(), **payload.cover_title}
+            )
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"标题排版参数不合法：{exc.errors()}"
+            ) from exc
+
     with tempfile.NamedTemporaryFile(prefix="cover_preview_", suffix=".png", delete=False) as handle:
         tmp_path = Path(handle.name)
     try:
-        render_cover_image(
-            cover_path,
-            tmp_path,
-            episode_no=int(payload.episode_no or 1),
-            cover_text=cover_text,
-            override_text=payload.cover_text_override,
-            width=target_width,
-            height=target_height,
-        )
+        if payload.mode == "publish":
+            # 发布成品封面固定标准画幅，不跟随草稿档 / 全局视频配置。
+            target_width, target_height = (1920, 1080) if is_landscape else (1080, 1920)
+            render_publish_cover_image(
+                cover_path,
+                tmp_path,
+                episode_no=int(payload.episode_no or 1),
+                cover_text=cover_text,
+                confirmed_title=(
+                    (payload.publish_title or "").strip()
+                    or "示例标题：她把藏了十年的秘密说出口"
+                ),
+                target_width=target_width,
+                target_height=target_height,
+                title_spec=title_spec,
+            )
+        else:
+            render_cover_image(
+                cover_path,
+                tmp_path,
+                episode_no=int(payload.episode_no or 1),
+                cover_text=cover_text,
+                override_text=payload.cover_text_override,
+                width=target_width,
+                height=target_height,
+            )
         return Response(content=tmp_path.read_bytes(), media_type="image/png")
     finally:
         tmp_path.unlink(missing_ok=True)

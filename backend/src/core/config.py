@@ -370,6 +370,37 @@ class CoverTextSpec(_StrictModel):
     use_chinese_numeral: bool = True
 
 
+class CoverTitleSpec(_StrictModel):
+    """发布成品封面「标题」排版规格（Patch v4.74）。
+
+    与 :class:`CoverTextSpec`（第X话）**各自独立定位**，解决 v4.71 发布封面
+    把「话次 + 标题」写死在画面中心、压住底图自书名的问题。
+
+    坐标同样是相对画布的归一化比例；``x_ratio`` / ``y_ratio`` 为 ``None`` 时
+    **自动跟随话次文字**：X 与话次同锚点，Y 排在话次下方，下方放不下则翻到
+    上方——旧 ``series_config.yaml`` 不含本字段时也能得到不重叠的默认排版。
+    """
+
+    #: 是否在发布封面上写标题。
+    enabled: bool = True
+    #: 标题锚点 X（``None`` = 与话次文字同一 X）。
+    x_ratio: float | None = Field(default=None, ge=0.05, le=0.95)
+    #: 标题锚点 Y（``None`` = 自动排在话次下方 / 上方）。
+    y_ratio: float | None = Field(default=None, ge=0.05, le=0.95)
+    #: 字号（像素，按各自画幅标定）。
+    font_size: int = Field(default=64, ge=20, le=160)
+    #: 文字填充色（HEX，非法值由渲染层兜底为白色）。
+    color: str = "#FFFFFF"
+    #: 描边色（HEX，非法值由渲染层兜底为黑色）。
+    stroke_color: str = "#000000"
+    #: 描边宽度（0 = 不描边）。
+    stroke_width: int = Field(default=5, ge=0, le=16)
+    #: 字体名称，复用 ``core.subtitle_render`` 的字体解析与回退。
+    font_name: str = "Hiragino Sans GB"
+    #: 最多折几行（超出按比例缩字号，缩到下限仍超出则截断）。
+    max_lines: int = Field(default=3, ge=1, le=4)
+
+
 class SeriesBrandingConfig(_StrictModel):
     """作品级封页 / 双结尾图片包配置（Patch v4.5）。
 
@@ -411,6 +442,12 @@ class SeriesBrandingConfig(_StrictModel):
     #: Patch v4.71：横屏封页话次文字规格（1920×1080 标定，与竖屏各自独立保存）。
     cover_landscape_text: CoverTextSpec = Field(
         default_factory=lambda: CoverTextSpec(font_size=96, y_ratio=0.82)
+    )
+    #: Patch v4.74：发布成品封面「标题」排版（竖屏 1080×1920 标定）。
+    cover_title: CoverTitleSpec = Field(default_factory=CoverTitleSpec)
+    #: Patch v4.74：横屏发布成品封面标题排版（1920×1080 标定）。
+    cover_landscape_title: CoverTitleSpec = Field(
+        default_factory=lambda: CoverTitleSpec(font_size=58)
     )
 
 

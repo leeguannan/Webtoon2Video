@@ -300,6 +300,10 @@ class BrandingUpdateRequest(BaseModel):
     cover_text: dict[str, Any] | None = None
     #: Patch v4.71：横屏封页文字规格（与竖屏各自独立保存）。
     cover_landscape_text: dict[str, Any] | None = None
+    #: Patch v4.74：发布成品封面「标题」排版（竖屏）。
+    cover_title: dict[str, Any] | None = None
+    #: Patch v4.74：发布成品封面「标题」排版（横屏）。
+    cover_landscape_title: dict[str, Any] | None = None
     cover_duration_ms: int | None = None
     cover_fade_in_ms: int | None = None
     cover_fade_out_ms: int | None = None
@@ -324,12 +328,19 @@ class CoverPreviewRequest(BaseModel):
     ``landscape`` 读横屏三槽位 + ``cover_landscape_text``，``portrait`` 读旧竖屏
     槽位 + ``cover_text``。**缺省 ``None`` 时自动判定**：已上传横屏封面则走横屏，
     否则回退竖屏（历史调用零改动）。
+
+    Patch v4.74：``mode="publish"`` 时按「发布成品封面」渲染（话次 + 标题两段，
+    尺寸固定 1080×1920 / 1920×1080），``publish_title`` 为预览用标题，
+    ``cover_title`` 为当前编辑中的标题排版。
     """
 
     episode_no: int | None = None
     cover_text: dict[str, Any] | None = None
     cover_text_override: str | None = None
     orientation: Literal["portrait", "landscape"] | None = None
+    mode: Literal["video", "publish"] = "video"
+    publish_title: str | None = None
+    cover_title: dict[str, Any] | None = None
 
 
 class BgmUploadRequest(BaseModel):

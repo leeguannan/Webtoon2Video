@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type {
   CoverTextSpec,
+  CoverTitleSpec,
   SeriesBrandingResponse,
   SeriesDefaultOutroMode,
 } from '../types/studio';
@@ -146,6 +147,12 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
   const [dragging, setDragging] = useState(false);
   /** Patch v4.71：封页文字编辑的画幅（竖屏 9:16 / 横屏 16:9 各自一套规格）。 */
   const [textOrientation, setTextOrientation] = useState<TextOrientation>('portrait');
+  /** Patch v4.74：编辑「片头封页」还是「发布成品封面」的排版。 */
+  const [editorMode, setEditorMode] = useState<'video' | 'publish'>('video');
+  /** Patch v4.74：发布封面里当前选中的文字块（话次 / 标题）。 */
+  const [activeElement, setActiveElement] = useState<'label' | 'title'>('label');
+  /** Patch v4.74：发布封面预览用的示例标题（仅前端预览，不参与保存）。 */
+  const [previewPublishTitle, setPreviewPublishTitle] = useState('雨夜里的陌生来客');
   const previewBoxRef = useRef<HTMLDivElement | null>(null);
   const fileInputs = useRef<Record<SlotKey, HTMLInputElement | null>>({
     cover: null,
@@ -198,6 +205,20 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
       setData({ ...data, cover_landscape_text: { ...data.cover_landscape_text, ...patch } });
     } else {
       setData({ ...data, cover_text: { ...data.cover_text, ...patch } });
+    }
+    setDirty(true);
+  };
+
+  /** Patch v4.74：发布封面「标题」排版（竖屏 / 横屏各自一套）。 */
+  const patchCoverTitle = (patch: Partial<CoverTitleSpec>) => {
+    if (!data) return;
+    if (textOrientation === 'landscape') {
+      setData({
+        ...data,
+        cover_landscape_title: { ...data.cover_landscape_title, ...patch },
+      });
+    } else {
+      setData({ ...data, cover_title: { ...data.cover_title, ...patch } });
     }
     setDirty(true);
   };
@@ -263,7 +284,14 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
     const rect = box.getBoundingClientRect();
     const x = Math.min(0.95, Math.max(0.05, (clientX - rect.left) / rect.width));
     const y = Math.min(0.95, Math.max(0.05, (clientY - rect.top) / rect.height));
-    patchCoverText({ x_ratio: Number(x.toFixed(3)), y_ratio: Number(y.toFixed(3)) });
+    const patch = { x_ratio: Number(x.toFixed(3)), y_ratio: Number(y.toFixed(3)) };
+    // Patch v4.74：发布封面模式下拖拽的是当前选中的文字块；
+    // 标题一旦被拖动就写入显式坐标（从此不再自动跟随话次）。
+    if (editorMode === 'publish' && activeElement === 'title') {
+      patchCoverTitle(patch);
+    } else {
+      patchCoverText(patch);
+    }
   };
 
   const save = async () => {
@@ -274,6 +302,9 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
       const body = {
         cover_text: data.cover_text,
         cover_landscape_text: data.cover_landscape_text,
+        // Patch v4.74：发布封面标题排版（x/y 传 null 即恢复自动跟随话次）。
+        cover_title: data.cover_title,
+        cover_landscape_title: data.cover_landscape_title,
         cover_duration_ms: data.cover_duration_ms,
         cover_fade_in_ms: data.cover_fade_in_ms,
         cover_fade_out_ms: data.cover_fade_out_ms,
@@ -320,6 +351,10 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
           episode_no: episodeNo,
           cover_text: activeCoverText,
           orientation: textOrientation,
+          // Patch v4.74：发布封面模式渲染「话次 + 标题」的成品版式。
+          mode: editorMode,
+          publish_title: editorMode === 'publish' ? previewTitleText : undefined,
+          cover_title: editorMode === 'publish' ? activeCoverTitle : undefined,
         }),
       });
       if (!res.ok) {
@@ -344,12 +379,17 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
 
   const activeCoverText =
     textOrientation === 'landscape' ? data?.cover_landscape_text : data?.cover_text;
+  const activeCoverTitle =
+    textOrientation === 'landscape' ? data?.cover_landscape_title : data?.cover_title;
   const activeCoverUrl =
     textOrientation === 'landscape' ? data?.cover_landscape_url : data?.cover_url;
   const isLandscapeText = textOrientation === 'landscape';
   /** 预览盒宽度与排版缩放：横屏底图 1920 宽，竖屏 1080 宽。 */
   const previewBoxWidth = isLandscapeText ? 360 : 240;
-  const previewScale = previewBoxWidth / (isLandscapeText ? 1920 : 1080);
+  const canvasWidth = isLandscapeText ? 1920 : 1080;
+  const canvasHeight = isLandscapeText ? 1080 : 1920;
+  const previewScale = previewBoxWidth / canvasWidth;
+  const previewBoxHeight = previewBoxWidth * (canvasHeight / canvasWidth);
   const previewLabel = activeCoverText
     ? formatCoverLabel(
         activeCoverText.template,
@@ -357,6 +397,56 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
         activeCoverText.use_chinese_numeral,
       )
     : '';
+
+  // ---- Patch v4.74：发布封面排版预览（与后端 auto-follow 同口径的近似值）----
+  const isPublishMode = editorMode === 'publish';
+  const previewTitleText = previewPublishTitle.trim() || '示例标题：她把秘密说出口';
+  const labelFontPx = (activeCoverText?.font_size ?? 72) * previewScale;
+  const titleFontPx = (activeCoverTitle?.font_size ?? 64) * previewScale;
+  const labelYpx = (activeCoverText?.y_ratio ?? 0.78) * previewBoxHeight;
+  const titleMaxWidthPx = (isLandscapeText ? 0.84 : 0.86) * previewBoxWidth;
+  const approxCharsPerLine = Math.max(
+    1,
+    Math.floor(titleMaxWidthPx / Math.max(8, titleFontPx)),
+  );
+  const approxTitleLines = Math.min(
+    activeCoverTitle?.max_lines ?? 3,
+    Math.max(1, Math.ceil(previewTitleText.length / approxCharsPerLine)),
+  );
+  const titleBlockPx = titleFontPx * 1.22 * approxTitleLines;
+  const labelGapPx = 0.28 * labelFontPx;
+  /** 标题未显式定位时的近似 Y（像素，预览盒坐标）。 */
+  const autoTitleYpx = (() => {
+    if (!isPublishMode) return 0;
+    if (activeCoverTitle?.y_ratio != null) {
+      return activeCoverTitle.y_ratio * previewBoxHeight;
+    }
+    if (!(activeCoverText?.enabled ?? true)) return labelYpx;
+    const below = labelYpx + labelFontPx / 2 + labelGapPx + titleBlockPx / 2;
+    if (below + titleBlockPx / 2 <= previewBoxHeight) return below;
+    const above = labelYpx - labelFontPx / 2 - labelGapPx - titleBlockPx / 2;
+    return above - titleBlockPx / 2 >= 0 ? above : below;
+  })();
+  const effectiveTitleX = activeCoverTitle?.x_ratio ?? activeCoverText?.x_ratio ?? 0.5;
+  const effectiveTitleY =
+    activeCoverTitle?.y_ratio ?? (previewBoxHeight > 0 ? autoTitleYpx / previewBoxHeight : 0.5);
+  /** 当前在发布封面里选中的文字块对应的规格。 */
+  const anchorSpec = activeElement === 'title' ? activeCoverTitle : activeCoverText;
+  const patchAnchor = (
+    patch: Partial<CoverTextSpec> | Partial<CoverTitleSpec>,
+  ) => {
+    if (activeElement === 'title') patchCoverTitle(patch as Partial<CoverTitleSpec>);
+    else patchCoverText(patch as Partial<CoverTextSpec>);
+  };
+  const isTitleAuto = activeCoverTitle?.x_ratio == null || activeCoverTitle?.y_ratio == null;
+  const anchorX = activeElement === 'title' ? effectiveTitleX : activeCoverText?.x_ratio ?? 0.5;
+  const anchorY = activeElement === 'title' ? effectiveTitleY : activeCoverText?.y_ratio ?? 0.78;
+  /** 当前画布下能否拖动（发布封面按选中的文字块判断）。 */
+  const canDrag = isPublishMode
+    ? activeElement === 'title'
+      ? activeCoverTitle?.enabled ?? true
+      : activeCoverText?.enabled ?? true
+    : activeCoverText?.enabled ?? true;
 
   return (
     <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -475,7 +565,31 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
               <div className="rounded-lg border border-slate-200 p-4 space-y-4">
                 <div className="flex items-center justify-between gap-3 flex-wrap">
                   <div className="flex items-center gap-2">
-                    <h4 className="text-sm font-semibold text-slate-900">封页话次文字</h4>
+                    <h4 className="text-sm font-semibold text-slate-900">封面文字排版</h4>
+                    <div className="inline-flex rounded-md border border-slate-200 overflow-hidden">
+                      {(
+                        [
+                          ['video', '片头封页'],
+                          ['publish', '发布成品封面'],
+                        ] as Array<['video' | 'publish', string]>
+                      ).map(([value, label]) => (
+                        <button
+                          key={value}
+                          type="button"
+                          onClick={() => {
+                            setEditorMode(value);
+                            setPreviewUrl(null);
+                          }}
+                          className={`px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                            editorMode === value
+                              ? 'bg-slate-800 text-white'
+                              : 'bg-white text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
                     <div className="inline-flex rounded-md border border-slate-200 overflow-hidden">
                       {(
                         [
@@ -511,6 +625,11 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                     在封面自动写话次文字
                   </label>
                 </div>
+                <p className="text-[11px] text-slate-400">
+                  {isPublishMode
+                    ? '发布成品封面 =「第X话」+ 已确认的发布标题。两段文字各自定位，位置与字号按作品设置渲染；「第X话」位置与片头封页共用。'
+                    : '片头封页只写「第X话」，位置与字号同时作用于发布成品封面的话次文字。'}
+                </p>
 
                 {/*
                   列宽必须跟着画幅走：预览盒是 360px 宽的 16:9（横屏）还是 240px 宽的
@@ -529,7 +648,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                     <div
                       ref={previewBoxRef}
                       onPointerDown={(e) => {
-                        if (!activeCoverText?.enabled) return;
+                        if (!canDrag) return;
                         setDragging(true);
                         e.currentTarget.setPointerCapture(e.pointerId);
                         updateAnchorFromPointer(e.clientX, e.clientY);
@@ -542,7 +661,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                       className={`relative ${
                         isLandscapeText ? 'aspect-[16/9] max-w-[360px]' : 'aspect-[9/16] max-w-[240px]'
                       } w-full rounded-lg border border-slate-200 bg-slate-100 overflow-hidden ${
-                        activeCoverText?.enabled ? 'cursor-crosshair touch-none' : 'opacity-60'
+                        canDrag ? 'cursor-crosshair touch-none' : 'opacity-60'
                       }`}
                     >
                       {activeCoverUrl ? (
@@ -563,7 +682,11 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                       )}
                       {activeCoverText?.enabled && (
                         <span
-                          className="absolute whitespace-nowrap select-none pointer-events-none"
+                          className={`absolute whitespace-nowrap select-none pointer-events-none ${
+                            isPublishMode && activeElement === 'label'
+                              ? 'outline outline-2 outline-blue-400/80'
+                              : ''
+                          }`}
                           style={{
                             left: `${activeCoverText.x_ratio * 100}%`,
                             top: `${activeCoverText.y_ratio * 100}%`,
@@ -579,10 +702,98 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                           {previewLabel}
                         </span>
                       )}
+                      {isPublishMode && activeCoverTitle?.enabled && (
+                        <span
+                          className={`absolute select-none pointer-events-none text-center ${
+                            activeElement === 'title'
+                              ? 'outline outline-2 outline-blue-400/80'
+                              : ''
+                          }`}
+                          style={{
+                            left: `${effectiveTitleX * 100}%`,
+                            top: `${effectiveTitleY * 100}%`,
+                            width: `${(isLandscapeText ? 84 : 86)}%`,
+                            transform: 'translate(-50%, -50%)',
+                            fontSize: `${Math.max(
+                              9,
+                              (activeCoverTitle.font_size ?? 64) * previewScale,
+                            )}px`,
+                            lineHeight: 1.22,
+                            color: activeCoverTitle.color,
+                            WebkitTextStroke:
+                              activeCoverTitle.stroke_width > 0
+                                ? `${Math.max(
+                                    0.5,
+                                    activeCoverTitle.stroke_width * previewScale,
+                                  )}px ${activeCoverTitle.stroke_color}`
+                                : undefined,
+                          }}
+                        >
+                          {previewTitleText}
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11px] text-slate-400">
                       点击或拖拽移动文字位置，与滑块双向同步（坐标夹在 5%~95%）。
                     </p>
+                    {isPublishMode && (
+                      <>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[11px] text-slate-500">编辑对象</span>
+                          <div className="inline-flex rounded-md border border-slate-200 overflow-hidden">
+                            {(
+                              [
+                                ['label', '第X话'],
+                                ['title', '标题'],
+                              ] as Array<['label' | 'title', string]>
+                            ).map(([value, label]) => (
+                              <button
+                                key={value}
+                                type="button"
+                                onClick={() => setActiveElement(value)}
+                                className={`px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                                  activeElement === value
+                                    ? 'bg-blue-600 text-white'
+                                    : 'bg-white text-slate-600 hover:bg-slate-50'
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                          {activeElement === 'title' && (
+                            <button
+                              type="button"
+                              disabled={!isTitleAuto}
+                              onClick={() => patchCoverTitle({ x_ratio: null, y_ratio: null })}
+                              className="px-2 py-1 text-[11px] text-slate-600 border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                              title="清空显式坐标，回到「自动排在话次下方/上方」"
+                            >
+                              恢复自动跟随
+                            </button>
+                          )}
+                          <label className="ml-auto inline-flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={activeCoverTitle?.enabled ?? true}
+                              onChange={(e) => patchCoverTitle({ enabled: e.target.checked })}
+                              className="accent-blue-600 cursor-pointer"
+                            />
+                            显示标题
+                          </label>
+                        </div>
+                        <label className="flex items-center gap-2 text-[11px] text-slate-500">
+                          预览标题
+                          <input
+                            type="text"
+                            value={previewPublishTitle}
+                            onChange={(e) => setPreviewPublishTitle(e.target.value)}
+                            className="flex-1 min-w-0 rounded-md border border-slate-300 px-2 py-1 text-xs"
+                            placeholder="输入一个标题看排版效果"
+                          />
+                        </label>
+                      </>
+                    )}
                     <div className="flex items-center gap-2">
                       <label className="text-[11px] text-slate-500">预览话次</label>
                       <input
@@ -624,7 +835,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="flex items-center justify-between text-xs text-slate-500 mb-1">
                           <span>X 位置</span>
                           <span className="font-mono-tabular text-slate-700">
-                            {Math.round((activeCoverText?.x_ratio ?? 0.5) * 100)}%
+                            {Math.round(anchorX * 100)}%
                           </span>
                         </span>
                         <input
@@ -632,17 +843,22 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                           min={0.05}
                           max={0.95}
                           step={0.01}
-                          value={activeCoverText?.x_ratio ?? 0.5}
-                          onChange={(e) => patchCoverText({ x_ratio: Number(e.target.value) })}
+                          value={anchorX}
+                          onChange={(e) => patchAnchor({ x_ratio: Number(e.target.value) })}
                           className="w-full accent-blue-600 cursor-pointer"
                           aria-label="文字横坐标"
                         />
                       </label>
                       <label className="block">
                         <span className="flex items-center justify-between text-xs text-slate-500 mb-1">
-                          <span>Y 位置</span>
+                          <span>
+                            Y 位置
+                            {activeElement === 'title' && isTitleAuto && (
+                              <span className="ml-1.5 text-[10px] text-blue-600">自动跟随</span>
+                            )}
+                          </span>
                           <span className="font-mono-tabular text-slate-700">
-                            {Math.round((activeCoverText?.y_ratio ?? (isLandscapeText ? 0.82 : 0.78)) * 100)}%
+                            {Math.round(anchorY * 100)}%
                           </span>
                         </span>
                         <input
@@ -650,29 +866,51 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                           min={0.05}
                           max={0.95}
                           step={0.01}
-                          value={activeCoverText?.y_ratio ?? (isLandscapeText ? 0.82 : 0.78)}
-                          onChange={(e) => patchCoverText({ y_ratio: Number(e.target.value) })}
+                          value={anchorY}
+                          onChange={(e) => patchAnchor({ y_ratio: Number(e.target.value) })}
                           className="w-full accent-blue-600 cursor-pointer"
                           aria-label="文字纵坐标"
                         />
                       </label>
                     </div>
+                    <p className="text-[11px] text-slate-400">
+                      {activeElement === 'title'
+                        ? '标题默认自动排在「第X话」下方，放不下会自动翻到上方；拖动或调滑块后改为固定坐标。'
+                        : '这个位置同时作用于片头封页与发布成品封面的「第X话」。'}
+                    </p>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <label className="block">
                         <span className="flex items-center justify-between text-xs text-slate-500 mb-1">
                           <span>字号</span>
                           <span className="font-mono-tabular text-slate-700">
-                            {activeCoverText?.font_size ?? (isLandscapeText ? 96 : 72)}px
+                            {anchorSpec?.font_size ??
+                              (activeElement === 'title'
+                                ? isLandscapeText
+                                  ? 58
+                                  : 64
+                                : isLandscapeText
+                                  ? 96
+                                  : 72)}
+                            px
                           </span>
                         </span>
                         <input
                           type="range"
-                          min={24}
+                          min={20}
                           max={160}
                           step={1}
-                          value={activeCoverText?.font_size ?? (isLandscapeText ? 96 : 72)}
-                          onChange={(e) => patchCoverText({ font_size: Number(e.target.value) })}
+                          value={
+                            anchorSpec?.font_size ??
+                            (activeElement === 'title'
+                              ? isLandscapeText
+                                ? 58
+                                : 64
+                              : isLandscapeText
+                                ? 96
+                                : 72)
+                          }
+                          onChange={(e) => patchAnchor({ font_size: Number(e.target.value) })}
                           className="w-full accent-blue-600 cursor-pointer"
                           aria-label="字号"
                         />
@@ -681,7 +919,7 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="flex items-center justify-between text-xs text-slate-500 mb-1">
                           <span>描边宽度</span>
                           <span className="font-mono-tabular text-slate-700">
-                            {activeCoverText?.stroke_width ?? 0}px
+                            {anchorSpec?.stroke_width ?? 0}px
                           </span>
                         </span>
                         <input
@@ -689,34 +927,40 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                           min={0}
                           max={16}
                           step={1}
-                          value={activeCoverText?.stroke_width ?? 0}
-                          onChange={(e) => patchCoverText({ stroke_width: Number(e.target.value) })}
+                          value={anchorSpec?.stroke_width ?? 0}
+                          onChange={(e) => patchAnchor({ stroke_width: Number(e.target.value) })}
                           className="w-full accent-blue-600 cursor-pointer"
                           aria-label="描边宽度"
                         />
                       </label>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <label className="block">
-                        <span className="block text-xs text-slate-500 mb-1">文案模板</span>
-                        <input
-                          type="text"
-                          value={activeCoverText?.template ?? ''}
-                          onChange={(e) => patchCoverText({ template: e.target.value })}
-                          placeholder="第{ep}话"
-                          className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
-                        />
-                        <span className="block text-[11px] text-slate-400 mt-1">
-                          占位符：{'{ep}'} / {'{ep_no}'}
-                        </span>
-                      </label>
+                    <div
+                      className={`grid grid-cols-1 gap-3 ${
+                        activeElement === 'label' ? 'sm:grid-cols-4' : 'sm:grid-cols-3'
+                      }`}
+                    >
+                      {activeElement === 'label' && (
+                        <label className="block">
+                          <span className="block text-xs text-slate-500 mb-1">文案模板</span>
+                          <input
+                            type="text"
+                            value={activeCoverText?.template ?? ''}
+                            onChange={(e) => patchCoverText({ template: e.target.value })}
+                            placeholder="第{ep}话"
+                            className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
+                          />
+                          <span className="block text-[11px] text-slate-400 mt-1">
+                            占位符：{'{ep}'} / {'{ep_no}'}
+                          </span>
+                        </label>
+                      )}
                       <label className="block">
                         <span className="block text-xs text-slate-500 mb-1">文字颜色</span>
                         <input
                           type="color"
-                          value={activeCoverText?.color ?? '#FFFFFF'}
-                          onChange={(e) => patchCoverText({ color: e.target.value })}
+                          value={anchorSpec?.color ?? '#FFFFFF'}
+                          onChange={(e) => patchAnchor({ color: e.target.value })}
                           className="w-full h-8 rounded-md border border-slate-300 cursor-pointer bg-white"
                           aria-label="文字颜色"
                         />
@@ -725,25 +969,47 @@ export const SeriesBrandingPanel: React.FC<SeriesBrandingPanelProps> = ({ series
                         <span className="block text-xs text-slate-500 mb-1">描边颜色</span>
                         <input
                           type="color"
-                          value={activeCoverText?.stroke_color ?? '#000000'}
-                          onChange={(e) => patchCoverText({ stroke_color: e.target.value })}
+                          value={anchorSpec?.stroke_color ?? '#000000'}
+                          onChange={(e) => patchAnchor({ stroke_color: e.target.value })}
                           className="w-full h-8 rounded-md border border-slate-300 cursor-pointer bg-white"
                           aria-label="描边颜色"
                         />
                       </label>
+                      {activeElement === 'title' && (
+                        <label className="block">
+                          <span className="block text-xs text-slate-500 mb-1">最多行数</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={4}
+                            value={activeCoverTitle?.max_lines ?? 3}
+                            onChange={(e) =>
+                              patchCoverTitle({
+                                max_lines: Math.min(
+                                  4,
+                                  Math.max(1, Number(e.target.value) || 3),
+                                ),
+                              })
+                            }
+                            className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
+                          />
+                        </label>
+                      )}
                     </div>
 
-                    <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={activeCoverText?.use_chinese_numeral ?? true}
-                        onChange={(e) =>
-                          patchCoverText({ use_chinese_numeral: e.target.checked })
-                        }
-                        className="accent-blue-600 cursor-pointer"
-                      />
-                      中文数字（第一话）；关闭则用阿拉伯数字（第1话）
-                    </label>
+                    {activeElement === 'label' && (
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={activeCoverText?.use_chinese_numeral ?? true}
+                          onChange={(e) =>
+                            patchCoverText({ use_chinese_numeral: e.target.checked })
+                          }
+                          className="accent-blue-600 cursor-pointer"
+                        />
+                        中文数字（第一话）；关闭则用阿拉伯数字（第1话）
+                      </label>
+                    )}
                   </div>
                 </div>
               </div>

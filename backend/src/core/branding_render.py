@@ -26,7 +26,13 @@ from typing import Literal
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from pydantic import ValidationError, field_validator
 
-from core.config import CoverTextSpec, SeriesBrandingConfig, SeriesConfig, _StrictModel
+from core.config import (
+    CoverTextSpec,
+    CoverTitleSpec,
+    SeriesBrandingConfig,
+    SeriesConfig,
+    _StrictModel,
+)
 from core.subtitle_render import DEFAULT_FONT_NAME, load_font, resolve_font_path
 
 logger = logging.getLogger(__name__)
@@ -290,6 +296,54 @@ def render_disclaimer_overlay(
     return out_path
 
 
+#: 标题折行优先在这些标点之后断开（标点归前一段），避免把词腰斩
+#: （如「她母亲」被拆成「她母 / 亲」）。
+_TITLE_BREAK_CHARS = "，。！？；：、,.!?;:"
+
+
+def _wrap_cover_title(
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: float,
+    *,
+    stroke_width: int = 0,
+) -> list[str]:
+    """封面标题折行：优先在标点处断句，单段仍超宽才退化为逐字折行。
+
+    与字幕用的 :func:`core.subtitle_render.wrap_text` 的区别：字幕要求严格
+    按像素宽度填满每一行，而封面标题是「短语块」，在逗号/句号处断行更自然。
+    无标点的长标题仍走 ``wrap_text``（含中文避头尾禁则），语义不变。
+    """
+    from core.subtitle_render import wrap_text
+
+    usable = float(max_width) - 2 * stroke_width
+    segments = re.findall(
+        rf"[^{re.escape(_TITLE_BREAK_CHARS)}]+[{re.escape(_TITLE_BREAK_CHARS)}]*",
+        text,
+    ) or [text]
+
+    lines: list[str] = []
+    current = ""
+    for segment in segments:
+        if not current:
+            current = segment
+        elif font.getlength(current + segment) <= usable:
+            current += segment
+        else:
+            lines.append(current)
+            current = segment
+        # 单段本身超宽（无标点的长句）：退回逐字折行，前面几行直接入列。
+        while current and font.getlength(current) > usable:
+            parts = wrap_text(current, font, max_width, stroke_width=stroke_width)
+            if len(parts) <= 1:
+                break
+            lines.extend(parts[:-1])
+            current = parts[-1]
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
 def _fit_cover_title_block(
     title: str,
     font_path: Path,
@@ -306,19 +360,26 @@ def _fit_cover_title_block(
     行数超过 ``max_lines`` 就按比例缩字号重试（最多 6 轮），
     缩到下限仍放不下时截断到 ``max_lines`` 行——宁可少一行，也不让字跑出画面。
     """
-    from core.subtitle_render import wrap_text
-
     size = max(12, int(base_size))
     lines: list[str] = [title]
     font = load_font(font_path, size)
     for _ in range(6):
         font = load_font(font_path, size)
-        lines = wrap_text(title, font, max_width, stroke_width=stroke_width)
+        lines = _wrap_cover_title(
+            title, font, max_width, stroke_width=stroke_width
+        )
         widest = max((font.getlength(line) for line in lines), default=0.0)
         if (widest + 2 * stroke_width <= max_width and len(lines) <= max_lines) or size <= 12:
             break
         size = max(12, int(size * 0.86))
     return font, lines[:max_lines]
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    """把数值夹在 ``[low, high]``；区间非法时退到 ``low``（保证不抛异常）。"""
+    if high < low:
+        return low
+    return max(low, min(high, value))
 
 
 def render_publish_cover_image(
@@ -331,16 +392,23 @@ def render_publish_cover_image(
     target_width: int,
     target_height: int,
     override_text: str | None = None,
+    title_spec: CoverTitleSpec | None = None,
 ) -> Path:
-    """渲染「第xxx话 + 已确认标题」的成品封面图（Patch v4.71）。
+    """渲染「第xxx话 + 已确认标题」的成品封面图（Patch v4.71 / v4.74）。
 
     **必须由用户先确认并保存发布标题**（空标题抛 :class:`ValueError`，
     Web 层转 400）。底图按目标画幅用 :func:`fit_image_to_canvas` 贴合：
     竖屏 1080×1920 用竖屏封面底图、横屏 1920×1080 用横屏封面底图，
     **绝不互裁、绝不拿一张硬顶另一张**。
 
-    排版：两段文字在中心安全区垂直居中（标题块整体略偏下，视觉更稳），
-    白字 + 黑描边 + 轻微阴影；标题自动折行（最多 3 行）、超宽自动缩字号。
+    排版（Patch v4.74）：**完全遵守作品级设置**，不再写死居中——
+
+    * 话次文字：``cover_text.x_ratio / y_ratio`` 为锚点（居中绘制），
+      ``font_size`` 为字号，``enabled=False`` 时不画；
+    * 标题：``title_spec.x_ratio / y_ratio`` 独立定位；任一为 ``None`` 时
+      自动跟随话次（X 同锚点；Y 优先排在话次下方，下方放不下翻到上方，
+      话次隐藏时标题接替话次锚点），因此旧配置也不会正文重叠；
+    * 两段文字都按画布安全边距做边界收敛，绝不跑出画面。
     """
     title = str(confirmed_title or "").strip()
     if not title:
@@ -348,50 +416,43 @@ def render_publish_cover_image(
 
     width = max(2, int(target_width))
     height = max(2, int(target_height))
+    spec = title_spec if title_spec is not None else CoverTitleSpec()
+
     canvas = fit_image_to_canvas(image_path, width=width, height=height).convert("RGB")
     draw = ImageDraw.Draw(canvas)
 
-    fill = _safe_hex_color(cover_text.color, "#FFFFFF")
-    stroke_fill = _safe_hex_color(cover_text.stroke_color, "#000000")
-    stroke_width = max(0, int(cover_text.stroke_width))
-
-    font_path = resolve_font_path(cover_text.font_name)
-    # 竖屏：中心 3:4 安全区（宽 ≈ 0.86W）；横屏：左右各留 8%。
+    # 安全边距与可用宽度：竖屏按中心 3:4 安全区，横屏左右各留 8%。
+    margin = int(round(min(width, height) * 0.035))
     safe_w = float(width) * (0.86 if height > width else 0.84)
-    ep_size = max(28, int(round(96 * (width / 1080.0)))) if height > width else 84
-    title_base = max(22, int(round(64 * (width / 1080.0)))) if height > width else 58
+
+    label_fill = _safe_hex_color(cover_text.color, "#FFFFFF")
+    label_stroke = _safe_hex_color(cover_text.stroke_color, "#000000")
+    label_stroke_w = max(0, int(cover_text.stroke_width))
+    label_font = load_font(resolve_font_path(cover_text.font_name), int(cover_text.font_size))
 
     ep_label = format_cover_label(episode_no, cover_text, override_text)
-    ep_font = load_font(font_path, ep_size)
-    title_font, title_lines = _fit_cover_title_block(
-        title,
-        font_path,
-        max_width=safe_w,
-        base_size=title_base,
-        stroke_width=stroke_width,
-        max_lines=3,
-    )
+    label_x = float(cover_text.x_ratio) * width
+    label_y = float(cover_text.y_ratio) * height
 
-    ep_gap = int(round(ep_font.size * 0.28))
-    title_line_h = int(round(title_font.size * 1.22))
-    block_h = ep_font.size + ep_gap + title_line_h * len(title_lines)
-    # 标题块整体略偏下（视觉重心在画面下方 1/2.2 处）。
-    center_y = height * (0.60 if height > width else 0.58)
-    y = max(int(height * 0.06), int(center_y - block_h / 2.0))
-
-    def _draw_line(text: str, font: ImageFont.ImageFont, top: int) -> None:
-        text_w = font.getlength(text)
-        x = (width - text_w) / 2.0
-        shadow = max(1, int(round(font.size * 0.06)))
+    def _draw_line(
+        text: str,
+        font: ImageFont.ImageFont,
+        left: float,
+        top: float,
+        fill: str,
+        stroke_fill: str,
+        stroke_width: int,
+    ) -> None:
+        shadow = max(1, int(round(max(font.size, 12) * 0.06)))
         draw.text(
-            (x + shadow, top + shadow),
+            (left + shadow, top + shadow),
             text,
             font=font,
             fill=(0, 0, 0, 160),
             anchor="lt",
         )
         draw.text(
-            (x, top),
+            (left, top),
             text,
             font=font,
             fill=fill,
@@ -400,11 +461,76 @@ def render_publish_cover_image(
             stroke_fill=stroke_fill,
         )
 
-    _draw_line(ep_label, ep_font, y)
-    y += ep_font.size + ep_gap
-    for line in title_lines:
-        _draw_line(line, title_font, y)
-        y += title_line_h
+    def _clamped_left(text: str, font: ImageFont.ImageFont, center_x: float) -> float:
+        text_w = font.getlength(text)
+        return _clamp(center_x - text_w / 2.0, margin, max(margin, width - margin - text_w))
+
+    # ---- 话次文字：按作品设置定位（enabled=False 时不画）----
+    if cover_text.enabled:
+        label_top = _clamp(
+            label_y - label_font.size / 2.0,
+            margin,
+            max(margin, height - margin - label_font.size),
+        )
+        _draw_line(
+            ep_label,
+            label_font,
+            _clamped_left(ep_label, label_font, label_x),
+            label_top,
+            label_fill,
+            label_stroke,
+            label_stroke_w,
+        )
+
+    # ---- 标题：独立锚点 / 自动跟随话次 ----
+    if not spec.enabled:
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(out_path, format="PNG")
+        return out_path
+
+    title_font, title_lines = _fit_cover_title_block(
+        title,
+        resolve_font_path(spec.font_name),
+        max_width=safe_w,
+        base_size=int(spec.font_size),
+        stroke_width=max(0, int(spec.stroke_width)),
+        max_lines=int(spec.max_lines),
+    )
+    line_h = int(round(title_font.size * 1.22))
+    block_h = line_h * len(title_lines)
+
+    title_x = float(spec.x_ratio) * width if spec.x_ratio is not None else label_x
+    if spec.y_ratio is not None:
+        title_top = float(spec.y_ratio) * height - block_h / 2.0
+    elif not cover_text.enabled:
+        # 话次隐藏时，标题接替话次锚点（而不是去一个看不见的标题下方）。
+        title_top = label_y - block_h / 2.0
+    else:
+        gap = int(round(label_font.size * 0.28))
+        below_top = label_y + label_font.size / 2.0 + gap
+        above_top = label_y - label_font.size / 2.0 - gap - block_h
+        if below_top + block_h <= height - margin:
+            title_top = below_top
+        elif above_top >= margin:
+            title_top = above_top
+        else:
+            title_top = below_top
+
+    title_top = _clamp(title_top, margin, max(margin, height - margin - block_h))
+    title_fill = _safe_hex_color(spec.color, "#FFFFFF")
+    title_stroke = _safe_hex_color(spec.stroke_color, "#000000")
+    title_stroke_w = max(0, int(spec.stroke_width))
+    for index, line in enumerate(title_lines):
+        _draw_line(
+            line,
+            title_font,
+            _clamped_left(line, title_font, title_x),
+            title_top + index * line_h,
+            title_fill,
+            title_stroke,
+            title_stroke_w,
+        )
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)

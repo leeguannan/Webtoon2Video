@@ -494,6 +494,8 @@ export interface EpisodePublishCoversResponse {
   };
   /** 某画幅缺底图被跳过时的说明；全部成功为 null。 */
   warning?: string | null;
+  /** Patch v4.74：作品级封面文字排版改过，但当前 PNG 还是旧排版。 */
+  layout_stale?: boolean;
 }
 
 /**
@@ -631,3 +633,4 @@ export async function undoSplitPanels(
     { method: 'POST' },
   );
 }
+

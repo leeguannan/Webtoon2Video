@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import datetime
@@ -59,6 +60,24 @@ def _publish_cover_dir(episode_dir: Any) -> Path:
 
 def _publish_cover_file(episode_dir: Any, orientation: str) -> Path:
     return _publish_cover_dir(episode_dir) / f"publish_cover_{orientation}.png"
+
+
+def _cover_layout_signature(branding: Any, orientation: str) -> str:
+    """把影响封面排版的规格摘要成一个短指纹（Patch v4.74）。
+
+    标题文字本身已由 ``meta["title"]`` 防呆；这里只管「位置 / 字号 / 颜色」，
+    设置改过而封面还是旧图时，状态端点据此提示「请重新生成」。
+    """
+    is_landscape = orientation == "landscape"
+    text = branding.cover_landscape_text if is_landscape else branding.cover_text
+    title = branding.cover_landscape_title if is_landscape else branding.cover_title
+    payload = {
+        "text": text.model_dump(),
+        "title": title.model_dump(),
+        "orientation": orientation,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def _load_cover_meta(episode_dir: Any) -> dict[str, Any]:
@@ -289,6 +308,12 @@ async def generate_episode_publish_covers(
                 confirmed_title=confirmed_title,
                 target_width=width,
                 target_height=height,
+                # Patch v4.74：标题独立排版，完全遵守作品级设置。
+                title_spec=(
+                    branding.cover_landscape_title
+                    if is_landscape
+                    else branding.cover_title
+                ),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -303,6 +328,8 @@ async def generate_episode_publish_covers(
             "height": int(height),
             "generated_at": generated_at,
             "title": confirmed_title,
+            # Patch v4.74：记录当时的排版指纹，设置改过后提示重新生成。
+            "layout": _cover_layout_signature(branding, orientation),
         }
         covers[orientation] = {
             "url": _publish_cover_url(request, series_id, series_dir, out_path),
@@ -334,7 +361,9 @@ async def get_episode_publish_covers_status(
     series_id, episode_no, episode_dir = _resolve_episode(request, episode_id)
     series_dir = view.registry.series_dir(series_id)
     meta = _load_cover_meta(episode_dir)
+    branding = load_series_config(series_dir).branding
     covers: dict[str, dict[str, Any] | None] = {"portrait": None, "landscape": None}
+    layout_stale = False
     for orientation in ("portrait", "landscape"):
         path = _publish_cover_file(episode_dir, orientation)
         if not path.is_file():
@@ -346,10 +375,16 @@ async def get_episode_publish_covers_status(
             "height": int(info.get("height") or _PUBLISH_COVER_SIZE[orientation][1]),
             "generated_at": str(info.get("generated_at") or ""),
         }
+        stored_layout = str(info.get("layout") or "")
+        # v4.74 之前生成的封面没有 layout 指纹（当时排版写死居中），
+        # 一律视为旧版式，提示重新生成一次即可。
+        if stored_layout != _cover_layout_signature(branding, orientation):
+            layout_stale = True
     return {
         "episode_id": episode_id,
         "title": str(meta.get("title") or ""),
         "covers": covers,
+        "layout_stale": layout_stale,
     }
 
 

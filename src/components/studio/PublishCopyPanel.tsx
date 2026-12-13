@@ -144,6 +144,8 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
   }>({ portrait: null, landscape: null });
   const [coverBusy, setCoverBusy] = useState(false);
   const [coverWarning, setCoverWarning] = useState<string | null>(null);
+  /** Patch v4.74：作品级封面排版改过，现有 PNG 还是旧版式。 */
+  const [coverLayoutStale, setCoverLayoutStale] = useState(false);
   /**
    * Patch v4.71 收口：当前缩略图/下载链接对应的标题。
    *
@@ -185,11 +187,13 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
     setCovers({ portrait: null, landscape: null });
     setCoverWarning(null);
     setCoverTitle(null);
+    setCoverLayoutStale(false);
     fetchEpisodePublishCovers(episode.episode_id)
       .then((res) => {
         if (!alive) return;
         setCovers(res.covers);
         setCoverTitle(res.title ?? null);
+        setCoverLayoutStale(Boolean(res.layout_stale));
       })
       .catch(() => {
         /* 忽略：没生成过封面是常态 */
@@ -262,6 +266,7 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
       setCovers(res.covers);
       setCoverTitle(res.title ?? null);
       setCoverWarning(res.warning ?? null);
+      setCoverLayoutStale(false);
       const count = [res.covers.portrait, res.covers.landscape].filter(Boolean).length;
       setNotice(`已生成 ${count} 版发布封面`);
     } catch (err) {
@@ -543,7 +548,13 @@ export const PublishCopyPanel: React.FC<PublishCopyPanelProps> = ({
               <p className="text-[11px] leading-relaxed text-slate-500">
                 用**已保存**的发布标题叠在作品封页底图上，竖版与横版各取自己画幅的底图；
                 某一画幅没上传底图就跳过那一版，绝不拿一张硬裁成两版。
+                文字位置与字号在「作品封页与结尾片包 → 封面文字排版 → 发布成品封面」里调整。
               </p>
+              {coverLayoutStale ? (
+                <p className="text-[11px] text-amber-700">
+                  封面文字排版（位置 / 字号）已在作品设置里更新，当前封面还是旧版式，请重新生成。
+                </p>
+              ) : null}
               {titleDirty ? (
                 <p className="text-[11px] text-amber-700">
                   当前标题有未保存修改：请先点「保存修改」，封面图才会用确认后的标题。

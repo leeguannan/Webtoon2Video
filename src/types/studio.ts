@@ -547,6 +547,25 @@ export interface CoverTextSpec {
   use_chinese_numeral: boolean;
 }
 
+/**
+ * Patch v4.74：发布成品封面「标题」排版规格（与话次文字各自独立定位）。
+ *
+ * `x_ratio` / `y_ratio` 为 `null` 时自动跟随话次文字（X 同锚点，Y 排在下方，
+ * 放不下翻到上方），所以旧作品配置也能得到不重叠的默认排版。
+ */
+export interface CoverTitleSpec {
+  enabled: boolean;
+  x_ratio: number | null;
+  y_ratio: number | null;
+  font_size: number;
+  color: string;
+  stroke_color: string;
+  stroke_width: number;
+  font_name: string;
+  /** 最多折几行（超出按比例缩字号）。 */
+  max_lines: number;
+}
+
 /** 作品级片包配置（series_config.yaml 的 branding 键）。 */
 export interface SeriesBrandingConfig {
   cover_image: string | null;
@@ -566,6 +585,10 @@ export interface SeriesBrandingConfig {
   cover_text: CoverTextSpec;
   /** 横屏封页文字规格（1920×1080 标定，字号基准更大）。 */
   cover_landscape_text: CoverTextSpec;
+  /** Patch v4.74：发布成品封面「标题」排版（竖屏 1080×1920 标定）。 */
+  cover_title: CoverTitleSpec;
+  /** Patch v4.74：横屏发布成品封面「标题」排版（1920×1080 标定）。 */
+  cover_landscape_title: CoverTitleSpec;
 }
 
 /** GET /api/series/{id}/branding 的完整响应（配置 + 图片 URL + 字体清单）。 */
