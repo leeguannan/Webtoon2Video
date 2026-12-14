@@ -23,6 +23,7 @@ from core.publish_copy import (
     MIN_TAG_COUNT,
     PublishCopyError,
     build_episode_script_context,
+    episode_character_names,
     build_series_context,
     generate_publish_copy,
     load_publish_copy,
@@ -174,6 +175,9 @@ async def generate_episode_publish_copy(
     except PublishCopyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # Patch v4.78：从剧本取「可点名的角色」，标题/简介里的裸代词据此收敛。
+    names, genders = episode_character_names(episode_dir)
+
     model = _resolve_model(config)
     if not model:
         raise HTTPException(
@@ -199,6 +203,9 @@ async def generate_episode_publish_copy(
                 series_dir, series_title=series_title
             ),
             episode_script=episode_script,
+            # Patch v4.78：发布文案点名需要本话角色作为消歧候选。
+            character_names=names,
+            character_genders=genders,
         )
     except PublishCopyError as exc:
         raise HTTPException(

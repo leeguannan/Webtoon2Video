@@ -15,13 +15,16 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
+from core.character_unify import is_generic_alias_candidate
 from core.io_utils import write_json_atomic
+from core.pronoun_guard import sanitize_text
 from core.schemas import (
     EpisodePublishCopy,
     EpisodeStoryDraft,
@@ -103,6 +106,40 @@ _WHITESPACE_RE = re.compile(r"\s+")
 def _prompts_dir() -> Path:
     """提示词模板目录（``backend/prompts/``）。"""
     return Path(__file__).resolve().parents[2] / "prompts"
+
+
+def episode_character_names(
+    episode_dir: Path | str,
+) -> tuple[list[str], dict[str, str]]:
+    """Patch v4.78：从本话定稿剧本里取出「可点名的角色」与性别表。
+
+    发布文案也要点名（用户 2026-12 决策）：观众刷到标题/简介时，「她被赶出
+    病房」远不如「恩彗被赶出病房」看得懂。候选来自剧本的 ``character_updates``
+    与 ``characters_present``，缺剧本时返回空（那就只告警、不替换）。
+    """
+    path = Path(episode_dir) / "04_script" / "script.json"
+    if not path.is_file():
+        return [], {}
+    try:
+        script = load_model(NarrationScript, path)
+    except Exception:  # noqa: BLE001 - 坏档不阻断文案生成
+        return [], {}
+    names: list[str] = []
+    genders: dict[str, str] = {}
+    for item in list(script.character_updates or []) + list(
+        script.episode_digest.characters_present or []
+    ):
+        name = str(getattr(item, "name", "") or "").strip()
+        gender = str(getattr(item, "gender", "") or "").strip().lower()
+        if not name:
+            # characters_present 是纯名字列表。
+            name = str(item or "").strip()
+        if not name or name in names:
+            continue
+        names.append(name)
+        if gender in {"male", "female"}:
+            genders[name] = gender
+    return names, genders
 
 
 def publish_copy_path(episode_dir: Path | str) -> Path:
@@ -338,6 +375,8 @@ async def generate_publish_copy(
     episode_no: int,
     series_context: str,
     episode_script: str,
+    character_names: Sequence[str] = (),
+    character_genders: Mapping[str, str] | None = None,
     temperature: float = 0.6,
     max_tokens: int = 1600,
 ) -> EpisodePublishCopy:
@@ -371,7 +410,27 @@ async def generate_publish_copy(
         )
     except Exception as exc:  # noqa: BLE001 - 模型输出不合法统一转业务错误
         raise PublishCopyError(f"模型返回的发布文案不是合法 JSON：{exc}") from exc
-    return normalize_publish_copy(payload, model=model_name)
+    publish_copy = normalize_publish_copy(payload, model=model_name)
+    # Patch v4.78：标题 / 简介里的裸代词按候选角色点名（唯一可确定才换）。
+    if character_names:
+        updates: dict[str, str] = {}
+        for attr in ("title", "summary"):
+            text = str(getattr(publish_copy, attr, "") or "")
+            if not text:
+                continue
+            new_text, report = sanitize_text(
+                text,
+                candidates=list(character_names),
+                genders=character_genders,
+                field_name=f"publish_copy.{attr}",
+                # 描写型称呼（金发短发男子 / 警察）只挡不换：标题里写它比写「她」更糟。
+                replaceable=lambda name: not is_generic_alias_candidate(name),
+            )
+            if report.changed:
+                updates[attr] = new_text
+        if updates:
+            publish_copy = publish_copy.model_copy(update=updates)
+    return publish_copy
 
 
 def export_publish_copy_text(publish_copy: EpisodePublishCopy) -> str:

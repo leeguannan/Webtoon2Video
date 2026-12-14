@@ -51,6 +51,7 @@ from core.normalize import (
     normalize_script_payload,
     quote_char_count,
 )
+from core.io_utils import write_json_atomic
 from core.manifest import utc_now
 from core.memory import Stage4Context, StoryBibleManager, gender_tag
 from core.memory_audit import audit_episode_memory
@@ -99,6 +100,9 @@ from utils.tts_tags import (
 
 
 
+from stages.s4_parts.s4_pronoun_names import (  # noqa: F401  门面重导出
+    sanitize_script_pronouns,
+)
 from stages.s4_parts.s4_memory_sync import (
     _QUOTED_SPEECH_RE,
     _GENDER_BY_ROLE_SLOT,
@@ -1952,6 +1956,49 @@ def _apply_focus_hints(
         beat.focus_hint = hint
 
 
+#: Patch v4.78：代词告警落盘文件名（放在 04_script/，与 script.json 同级）。
+PRONOUN_REPORT_FILENAME = "pronoun_report.json"
+
+
+def _write_pronoun_report(
+    series_dir: str | Path | None, episode_no: int, issues: Sequence[dict]
+) -> None:
+    """把没解决的裸代词写进 ``04_script/pronoun_report.json``，供人工逐句改。
+
+    只记录**确实处理过或确实没解决**的文本，不落全篇：这是人的待办清单，
+    不是审计日志。写盘失败只打日志，绝不影响定稿。
+    """
+    if series_dir is None:
+        return
+    try:
+        target = script_dir_for(series_dir, episode_no) / PRONOUN_REPORT_FILENAME
+    except Exception:  # noqa: BLE001 - 路径算不出来时不落盘
+        return
+    unresolved = [item for item in issues if item.get("unresolved")]
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(
+            target,
+            {
+                "episode_no": episode_no,
+                "replaced_count": sum(len(item.get("replaced") or []) for item in issues),
+                "unresolved_count": sum(
+                    len(item.get("unresolved") or []) for item in issues
+                ),
+                "issues": issues,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[w2v] 代词告警落盘失败：{exc}", file=sys.stderr)
+        return
+    if unresolved:
+        print(
+            f"[w2v] 仍有 {len(unresolved)} 句旁白含无法唯一确定的代词，"
+            f"已写入 {PRONOUN_REPORT_FILENAME}",
+            file=sys.stderr,
+        )
+
+
 async def write_episode_script(
     client: LLMClient,
     *,
@@ -3060,6 +3107,14 @@ async def write_episode_script(
         existing_characters=load_existing_character_profiles(series_dir),
         vision=vision,
     )
+    # Patch v4.78：人称点名收口——旁白 / 标题 / 简介 / 总结里的裸代词，
+    # 能唯一确定是谁就换成角色名，确定不了原样保留并写进 pronoun_report.json。
+    # 放在记忆收口之后：那时 characters_present 与角色档案都已对齐，消歧候选最全。
+    pronoun_issues = sanitize_script_pronouns(
+        script, vision=vision, profiles=load_existing_character_profiles(series_dir)
+    )
+    if pronoun_issues:
+        _write_pronoun_report(series_dir, context.episode_no, pronoun_issues)
     # Patch v4.50：Stage 4 产出的剧本一律不预填 tts_text。
     # 送音文本（语气词标签 / 句中停顿 / [sfx:key] / 脱敏词改写）只由
     # Stage 4B「AI 一键校正」或审核台人工编辑写入；这里强收口，
