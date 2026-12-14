@@ -24,6 +24,7 @@ Stage 1 仍能从人工素材层原样重建，用户不必重新导入一次 �
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
@@ -77,6 +78,12 @@ _IGNORED_PARTS = frozenset({"__MACOSX", ".DS_Store", "Thumbs.db"})
 _EP_DIR_RE = re.compile(r"^ep_(?P<no>\d{1,4})$")
 
 _NATURAL_RE = re.compile(r"(\d+)")
+
+#: ZIP 分块流式读取的块大小（64KB）。
+_ZIP_READ_CHUNK = 64 * 1024
+
+#: Windows 绝对路径盘符（``C:`` / ``C:\``）。
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 class EpisodeSourceError(RuntimeError):
@@ -274,38 +281,83 @@ def _iter_dir_candidates(folder: Path, *, recursive: bool = False) -> list[_Cand
 def _extract_zip_images(archive_path: Path, destination: Path) -> list[str]:
     """把 ZIP 里的图片条目解到 ``destination``（保留目录层级），返回被忽略的条目。
 
-    先按声明大小累加做一次总量校验，再解压 —— 压缩炸弹在写盘前就被挡下。
+    路径条目先做安全校验（拒绝绝对路径 / 盘符 / ``..`` / 空片段），再按忽略
+    规则与非图片后缀过滤；总大小同时做「声明值早拒 + 实际流式字节熔断」，
+    压缩炸弹在写盘中途也会被打断。
     ``__MACOSX`` / 隐藏目录一律跳过。
     """
     ignored: list[str] = []
+    # 运行时读取模块常量，测试可 monkeypatch 到较小值验证流式熔断。
+    max_import_bytes = MAX_IMPORT_BYTES
     with zipfile.ZipFile(archive_path) as archive:
         infos = archive.infolist()
         if len(infos) > MAX_ZIP_MEMBERS:
             raise EpisodeSourceError(
                 f"ZIP 条目过多（{len(infos)} > {MAX_ZIP_MEMBERS}），请只打包本话图片"
             )
+        dest_root = destination.resolve()
         declared = 0
+        actual_total_bytes = 0
         for info in infos:
+            # 路径安全校验必须在忽略规则 / 后缀过滤 / 目录跳过之前：任何可疑路径
+            # 条目（含目录条目）都直接拒绝整个压缩包，确保 Zip Slip 无法绕过。
+            normalized = info.filename.replace("\\", "/")
+            parts = normalized.split("/")
+            if info.is_dir() and parts and parts[-1] == "":
+                # 合法的目录条目以 "/" 收尾，去掉这个尾部空片段后再校验。
+                parts = parts[:-1]
+            if (
+                not normalized
+                or normalized.startswith("/")
+                or (info.is_dir() and normalized == "/")
+                or _WINDOWS_DRIVE_RE.match(normalized)
+                or any(part in {"", ".", ".."} for part in parts)
+            ):
+                raise EpisodeSourceError(f"ZIP 内含非法路径条目：{info.filename!r}")
             if info.is_dir():
                 continue
-            parts = PurePosixPath(info.filename).parts
             if any(part in _IGNORED_PARTS or part.startswith(".") for part in parts):
                 ignored.append(info.filename)
                 continue
             # 只解图片后缀的条目：与「扫目录」同一口径，避免把 README 之类
             # 解出来再当成图片去校验，最后报一堆莫名其妙的不合格。
-            if PurePosixPath(info.filename).suffix.lower() not in IMAGE_SUFFIXES:
+            if PurePosixPath(normalized).suffix.lower() not in IMAGE_SUFFIXES:
                 ignored.append(info.filename)
                 continue
             declared += max(0, info.file_size)
-            if declared > MAX_IMPORT_BYTES:
+            if declared > max_import_bytes:
                 raise EpisodeSourceError(
-                    f"ZIP 解压后超过 {MAX_IMPORT_BYTES // (1024 * 1024)}MB 上限"
+                    f"ZIP 解压后超过 {max_import_bytes // (1024 * 1024)}MB 上限"
                 )
-            target = destination / Path(*parts)
+            target = (destination / Path(*parts)).resolve()
+            if not target.is_relative_to(dest_root):
+                raise EpisodeSourceError(f"ZIP 内含非法路径条目：{info.filename!r}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(info) as src, target.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
+            # 不轻信 ZIP 头里声明的 file_size：CPython 的 ZipExtFile 会按
+            # zipinfo.file_size 截断输出，伪造的小声明值会让压缩炸弹流被截断、
+            # 最终只剩 CRC 报错。读取时用副本把该上限放宽到总上限 + 两块余量
+            # （保证在上限被突破前 _left 不会归零触发 CRC 检查），由下面的
+            # actual_total_bytes 真实逐块计数兜底熔断。
+            read_info = copy.copy(info)
+            read_info.file_size = max_import_bytes + 2 * _ZIP_READ_CHUNK
+            try:
+                with archive.open(read_info) as src, target.open("wb") as dst:
+                    while True:
+                        chunk = src.read(_ZIP_READ_CHUNK)
+                        if not chunk:
+                            break
+                        actual_total_bytes += len(chunk)
+                        if actual_total_bytes > max_import_bytes:
+                            raise EpisodeSourceError(
+                                f"ZIP 解压后超过 {max_import_bytes // (1024 * 1024)}MB 上限"
+                            )
+                        dst.write(chunk)
+            except BaseException:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:  # pragma: no cover - 清理半成品失败不掩盖原异常
+                    pass
+                raise
     return ignored
 
 

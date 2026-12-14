@@ -6,13 +6,17 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import APIRouter, Request
 
 from typing import Any
 
 from core import panel_edit, panel_narration, review_marks
-from core.io_utils import write_json_atomic
+from core.io_utils import write_json_atomic, write_text_atomic
 from core.manifest import ManifestManager
+from web.episode_locks import ensure_episode_idle_for_edit, episode_edit_lock
 from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
     EpisodeStoryboard,
     FileResponse,
@@ -77,28 +81,30 @@ async def save_storyboard(
     episode_id: str, payload: StoryboardUpdateRequest
 ) -> dict[str, Any]:
     view = request.app.state.view
-    located = view.find_episode(episode_id)
-    if located is None:
-        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
-    series_id, episode_no = located
-    episode_dir = view.episode_dir(series_id, episode_no)
-    vision = _load_episode_vision(episode_dir)
-    if vision is None:
-        raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
-    valid_panel_ids = {panel.panel_id for panel in vision.panels}
-    storyboard_path = s3b_scenes.storyboard_path_for(episode_dir)
-    existing_storyboard = s3b_scenes.load_storyboard(storyboard_path)
-    scenes = _validate_storyboard_scenes(
-        payload.scenes,
-        valid_panel_ids,
-        existing_scenes=existing_storyboard.scenes if existing_storyboard else None,
-    )
-    # 人工保存一律标记 source="human"，此后自动流程与 reset 之外绝不覆写。
-    storyboard = EpisodeStoryboard(
-        episode_id=episode_id, source="human", scenes=scenes
-    )
-    s3b_scenes.save_storyboard(storyboard, storyboard_path)
-    return _storyboard_payload(view, storyboard, episode_id, series_id, episode_no)
+    async with _episode_edit_guard(request, episode_id) as (
+        series_id,
+        episode_no,
+        episode_dir,
+    ):
+        vision = _load_episode_vision(episode_dir)
+        if vision is None:
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
+        valid_panel_ids = {panel.panel_id for panel in vision.panels}
+        storyboard_path = s3b_scenes.storyboard_path_for(episode_dir)
+        existing_storyboard = s3b_scenes.load_storyboard(storyboard_path)
+        scenes = _validate_storyboard_scenes(
+            payload.scenes,
+            valid_panel_ids,
+            existing_scenes=existing_storyboard.scenes if existing_storyboard else None,
+        )
+        # 人工保存一律标记 source="human"，此后自动流程与 reset 之外绝不覆写。
+        storyboard = EpisodeStoryboard(
+            episode_id=episode_id, source="human", scenes=scenes
+        )
+        s3b_scenes.save_storyboard(storyboard, storyboard_path)
+        return _storyboard_payload(
+            view, storyboard, episode_id, series_id, episode_no
+        )
 
 
 @router.post("/api/episodes/{episode_id}/storyboard/reset")
@@ -263,15 +269,14 @@ async def set_panel_review(
 
     合法性与"有没有识图"无关——Stage 2 刚切完图也可以先标，方便边切边筛废格。
     """
-    view = request.app.state.view
-    located = view.find_episode(episode_id)
-    if located is None:
-        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
-    series_id, episode_no = located
-    result = review_marks.set_panel_reviewed(
-        view.episode_dir(series_id, episode_no), panel_id, bool(payload.reviewed)
-    )
-    return result
+    async with _episode_edit_guard(request, episode_id) as (
+        _series_id,
+        _episode_no,
+        episode_dir,
+    ):
+        return review_marks.set_panel_reviewed(
+            episode_dir, panel_id, bool(payload.reviewed)
+        )
 
 
 @router.put("/api/episodes/{episode_id}/panels/{panel_id}/narration")
@@ -292,35 +297,34 @@ async def set_panel_narration(
 
     撤销标注请调 ``DELETE``。
     """
-    view = request.app.state.view
-    located = view.find_episode(episode_id)
-    if located is None:
-        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
-    series_id, episode_no = located
-    episode_dir = view.episode_dir(series_id, episode_no)
-    vision = _load_episode_vision(episode_dir)
-    if vision is not None and panel_id not in {
-        str(panel.panel_id) for panel in vision.panels
-    }:
-        # 有识图结果却找不到这一格：多半是手滑写错 ID，早点拒绝别落一份脏标注。
-        raise HTTPException(status_code=404, detail=f"这一话没有这一格：{panel_id}")
-    try:
-        return panel_narration.save_panel_narration(episode_dir, panel_id, payload.text)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    async with _episode_edit_guard(request, episode_id) as (
+        _series_id,
+        _episode_no,
+        episode_dir,
+    ):
+        vision = _load_episode_vision(episode_dir)
+        if vision is not None and panel_id not in {
+            str(panel.panel_id) for panel in vision.panels
+        }:
+            # 有识图结果却找不到这一格：多半是手滑写错 ID，早点拒绝别落一份脏标注。
+            raise HTTPException(status_code=404, detail=f"这一话没有这一格：{panel_id}")
+        try:
+            return panel_narration.save_panel_narration(
+                episode_dir, panel_id, payload.text
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.delete("/api/episodes/{episode_id}/panels/{panel_id}/narration")
 async def clear_panel_narration(request: Request, episode_id: str, panel_id: str) -> dict[str, Any]:
     """撤销「这一格必须有旁白」的标注（回到按 AI 判断）。"""
-    view = request.app.state.view
-    located = view.find_episode(episode_id)
-    if located is None:
-        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
-    series_id, episode_no = located
-    return panel_narration.clear_panel_narration(
-        view.episode_dir(series_id, episode_no), panel_id
-    )
+    async with _episode_edit_guard(request, episode_id) as (
+        _series_id,
+        _episode_no,
+        episode_dir,
+    ):
+        return panel_narration.clear_panel_narration(episode_dir, panel_id)
 
 
 def _clean_characters(names: list[str]) -> list[str]:
@@ -338,90 +342,89 @@ async def flag_panel(
     request: Request,
     episode_id: str, panel_id: str, payload: PanelFlagRequest
 ) -> dict[str, Any]:
-    view = request.app.state.view
-    located = view.find_episode(episode_id)
-    if located is None:
-        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
-    series_id, episode_no = located
-    episode_dir = view.episode_dir(series_id, episode_no)
-    vision_path = episode_dir / "03_vision" / "vision.json"
-    if not vision_path.is_file():
-        # Patch v4.70：只跑到 Stage 2 时也能预先标废格／取消跳过。
-        # 画面描述与对白依赖 Stage 3 的识图结果，此刻没有可改的对象，
-        # 明确拒绝而不是静默丢弃用户输入。
-        return _flag_panel_without_vision(episode_dir, panel_id, payload)
-    data = json.loads(vision_path.read_text(encoding="utf-8"))
-    panels = data.get("panels") or []
-    matched = False
-    updated: dict[str, Any] = {}
-    for panel in panels:
-        panel_id_value = str(panel.get("panel_id") or "")
-        digits_panel = "".join(ch for ch in panel_id_value if ch.isdigit())
-        digits_target = "".join(ch for ch in panel_id if ch.isdigit())
-        if panel_id_value == panel_id or (
-            digits_panel and digits_panel == digits_target
-        ):
-            if payload.is_transition_blank is not None:
-                panel["is_transition_blank"] = bool(payload.is_transition_blank)
-            edited = False
-            if payload.scene_summary is not None:
-                panel["scene_summary"] = to_simplified_chinese(
-                    payload.scene_summary.strip()
-                )
-                edited = True
-            if payload.dialogues is not None:
-                new_dialogues: list[dict[str, Any]] = []
-                for item in payload.dialogues:
-                    text = to_simplified_chinese(item.text.strip())
-                    if not text:
-                        continue
-                    new_dialogues.append(
-                        {
-                            "speaker_guess": to_simplified_chinese(
-                                item.speaker_guess.strip()
-                            ),
-                            "text": text,
-                            "emotion": item.emotion,
-                            # Patch v4.76：原文原样带回——人工只改译文时绝不能
-                            # 顺手把校对用的原文抹掉。原文不做繁简转换。
-                            "original_text": (item.original_text or "").strip(),
-                        }
+    async with _episode_edit_guard(request, episode_id) as (
+        _series_id,
+        _episode_no,
+        episode_dir,
+    ):
+        vision_path = episode_dir / "03_vision" / "vision.json"
+        if not vision_path.is_file():
+            # Patch v4.70：只跑到 Stage 2 时也能预先标废格／取消跳过。
+            # 画面描述与对白依赖 Stage 3 的识图结果，此刻没有可改的对象，
+            # 明确拒绝而不是静默丢弃用户输入。
+            return _flag_panel_without_vision(episode_dir, panel_id, payload)
+        data = json.loads(vision_path.read_text(encoding="utf-8"))
+        panels = data.get("panels") or []
+        matched = False
+        updated: dict[str, Any] = {}
+        for panel in panels:
+            panel_id_value = str(panel.get("panel_id") or "")
+            digits_panel = "".join(ch for ch in panel_id_value if ch.isdigit())
+            digits_target = "".join(ch for ch in panel_id if ch.isdigit())
+            if panel_id_value == panel_id or (
+                digits_panel and digits_panel == digits_target
+            ):
+                if payload.is_transition_blank is not None:
+                    panel["is_transition_blank"] = bool(payload.is_transition_blank)
+                edited = False
+                if payload.scene_summary is not None:
+                    panel["scene_summary"] = to_simplified_chinese(
+                        payload.scene_summary.strip()
                     )
-                panel["dialogues"] = new_dialogues
-                edited = True
-            if payload.characters is not None:
-                # Patch v4.77：人工标记的「画面出镜人物」。规范化走 normalize
-                # 同一套口径（去空、去重、保序），不排序也不做繁简转换——
-                # 这里放的是作品角色档案里的名字，动了就会和档案对不上。
-                panel["characters"] = _clean_characters(payload.characters)
-                edited = True
-            # 人工刚亲手校对过该格 → 清除识图存疑告警。
-            if payload.clear_warnings or edited:
-                panel["vision_warnings"] = []
+                    edited = True
+                if payload.dialogues is not None:
+                    new_dialogues: list[dict[str, Any]] = []
+                    for item in payload.dialogues:
+                        text = to_simplified_chinese(item.text.strip())
+                        if not text:
+                            continue
+                        new_dialogues.append(
+                            {
+                                "speaker_guess": to_simplified_chinese(
+                                    item.speaker_guess.strip()
+                                ),
+                                "text": text,
+                                "emotion": item.emotion,
+                                # Patch v4.76：原文原样带回——人工只改译文时绝不能
+                                # 顺手把校对用的原文抹掉。原文不做繁简转换。
+                                "original_text": (item.original_text or "").strip(),
+                            }
+                        )
+                    panel["dialogues"] = new_dialogues
+                    edited = True
+                if payload.characters is not None:
+                    # Patch v4.77：人工标记的「画面出镜人物」。规范化走 normalize
+                    # 同一套口径（去空、去重、保序），不排序也不做繁简转换——
+                    # 这里放的是作品角色档案里的名字，动了就会和档案对不上。
+                    panel["characters"] = _clean_characters(payload.characters)
+                    edited = True
+                # 人工刚亲手校对过该格 → 清除识图存疑告警。
+                if payload.clear_warnings or edited:
+                    panel["vision_warnings"] = []
+                updated = {
+                    "panel_id": str(panel.get("panel_id") or panel_id),
+                    "is_transition_blank": bool(panel.get("is_transition_blank")),
+                    "scene_summary": str(panel.get("scene_summary") or ""),
+                    "dialogues": list(panel.get("dialogues") or []),
+                    "vision_warnings": list(panel.get("vision_warnings") or []),
+                    "characters": list(panel.get("characters") or []),
+                    "has_vision": True,
+                }
+                matched = True
+                break
+        if not matched:
+            raise HTTPException(status_code=404, detail=f"找不到分镜：{panel_id}")
+        write_json_atomic(vision_path, data)
+        if not updated:
             updated = {
-                "panel_id": str(panel.get("panel_id") or panel_id),
-                "is_transition_blank": bool(panel.get("is_transition_blank")),
-                "scene_summary": str(panel.get("scene_summary") or ""),
-                "dialogues": list(panel.get("dialogues") or []),
-                "vision_warnings": list(panel.get("vision_warnings") or []),
-                "characters": list(panel.get("characters") or []),
+                "panel_id": panel_id,
+                "is_transition_blank": False,
+                "scene_summary": "",
+                "dialogues": [],
+                "vision_warnings": [],
                 "has_vision": True,
             }
-            matched = True
-            break
-    if not matched:
-        raise HTTPException(status_code=404, detail=f"找不到分镜：{panel_id}")
-    write_json_atomic(vision_path, data)
-    if not updated:
-        updated = {
-            "panel_id": panel_id,
-            "is_transition_blank": False,
-            "scene_summary": "",
-            "dialogues": [],
-            "vision_warnings": [],
-            "has_vision": True,
-        }
-    return updated
+        return updated
 
 
 def _flag_panel_without_vision(
@@ -516,23 +519,203 @@ def _panel_payload(panels_dir: Path, panel_id: str) -> dict[str, Any]:
     }
 
 
+@asynccontextmanager
+async def _episode_edit_guard(
+    request: Request, episode_id: str
+) -> AsyncIterator[tuple[str, int, Path]]:
+    """Patch v4.84：单话写操作的互斥锁 + 运行态冲突防护。
+
+    先在锁外定位话次（404 不占锁），再以规范话次 ID（``series_ep_NNN``）加锁；
+    409 运行态检查放在锁内，保证检查与随后的读改写之间不会有别的写请求插队。
+    """
+    series_id, episode_no, episode_dir = _locate_episode(request, episode_id)
+    runner = getattr(request.app.state, "runner", None)
+    lock_key = episode_id
+    episode_id_fn = getattr(runner, "episode_id", None)
+    if callable(episode_id_fn):
+        lock_key = str(episode_id_fn(series_id, episode_no))
+    async with episode_edit_lock(lock_key):
+        ensure_episode_idle_for_edit(runner, lock_key)
+        yield series_id, episode_no, episode_dir
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    """读取 JSON 对象；文件缺失、损坏或不是对象时返回 ``None``（不动原文件）。"""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _sidecar_panels(data: dict[str, Any]) -> dict[str, Any]:
+    """取 sidecar 的 ``panels`` 映射；兼容早期平铺写法（跳过元字段）。"""
+    raw = data.get("panels")
+    if isinstance(raw, dict):
+        return raw
+    return {
+        str(key): value
+        for key, value in data.items()
+        if str(key) not in {"version", "panel_count"}
+    }
+
+
+def _remap_review_marks(
+    episode_dir: Path, id_mapping: dict[str, list[str]], panel_count: int
+) -> None:
+    """拆分后重映射逐格核对进度（Patch v4.84）。
+
+    * 未拆分格 → 平移后的新 ID，``at`` 等原样保留；
+    * 被拆分格 → 取消已核对（旧 mark 丢弃，新拆两格都没有 mark）；
+    * 未知 / 已过期的旧条目保守保留，不误删；
+    * 重映射后一条 mark 都没有 → 删文件（与 ``review_marks`` 语义一致）。
+    """
+    path = review_marks.review_marks_path(episode_dir)
+    data = _read_json_object(path)
+    if data is None:
+        return
+    raw = _sidecar_panels(data)
+    remapped: dict[str, Any] = {}
+    stale: list[tuple[str, Any]] = []
+    for key, value in raw.items():
+        if not isinstance(value, dict):
+            continue
+        panel_key = str(key)
+        new_ids = id_mapping.get(panel_key)
+        if new_ids is None:
+            stale.append((panel_key, value))
+        elif len(new_ids) == 1:
+            remapped[new_ids[0]] = value
+        # len(new_ids) > 1：被拆分，取消已核对标记
+    for panel_key, value in stale:
+        remapped.setdefault(panel_key, value)
+    if not remapped:
+        path.unlink(missing_ok=True)
+        return
+    write_json_atomic(
+        path,
+        {
+            "version": review_marks.REVIEW_MARKS_VERSION,
+            "panel_count": panel_count,
+            "panels": remapped,
+        },
+    )
+
+
+def _remap_panel_narration(
+    episode_dir: Path, id_mapping: dict[str, list[str]], panel_count: int
+) -> None:
+    """拆分后重映射本格旁白标注（Patch v4.84）。
+
+    * 未拆分格 → 平移后的新 ID，手写文案与 ``at`` 原样保留；
+    * 被拆分格 → 原标注迁移到拆分后的首格 ``new_ids[0]``；
+    * 未知 / 已过期的旧条目保守保留；
+    * 重映射后一条标注都没有 → 删文件。
+    """
+    path = panel_narration.panel_narration_path(episode_dir)
+    data = _read_json_object(path)
+    if data is None:
+        return
+    raw = _sidecar_panels(data)
+    remapped: dict[str, Any] = {}
+    stale: list[tuple[str, Any]] = []
+    for key, value in raw.items():
+        panel_key = str(key)
+        new_ids = id_mapping.get(panel_key)
+        if new_ids:
+            remapped[new_ids[0]] = value
+        else:
+            stale.append((panel_key, value))
+    for panel_key, value in stale:
+        remapped.setdefault(panel_key, value)
+    if not remapped:
+        path.unlink(missing_ok=True)
+        return
+    write_json_atomic(
+        path,
+        {
+            "version": panel_narration.PANEL_NARRATION_VERSION,
+            "panel_count": panel_count,
+            "panels": remapped,
+        },
+    )
+
+
+def _remap_human_storyboard(
+    episode_dir: Path, id_mapping: dict[str, list[str]]
+) -> str | None:
+    """按 ``id_mapping`` 展平替换人工分镜各幕的 ``scene.panel_ids``。
+
+    仅当 ``04_script/storyboard.json`` 存在且 ``source == "human"`` 时改写；
+    其余字段（``locked_quotes`` / ``user_note`` 等）原样不动。返回写回后的
+    文本，供调用方在 ``_reset_downstream_vision`` 删除它后恢复。
+    """
+    path = episode_dir / "04_script" / "storyboard.json"
+    data = _read_json_object(path)
+    if data is None or data.get("source") != "human":
+        return None
+    scenes = data.get("scenes")
+    if isinstance(scenes, list):
+        for scene in scenes:
+            if not isinstance(scene, dict):
+                continue
+            panel_ids = scene.get("panel_ids")
+            if not isinstance(panel_ids, list):
+                continue
+            flattened: list[Any] = []
+            for panel_id in panel_ids:
+                new_ids = id_mapping.get(str(panel_id))
+                if new_ids:
+                    flattened.extend(new_ids)
+                else:
+                    flattened.append(panel_id)
+            scene["panel_ids"] = flattened
+    write_json_atomic(path, data)
+    return path.read_text(encoding="utf-8")
+
+
+def _sync_sidecars_after_split(
+    episode_dir: Path,
+    id_mapping: dict[str, list[str]],
+    panel_count: int,
+) -> str | None:
+    """拆分成功后同步三份 sidecar，返回改写后的人工分镜文本（若有）。"""
+    if not id_mapping:
+        return None
+    _remap_review_marks(episode_dir, id_mapping, panel_count)
+    _remap_panel_narration(episode_dir, id_mapping, panel_count)
+    return _remap_human_storyboard(episode_dir, id_mapping)
+
+
+def _restore_text_file(path: Path, text: str) -> None:
+    """把此前读到的文本原子写回（用于下游 reset 删掉人工分镜后的恢复）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, text)
+
+
 @router.post("/api/episodes/{episode_id}/panels/{panel_id}/crop")
 async def crop_panel(
     request: Request, episode_id: str, panel_id: str, payload: PanelCropRequest
 ) -> dict[str, Any]:
     """框选裁剪主体并覆盖 ``02_panels`` 原图（方式 A，Patch v4.70）。"""
-    series_id, episode_no, episode_dir = _locate_episode(request, episode_id)
-    panels_dir = panel_edit.panels_dir_for(episode_dir)
-    try:
-        result = panel_edit.crop_panel_image(panels_dir, panel_id, payload.box)
-    except panel_edit.PanelEditError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    reset_downstream = _reset_downstream_vision(
-        request, series_id, episode_no, episode_dir
-    )
-    panel = _panel_payload(panels_dir, str(result.get("panel_id") or panel_id))
-    panel["has_original_backup"] = bool(result.get("has_original_backup"))
-    return {"panel": panel, "reset_downstream": reset_downstream}
+    async with _episode_edit_guard(request, episode_id) as (
+        series_id,
+        episode_no,
+        episode_dir,
+    ):
+        panels_dir = panel_edit.panels_dir_for(episode_dir)
+        try:
+            result = panel_edit.crop_panel_image(panels_dir, panel_id, payload.box)
+        except panel_edit.PanelEditError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        reset_downstream = _reset_downstream_vision(
+            request, series_id, episode_no, episode_dir
+        )
+        panel = _panel_payload(panels_dir, str(result.get("panel_id") or panel_id))
+        panel["has_original_backup"] = bool(result.get("has_original_backup"))
+        return {"panel": panel, "reset_downstream": reset_downstream}
 
 
 @router.post("/api/episodes/{episode_id}/panels/{panel_id}/restore")
@@ -540,18 +723,22 @@ async def restore_panel(
     request: Request, episode_id: str, panel_id: str
 ) -> dict[str, Any]:
     """把某一格还原成首次裁剪前的原图（Patch v4.70）。"""
-    series_id, episode_no, episode_dir = _locate_episode(request, episode_id)
-    panels_dir = panel_edit.panels_dir_for(episode_dir)
-    try:
-        panel_edit.restore_panel_image(panels_dir, panel_id)
-    except panel_edit.PanelEditError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    reset_downstream = _reset_downstream_vision(
-        request, series_id, episode_no, episode_dir
-    )
-    panel = _panel_payload(panels_dir, panel_id)
-    panel["has_original_backup"] = False
-    return {"panel": panel, "reset_downstream": reset_downstream}
+    async with _episode_edit_guard(request, episode_id) as (
+        series_id,
+        episode_no,
+        episode_dir,
+    ):
+        panels_dir = panel_edit.panels_dir_for(episode_dir)
+        try:
+            panel_edit.restore_panel_image(panels_dir, panel_id)
+        except panel_edit.PanelEditError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        reset_downstream = _reset_downstream_vision(
+            request, series_id, episode_no, episode_dir
+        )
+        panel = _panel_payload(panels_dir, panel_id)
+        panel["has_original_backup"] = False
+        return {"panel": panel, "reset_downstream": reset_downstream}
 
 
 @router.post("/api/episodes/{episode_id}/panels/{panel_id}/split")
@@ -559,42 +746,73 @@ async def split_panel(
     request: Request, episode_id: str, panel_id: str, payload: PanelSplitRequest
 ) -> dict[str, Any]:
     """横向一刀切分粘连格，并对全目录重新编号（Patch v4.70）。"""
-    series_id, episode_no, episode_dir = _locate_episode(request, episode_id)
-    panels_dir = panel_edit.panels_dir_for(episode_dir)
-    try:
-        result = panel_edit.split_panel_image(panels_dir, panel_id, payload.split_y)
-    except panel_edit.PanelEditError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    reset_downstream = _reset_downstream_vision(
-        request, series_id, episode_no, episode_dir
-    )
-    return {
-        "panel_ids": list(result.get("panel_ids") or []),
-        "panel_count": int(result.get("panel_count") or 0),
-        "split_y": float(result.get("split_y") or 0.0),
-        "can_undo": bool(result.get("can_undo")),
-        "reset_downstream": reset_downstream,
-    }
+    async with _episode_edit_guard(request, episode_id) as (
+        series_id,
+        episode_no,
+        episode_dir,
+    ):
+        panels_dir = panel_edit.panels_dir_for(episode_dir)
+        try:
+            result = panel_edit.split_panel_image(
+                panels_dir, panel_id, payload.split_y
+            )
+        except panel_edit.PanelEditError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        panel_count = int(result.get("panel_count") or 0)
+        id_mapping = {
+            str(old): [str(new) for new in new_ids]
+            for old, new_ids in (result.get("id_mapping") or {}).items()
+        }
+        human_storyboard_text = _sync_sidecars_after_split(
+            episode_dir, id_mapping, panel_count
+        )
+        reset_downstream = _reset_downstream_vision(
+            request, series_id, episode_no, episode_dir
+        )
+        if reset_downstream and human_storyboard_text is not None:
+            _restore_text_file(
+                episode_dir / "04_script" / "storyboard.json",
+                human_storyboard_text,
+            )
+        return {
+            "panel_ids": list(result.get("panel_ids") or []),
+            "panel_count": panel_count,
+            "split_y": float(result.get("split_y") or 0.0),
+            "can_undo": bool(result.get("can_undo")),
+            "reset_downstream": reset_downstream,
+        }
 
 
 @router.post("/api/episodes/{episode_id}/panels/undo-split")
 async def undo_split_panels(request: Request, episode_id: str) -> dict[str, Any]:
     """撤销最近一次横向拆分，整目录回滚（Patch v4.70）。"""
-    series_id, episode_no, episode_dir = _locate_episode(request, episode_id)
-    panels_dir = panel_edit.panels_dir_for(episode_dir)
-    try:
-        result = panel_edit.undo_split_panels(panels_dir)
-    except panel_edit.PanelEditError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    reset_downstream = _reset_downstream_vision(
-        request, series_id, episode_no, episode_dir
-    )
-    return {
-        "panel_count": int(result.get("panel_count") or 0),
-        "restored_files": int(result.get("restored_files") or 0),
-        "can_undo": False,
-        "reset_downstream": reset_downstream,
-    }
+    async with _episode_edit_guard(request, episode_id) as (
+        series_id,
+        episode_no,
+        episode_dir,
+    ):
+        panels_dir = panel_edit.panels_dir_for(episode_dir)
+        try:
+            result = panel_edit.undo_split_panels(panels_dir)
+        except panel_edit.PanelEditError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        storyboard_path = episode_dir / "04_script" / "storyboard.json"
+        storyboard_text = (
+            storyboard_path.read_text(encoding="utf-8")
+            if storyboard_path.is_file()
+            else None
+        )
+        reset_downstream = _reset_downstream_vision(
+            request, series_id, episode_no, episode_dir
+        )
+        if reset_downstream and storyboard_text is not None:
+            _restore_text_file(storyboard_path, storyboard_text)
+        return {
+            "panel_count": int(result.get("panel_count") or 0),
+            "restored_files": int(result.get("restored_files") or 0),
+            "can_undo": False,
+            "reset_downstream": reset_downstream,
+        }
 
 
 @router.post("/api/episodes/{episode_id}/vision/replace-speaker")
@@ -607,66 +825,66 @@ async def replace_vision_speaker(
     ``panel_ids`` 为空表示整话所有格；非空则只处理指定格（例如当前幕）。
     对白说话人支持 ``X(内心独白)`` / ``X（回忆）`` 等后缀的自动兼容替换。
     """
-    view = request.app.state.view
-    located = view.find_episode(episode_id)
-    if located is None:
-        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
     from_name = to_simplified_chinese(payload.from_name.strip())
     to_name = to_simplified_chinese(payload.to_name.strip())
     if not from_name or not to_name:
         raise HTTPException(status_code=400, detail="原错认名与替换名都不能为空")
     if from_name == to_name:
         raise HTTPException(status_code=400, detail="原错认名与替换名不能相同")
-    series_id, episode_no = located
-    vision_path = view.episode_dir(series_id, episode_no) / "03_vision" / "vision.json"
-    if not vision_path.is_file():
-        raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
-    data = json.loads(vision_path.read_text(encoding="utf-8"))
-    panels = data.get("panels") or []
-    target_ids = {str(item) for item in (payload.panel_ids or [])}
-    updated_panels: list[dict[str, Any]] = []
-    replaced_dialogues = 0
-    replaced_summaries = 0
-    for panel in panels:
-        panel_id_value = str(panel.get("panel_id") or "")
-        if target_ids and panel_id_value not in target_ids:
-            continue
-        changed = False
-        for bubble in panel.get("dialogues") or []:
-            speaker = str(bubble.get("speaker_guess") or "")
-            if not speaker:
+    async with _episode_edit_guard(request, episode_id) as (
+        _series_id,
+        _episode_no,
+        episode_dir,
+    ):
+        vision_path = episode_dir / "03_vision" / "vision.json"
+        if not vision_path.is_file():
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
+        data = json.loads(vision_path.read_text(encoding="utf-8"))
+        panels = data.get("panels") or []
+        target_ids = {str(item) for item in (payload.panel_ids or [])}
+        updated_panels: list[dict[str, Any]] = []
+        replaced_dialogues = 0
+        replaced_summaries = 0
+        for panel in panels:
+            panel_id_value = str(panel.get("panel_id") or "")
+            if target_ids and panel_id_value not in target_ids:
                 continue
-            if speaker == from_name:
-                bubble["speaker_guess"] = to_name
-                replaced_dialogues += 1
-                changed = True
-                continue
-            for suffix in ("(内心独白)", "（内心独白）", "(回忆)", "（回忆）"):
-                if speaker.endswith(suffix) and speaker[: -len(suffix)] == from_name:
-                    bubble["speaker_guess"] = f"{to_name}{suffix}"
+            changed = False
+            for bubble in panel.get("dialogues") or []:
+                speaker = str(bubble.get("speaker_guess") or "")
+                if not speaker:
+                    continue
+                if speaker == from_name:
+                    bubble["speaker_guess"] = to_name
                     replaced_dialogues += 1
                     changed = True
-                    break
-        summary = str(panel.get("scene_summary") or "")
-        if payload.replace_in_summary and len(from_name) >= 2 and from_name in summary:
-            panel["scene_summary"] = summary.replace(from_name, to_name)
-            replaced_summaries += 1
-            changed = True
-        if not changed:
-            continue
-        # 人工纠偏过的格子不再需要识图存疑告警。
-        panel["vision_warnings"] = []
-        updated_panels.append(
-            {
-                "panel_id": panel_id_value,
-                "is_transition_blank": bool(panel.get("is_transition_blank")),
-                "scene_summary": str(panel.get("scene_summary") or ""),
-                "dialogues": list(panel.get("dialogues") or []),
-                "vision_warnings": list(panel.get("vision_warnings") or []),
-            }
-        )
-    if updated_panels:
-        write_json_atomic(vision_path, data)
+                    continue
+                for suffix in ("(内心独白)", "（内心独白）", "(回忆)", "（回忆）"):
+                    if speaker.endswith(suffix) and speaker[: -len(suffix)] == from_name:
+                        bubble["speaker_guess"] = f"{to_name}{suffix}"
+                        replaced_dialogues += 1
+                        changed = True
+                        break
+            summary = str(panel.get("scene_summary") or "")
+            if payload.replace_in_summary and len(from_name) >= 2 and from_name in summary:
+                panel["scene_summary"] = summary.replace(from_name, to_name)
+                replaced_summaries += 1
+                changed = True
+            if not changed:
+                continue
+            # 人工纠偏过的格子不再需要识图存疑告警。
+            panel["vision_warnings"] = []
+            updated_panels.append(
+                {
+                    "panel_id": panel_id_value,
+                    "is_transition_blank": bool(panel.get("is_transition_blank")),
+                    "scene_summary": str(panel.get("scene_summary") or ""),
+                    "dialogues": list(panel.get("dialogues") or []),
+                    "vision_warnings": list(panel.get("vision_warnings") or []),
+                }
+            )
+        if updated_panels:
+            write_json_atomic(vision_path, data)
     return {
         "episode_id": episode_id,
         "updated_panels": updated_panels,

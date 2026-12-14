@@ -49,6 +49,16 @@ ORIGINALS_DIRNAME = ".originals"
 THUMBS_DIRNAME = ".thumbs"
 #: 拆分快照子目录名（``.originals/last_split_backup/``）。
 LAST_SPLIT_BACKUP_DIRNAME = "last_split_backup"
+#: 拆分快照里的话次 sidecar 备份目录名（位于拆分快照下）。
+EPISODE_SIDECARS_BACKUP_DIRNAME = "_episode_sidecars"
+#: 拆分时需要快照 / 回滚的话次 sidecar（相对话次根目录）。
+EPISODE_SIDECAR_PATHS = (
+    "panel_review_marks.json",
+    "panel_narration.json",
+    "04_script/storyboard.json",
+)
+#: Stage 2 面板图片后缀（判定 ``02_panels`` 顶层文件用）。
+PANEL_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
 
 #: 裁剪/拆分后任一边的最小像素（再小就只剩噪点，没有保留价值）。
 MIN_PANEL_EDGE_PX = 32
@@ -89,6 +99,11 @@ def has_original_backup(panels_dir: str | Path, panel_id: str) -> bool:
 
 def last_split_backup_dir(panels_dir: str | Path) -> Path:
     return originals_dir(panels_dir) / LAST_SPLIT_BACKUP_DIRNAME
+
+
+def episode_sidecars_backup_dir(panels_dir: str | Path) -> Path:
+    """拆分快照里的 sidecar 备份目录：``.originals/last_split_backup/_episode_sidecars``。"""
+    return last_split_backup_dir(panels_dir) / EPISODE_SIDECARS_BACKUP_DIRNAME
 
 
 def has_split_backup(panels_dir: str | Path) -> bool:
@@ -406,10 +421,16 @@ def _snapshot_for_split(root: Path, items: list[dict[str, Any]]) -> None:
 
     只保留最近一次（旧快照先整体删除），并连带快照单格备份目录
     ``.originals/*.png``——撤销后编号回到原样，备份的命名也必须一起回去。
+    Patch v4.84：同时把会发生编号错位的话次 sidecar（核对进度 / 本格旁白 /
+    人工镜头编排）快照到 ``_episode_sidecars/``，撤销时一起回滚。
     """
     backup = last_split_backup_dir(root)
     if backup.is_dir():
         shutil.rmtree(backup, ignore_errors=True)
+    # 旧快照清空后，_episode_sidecars 也一并消失；无论是否真的有 sidecar，
+    # 都建出这个目录作为「本次快照支持 sidecar 回滚」的标记（旧快照没有它）。
+    sidecars_dir = backup / EPISODE_SIDECARS_BACKUP_DIRNAME
+    sidecars_dir.mkdir(parents=True, exist_ok=True)
     (backup / ORIGINALS_DIRNAME).mkdir(parents=True, exist_ok=True)
     for item in items:
         try:
@@ -428,6 +449,96 @@ def _snapshot_for_split(root: Path, items: list[dict[str, Any]]) -> None:
             backup / PANELS_MANIFEST_FILENAME,
             {"panels": [dict(item) for item in items]},
         )
+    episode_root = root.parent
+    for relative in EPISODE_SIDECAR_PATHS:
+        source = episode_root / relative
+        if not source.is_file():
+            continue
+        target = sidecars_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+
+
+def _restore_episode_sidecars(root: Path) -> int:
+    """把拆分快照里的 sidecar 还原到话次根目录，返回还原的文件数。
+
+    仅当快照里存在 ``_episode_sidecars/`` 时执行（旧版本快照没有该目录，
+    无从判断拆分前是否存在这些文件，保守跳过）。备份里有就复制回去；备份里
+    没有说明拆分前不存在，把当前目标文件清理掉——覆盖「拆分后新建」场景。
+    """
+    backup = last_split_backup_dir(root)
+    sidecars_dir = backup / EPISODE_SIDECARS_BACKUP_DIRNAME
+    if not sidecars_dir.is_dir():
+        return 0
+    episode_root = root.parent
+    restored = 0
+    for relative in EPISODE_SIDECAR_PATHS:
+        target = episode_root / relative
+        saved = sidecars_dir / relative
+        if saved.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(saved, target)
+            restored += 1
+        else:
+            target.unlink(missing_ok=True)
+    return restored
+
+
+def _is_panel_or_manifest_file(path: Path) -> bool:
+    """是否是 ``02_panels`` 顶层应当被清理 / 搬运的面板图或清单。"""
+    return path.is_file() and (
+        path.suffix.lower() in PANEL_IMAGE_SUFFIXES
+        or path.name == PANELS_MANIFEST_FILENAME
+    )
+
+
+def _restore_split_snapshot(root: Path) -> None:
+    """拆分 / 撤销中途出现 ``OSError`` 时，从快照尽力恢复顶层与备份。
+
+    绝不吞掉原始异常：调用方在 ``except OSError`` 里调用本函数后继续 ``raise``。
+    恢复动作本身逐项兜底，避免二次失败遮蔽原始错误；重点是保证 ``02_panels``
+    顶层不留下半空目录（原图与 ``panels.json`` 必须完整）。
+    """
+    backup = last_split_backup_dir(root)
+    if not backup.is_dir():
+        return
+    for path in list(root.iterdir()):
+        if _is_panel_or_manifest_file(path):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    for path in backup.iterdir():
+        if path.is_file():
+            try:
+                shutil.copyfile(path, root / path.name)
+            except OSError:
+                pass
+    singles_backup = backup / ORIGINALS_DIRNAME
+    if singles_backup.is_dir():
+        singles_dir = originals_dir(root)
+        try:
+            singles_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        for path in list(singles_dir.glob("*.png")):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        for path in singles_backup.iterdir():
+            if path.is_file():
+                try:
+                    shutil.copyfile(path, singles_dir / path.name)
+                except OSError:
+                    pass
+    staging = root / ".staging_rename"
+    if staging.is_dir():
+        shutil.rmtree(staging, ignore_errors=True)
+    try:
+        _restore_episode_sidecars(root)
+    except OSError:
+        pass
 
 
 def _clear_originals_for_renamed(root: Path, keep: set[str]) -> None:
@@ -484,104 +595,116 @@ def split_panel_image(
 
     _snapshot_for_split(root, items)
 
-    # 逐格搬进 .staging/，边搬边重编号；目标格搬成上下两张。
-    staging = root / ".staging_rename"
-    if staging.is_dir():
-        shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True, exist_ok=True)
-    # 单格备份也要随编号顺延，但**不能**就地 replace 到 .originals/：
-    # 连续平移改名时 p_012 -> p_013 会先一步把还没处理的 p_013.png 覆盖掉，
-    # 后面 p_013..p_N 的「恢复原图」就全错位了。先落暂存，最后统一搬回。
-    staged_originals = staging / ORIGINALS_DIRNAME
-    staged_originals.mkdir(parents=True, exist_ok=True)
     new_items: list[dict[str, Any]] = []
     new_index = 0
     split_ids: list[str] = []
+    id_mapping: dict[str, list[str]] = {}
 
-    for item in items:
-        current_id = _entry_panel_id(item)
-        source_path = panel_image_path(root, current_id, item)
-        if current_id == target_id:
-            with Image.open(source_path) as image_obj:
-                image_obj.load()
-                top_img = image_obj.crop((0, 0, width, cut))
-                bottom_img = image_obj.crop((0, cut, width, height))
-                top_img.load()
-                bottom_img.load()
-            for part_img in (top_img, bottom_img):
-                new_index += 1
-                new_id = f"p_{new_index:03d}"
-                new_name = PANEL_FILENAME_TEMPLATE.format(index=new_index)
-                _save_image(part_img, staging / new_name)
-                entry = dict(item)
-                entry.update(
-                    {
-                        "panel_id": new_id,
-                        "image_path": str((root / new_name).resolve()),
-                        "source_slice_range": list(item.get("source_slice_range") or [0, 0]),
-                        "is_transition_blank": False,
-                    }
-                )
-                _apply_geometry(entry, part_img.width, part_img.height)
-                new_items.append(entry)
-                split_ids.append(new_id)
-            continue
+    # 逐格搬进 .staging/，边搬边重编号；目标格搬成上下两张。
+    staging = root / ".staging_rename"
+    try:
+        if staging.is_dir():
+            shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+        # 单格备份也要随编号顺延，但**不能**就地 replace 到 .originals/：
+        # 连续平移改名时 p_012 -> p_013 会先一步把还没处理的 p_013.png 覆盖掉，
+        # 后面 p_013..p_N 的「恢复原图」就全错位了。先落暂存，最后统一搬回。
+        staged_originals = staging / ORIGINALS_DIRNAME
+        staged_originals.mkdir(parents=True, exist_ok=True)
 
-        new_index += 1
-        new_id = f"p_{new_index:03d}"
-        new_name = PANEL_FILENAME_TEMPLATE.format(index=new_index)
-        if source_path.suffix.lower() == ".png":
-            shutil.copyfile(source_path, staging / new_name)
-        else:
-            # 历史 / 手工放进来的 .jpg / .webp：目标名是 p_XXX.png，
-            # 直接拷字节会让 PNG 扩展名装着 JPEG 流，交给 Pillow 真转一道。
-            with Image.open(source_path) as image_obj:
-                image_obj.load()
-                _save_image(image_obj, staging / new_name)
-        entry = dict(item)
-        entry.update(
-            {
-                "panel_id": new_id,
-                "image_path": str((root / new_name).resolve()),
-                "source_slice_range": list(item.get("source_slice_range") or [0, 0]),
-                "is_transition_blank": bool(item.get("is_transition_blank")),
-            }
-        )
-        size = _image_size(staging / new_name)
-        _apply_geometry(entry, size[0], size[1])
-        new_items.append(entry)
-        single = original_backup_path(root, current_id)
-        if single.is_file():
-            # 复制（不是移动）进暂存区：原备份要等旧图全部搬完再统一清。
-            shutil.copyfile(single, staged_originals / f"{new_id}.png")
+        for item in items:
+            current_id = _entry_panel_id(item)
+            source_path = panel_image_path(root, current_id, item)
+            if current_id == target_id:
+                with Image.open(source_path) as image_obj:
+                    image_obj.load()
+                    top_img = image_obj.crop((0, 0, width, cut))
+                    bottom_img = image_obj.crop((0, cut, width, height))
+                    top_img.load()
+                    bottom_img.load()
+                split_ids_for_item: list[str] = []
+                for part_img in (top_img, bottom_img):
+                    new_index += 1
+                    new_id = f"p_{new_index:03d}"
+                    new_name = PANEL_FILENAME_TEMPLATE.format(index=new_index)
+                    _save_image(part_img, staging / new_name)
+                    entry = dict(item)
+                    entry.update(
+                        {
+                            "panel_id": new_id,
+                            "image_path": str((root / new_name).resolve()),
+                            "source_slice_range": list(
+                                item.get("source_slice_range") or [0, 0]
+                            ),
+                            "is_transition_blank": False,
+                        }
+                    )
+                    _apply_geometry(entry, part_img.width, part_img.height)
+                    new_items.append(entry)
+                    split_ids.append(new_id)
+                    split_ids_for_item.append(new_id)
+                id_mapping[current_id] = split_ids_for_item
+                continue
 
-    # 清顶层旧图与旧清单，再把 staging 的成品搬回来（同目录 rename）。
-    for path in list(root.iterdir()):
-        if path.is_file() and (
-            path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-            or path.name == PANELS_MANIFEST_FILENAME
-        ):
-            path.unlink()
-    for path in staging.iterdir():
-        if path.is_dir():
-            continue
-        path.replace(root / path.name)
-    # 旧顶层图搬完后，旧单格备份才作废；此时再让暂存备份按新编号回填，
-    # 顺序反过来就会砸掉还没读到的备份（正是 v4.70 收口要修的 Bug）。
-    _clear_originals_for_renamed(root, set())
-    for path in staged_originals.iterdir():
-        path.replace(original_backup_path(root, path.stem))
-    staged_originals.rmdir()
-    staging.rmdir()
-    clear_all_thumb_cache(root)
+            new_index += 1
+            new_id = f"p_{new_index:03d}"
+            new_name = PANEL_FILENAME_TEMPLATE.format(index=new_index)
+            if source_path.suffix.lower() == ".png":
+                shutil.copyfile(source_path, staging / new_name)
+            else:
+                # 历史 / 手工放进来的 .jpg / .webp：目标名是 p_XXX.png，
+                # 直接拷字节会让 PNG 扩展名装着 JPEG 流，交给 Pillow 真转一道。
+                with Image.open(source_path) as image_obj:
+                    image_obj.load()
+                    _save_image(image_obj, staging / new_name)
+            entry = dict(item)
+            entry.update(
+                {
+                    "panel_id": new_id,
+                    "image_path": str((root / new_name).resolve()),
+                    "source_slice_range": list(item.get("source_slice_range") or [0, 0]),
+                    "is_transition_blank": bool(item.get("is_transition_blank")),
+                }
+            )
+            size = _image_size(staging / new_name)
+            _apply_geometry(entry, size[0], size[1])
+            new_items.append(entry)
+            id_mapping[current_id] = [new_id]
+            single = original_backup_path(root, current_id)
+            if single.is_file():
+                # 复制（不是移动）进暂存区：原备份要等旧图全部搬完再统一清。
+                shutil.copyfile(single, staged_originals / f"{new_id}.png")
 
-    _save_manifest(root, data, new_items)
+        # 清顶层旧图与旧清单，再把 staging 的成品搬回来（同目录 rename）。
+        for path in list(root.iterdir()):
+            if _is_panel_or_manifest_file(path):
+                path.unlink()
+        for path in staging.iterdir():
+            if path.is_dir():
+                continue
+            path.replace(root / path.name)
+        # 旧顶层图搬完后，旧单格备份才作废；此时再让暂存备份按新编号回填，
+        # 顺序反过来就会砸掉还没读到的备份（正是 v4.70 收口要修的 Bug）。
+        _clear_originals_for_renamed(root, set())
+        for path in staged_originals.iterdir():
+            path.replace(original_backup_path(root, path.stem))
+        staged_originals.rmdir()
+        staging.rmdir()
+        clear_all_thumb_cache(root)
+
+        _save_manifest(root, data, new_items)
+    except OSError:
+        # 清理 / 搬运中途失败：立刻用拆分前快照恢复顶层文件与 panels.json，
+        # 清掉 staging 残留，再把异常原样抛给调用方（绝不吞掉）。
+        _restore_split_snapshot(root)
+        raise
     return {
         "panel_id": split_ids[0] if split_ids else "",
         "panel_ids": split_ids,
         "panel_count": len(new_items),
         "split_y": ratio,
         "can_undo": True,
+        "id_mapping": id_mapping,
     }
 
 
@@ -591,34 +714,37 @@ def undo_split_panels(panels_dir: str | Path) -> dict[str, Any]:
     backup = last_split_backup_dir(root)
     if not has_split_backup(root):
         raise PanelEditError("没有可撤销的拆分记录")
-    for path in list(root.iterdir()):
-        if path.is_file() and (
-            path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-            or path.name == PANELS_MANIFEST_FILENAME
-        ):
-            path.unlink()
     restored = 0
-    for path in backup.iterdir():
-        if path.is_file():
-            shutil.copyfile(path, root / path.name)
-            restored += 1
-    # 单格备份也一起回滚（拆分时清掉/改了名的备份要回来）。
-    singles_backup = backup / ORIGINALS_DIRNAME
-    if singles_backup.is_dir():
-        singles_dir = originals_dir(root)
-        if singles_dir.is_dir():
-            for path in singles_dir.glob("*.png"):
-                try:
-                    path.unlink()
-                except OSError:  # pragma: no cover
-                    pass
-        singles_dir.mkdir(parents=True, exist_ok=True)
-        for path in singles_backup.iterdir():
+    try:
+        for path in list(root.iterdir()):
+            if _is_panel_or_manifest_file(path):
+                path.unlink()
+        for path in backup.iterdir():
             if path.is_file():
-                shutil.copyfile(path, singles_dir / path.name)
+                shutil.copyfile(path, root / path.name)
                 restored += 1
-    clear_all_thumb_cache(root)
-    data = load_manifest(root)
-    panel_count = len(manifest_items(data))
+        # 单格备份也一起回滚（拆分时清掉/改了名的备份要回来）。
+        singles_backup = backup / ORIGINALS_DIRNAME
+        if singles_backup.is_dir():
+            singles_dir = originals_dir(root)
+            if singles_dir.is_dir():
+                for path in singles_dir.glob("*.png"):
+                    try:
+                        path.unlink()
+                    except OSError:  # pragma: no cover
+                        pass
+            singles_dir.mkdir(parents=True, exist_ok=True)
+            for path in singles_backup.iterdir():
+                if path.is_file():
+                    shutil.copyfile(path, singles_dir / path.name)
+                    restored += 1
+        # Patch v4.84：sidecar（核对进度 / 本格旁白 / 人工编排）与图片一起回滚。
+        _restore_episode_sidecars(root)
+        clear_all_thumb_cache(root)
+        data = load_manifest(root)
+        panel_count = len(manifest_items(data))
+    except OSError:
+        _restore_split_snapshot(root)
+        raise
     shutil.rmtree(backup, ignore_errors=True)
     return {"panel_count": panel_count, "restored_files": restored, "can_undo": False}

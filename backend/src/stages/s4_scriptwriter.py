@@ -2038,6 +2038,144 @@ def _write_pronoun_report(
         )
 
 
+def _clear_pronoun_report(series_dir: str | Path | None, episode_no: int) -> None:
+    """Patch v4.84：本次定稿已无任何代词告警时，清掉上一版遗留的报告。"""
+    if series_dir is None:
+        return
+    try:
+        target = script_dir_for(series_dir, episode_no) / PRONOUN_REPORT_FILENAME
+        target.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - 清理失败只打日志，不影响定稿
+        print(f"[w2v] 清理过期代词告警失败：{exc}", file=sys.stderr)
+
+
+def _sync_pronoun_report(
+    series_dir: str | Path | None,
+    episode_no: int,
+    issues: Sequence[dict],
+) -> None:
+    """Patch v4.84：有告警写待办清单、无告警清理旧报告，供 S4 定稿统一收口。"""
+    if issues:
+        _write_pronoun_report(series_dir, episode_no, issues)
+    else:
+        _clear_pronoun_report(series_dir, episode_no)
+
+
+def _panel_narration_beats(
+    script: NarrationScript,
+    rows: Sequence[dict],
+    pre_injection_beats: Sequence[ScriptBeat],
+    *,
+    source: str | None = None,
+) -> list[ScriptBeat]:
+    """Patch v4.84：按 ``_inject_panel_narrations`` 返回的 rows 定位注入的 beat。
+
+    ``rows`` 是对外契约（已有测试逐键断言），不往里加 beat_id；这里用注入前
+    的 beat 对象集合区分「新插入」与「替换」：新插入的对象不在快照里，
+    替换发生在原有唯一独占该格的 beat 上。返回顺序与 ``script.beats`` 一致。
+    """
+    pre_ids = {id(beat) for beat in pre_injection_beats}
+    insert_panels: set[str] = set()
+    replace_panels: set[str] = set()
+    for row in rows or ():
+        if source is not None and row.get("source") != source:
+            continue
+        mode = str(row.get("mode") or "")
+        panel_id = str(row.get("panel_id") or "")
+        if not panel_id:
+            continue
+        if mode == "insert":
+            insert_panels.add(panel_id)
+        elif mode == "replace":
+            replace_panels.add(panel_id)
+    located: list[ScriptBeat] = []
+    for beat in script.beats:
+        panel_ids = [str(item) for item in (beat.target_panel_ids or [])]
+        if len(panel_ids) != 1:
+            continue
+        panel_id = panel_ids[0]
+        if id(beat) in pre_ids:
+            if panel_id in replace_panels:
+                located.append(beat)
+        elif panel_id in insert_panels:
+            located.append(beat)
+    return located
+
+
+def _sanitize_pronouns_protecting_manual(
+    script: NarrationScript,
+    manual_beats: Sequence[ScriptBeat],
+    *,
+    vision: VisionWindowOutput | None,
+    profiles: Sequence[Any],
+) -> list[dict]:
+    """Patch v4.84：注入后统一跑代词收口，但人工本格旁白原文豁免。
+
+    先把人工注入 beat 的正文临时置空（``sanitize_script_pronouns`` 会跳过
+    空文本），让整篇剧本（含 AI 补写 / 替换的 beat）在同一轮里用同一套
+    候选人物与性别档案收口，得到的 ``beat_id`` 是重编号后的最终 id；随后
+    原样恢复人工正文，保证人工原话一字不改、也不产生告警。
+    """
+    saved = [(beat, beat.narration_text) for beat in manual_beats]
+    for beat, _text in saved:
+        beat.narration_text = ""
+    try:
+        return sanitize_script_pronouns(script, vision=vision, profiles=profiles)
+    finally:
+        for beat, text in saved:
+            beat.narration_text = text
+
+
+def _refresh_inserted_narration_style(
+    script: NarrationScript,
+    pre_injection_beats: Sequence[ScriptBeat],
+    *,
+    panel_metas: Sequence[PanelMeta] = (),
+    scenes: Sequence[StoryboardScene] | None = None,
+    style_profile: StyleProfileSpec | None = None,
+    pacing_enabled: bool = False,
+) -> None:
+    """Patch v4.84：只给本格旁白新插入的 beat 补算动效与停顿。
+
+    与 Stage 4 全量链路同源：把注入后的完整 beats 转成 dict，先跑
+    :func:`apply_narrative_pacing`（仅当原本的节奏门槛满足时），再跑
+    :func:`apply_auto_motions`，最后**只把结果回写到新插入的 beat**；
+    已有 beat 的 motion / pause_after_ms 保持原样，避免二次改动。
+    """
+    pre_ids = {id(beat) for beat in pre_injection_beats}
+    inserted_indices = [
+        index
+        for index, beat in enumerate(script.beats)
+        if id(beat) not in pre_ids
+    ]
+    if not inserted_indices:
+        return
+    beats = list(script.beats)
+    beat_dicts = [beat.model_dump(mode="json") for beat in beats]
+    if pacing_enabled:
+        beat_dicts, _ = apply_narrative_pacing(
+            beat_dicts, scenes=scenes, style_profile=style_profile
+        )
+    beat_dicts, _ = apply_auto_motions(
+        beat_dicts,
+        panel_metas=panel_metas,
+        scenes=scenes,
+        style_profile=style_profile,
+    )
+    for index in inserted_indices:
+        source = beat_dicts[index]
+        beat = beats[index]
+        motion_value = str(source.get("motion") or CameraMotion.ZOOM_IN.value)
+        try:
+            beat.motion = CameraMotion(motion_value)
+        except ValueError:
+            beat.motion = CameraMotion.ZOOM_IN
+        if pacing_enabled:
+            beat.pause_after_ms = max(
+                0, min(2000, int(source.get("pause_after_ms") or 0))
+            )
+
+
 async def _inject_panel_narrations(
     script: NarrationScript,
     *,
@@ -3233,19 +3371,13 @@ async def write_episode_script(
         existing_characters=load_existing_character_profiles(series_dir),
         vision=vision,
     )
-    # Patch v4.78：人称点名收口——旁白 / 标题 / 简介 / 总结里的裸代词，
-    # 能唯一确定是谁就换成角色名，确定不了原样保留并写进 pronoun_report.json。
-    # 放在记忆收口之后：那时 characters_present 与角色档案都已对齐，消歧候选最全。
-    pronoun_issues = sanitize_script_pronouns(
-        script, vision=vision, profiles=load_existing_character_profiles(series_dir)
-    )
-    if pronoun_issues:
-        _write_pronoun_report(series_dir, context.episode_no, pronoun_issues)
     # Patch v4.79：人工在逐格检视器里标注的「本格旁白」注入。
     # 纯字卡按 v3.2 契约不进画面池，模型不会为它写句子；人工明确要讲的那几格
     # 由这里确定性补一条 beat（写了文字就原样用，只标记就让小模型补一句），
-    # 于是这一格既被讲、也作为画面出镜。放在代词收口之后：人工原话不许被改写。
-    await _inject_panel_narrations(
+    # 于是这一格既被讲、也作为画面出镜。
+    existing_profiles = load_existing_character_profiles(series_dir)
+    pre_injection_beats = list(script.beats)
+    narration_rows = await _inject_panel_narrations(
         script,
         client=client,
         model=model,
@@ -3255,12 +3387,48 @@ async def write_episode_script(
         series_dir=series_dir,
         series_title=series_title,
     )
+    # Patch v4.78 / v4.84：人称点名收口——旁白 / 标题 / 简介 / 总结里的裸代词，
+    # 能唯一确定是谁就换成角色名，确定不了原样保留并写进 pronoun_report.json。
+    # 放在注入之后统一收口：重编号后的 beat_id 与最终正文一次算准；人工本格
+    # 旁白原文豁免（不改写、不产生告警），AI 补写 / 替换的正文走同一套规则。
+    manual_narration_beats = _panel_narration_beats(
+        script, narration_rows, pre_injection_beats, source="manual"
+    )
+    pronoun_issues = _sanitize_pronouns_protecting_manual(
+        script,
+        manual_narration_beats,
+        vision=vision,
+        profiles=existing_profiles,
+    )
+    # Patch v4.84：新插入的旁白 beat 不能停在默认动效 / 零上下文停顿上——
+    # 按当前话次的分镜尺寸、启用幕与风格预设复算，只回写新插入的 beat。
+    if any(row.get("mode") == "insert" for row in narration_rows):
+        narration_panel_metas: list[PanelMeta] = []
+        if series_dir is not None:
+            try:
+                narration_panel_metas = load_episode_panel_metas(
+                    episode_dir_for(series_dir, context.episode_no)
+                )
+            except Exception as exc:  # noqa: BLE001 - 尺寸读不到按普通竖格兜底
+                print(f"[w2v] 本格旁白动效读取分镜尺寸失败：{exc}", file=sys.stderr)
+        _refresh_inserted_narration_style(
+            script,
+            pre_injection_beats,
+            panel_metas=narration_panel_metas,
+            scenes=active_scenes if scene_mode else None,
+            style_profile=style_profile,
+            pacing_enabled=len(script.beats) >= 6
+            or (scene_mode and len(active_scenes) >= 2),
+        )
     # Patch v4.50：Stage 4 产出的剧本一律不预填 tts_text。
     # 送音文本（语气词标签 / 句中停顿 / [sfx:key] / 脱敏词改写）只由
     # Stage 4B「AI 一键校正」或审核台人工编辑写入；这里强收口，
     # 即使模型违规顺手吐了 tts_text，落盘的剧本也 100% 干净。
     for beat in script.beats:
         beat.tts_text = None
+    # Patch v4.84：最终告警清单统一写一次（含 AI 注入新增）；无告警时清掉
+    # 上一版遗留的 pronoun_report.json，避免过期待办清单残留误导人工。
+    _sync_pronoun_report(series_dir, context.episode_no, pronoun_issues)
     return script
 
 
@@ -3672,5 +3840,3 @@ def build_arc_compressor(
         return text
 
     return compress
-
-

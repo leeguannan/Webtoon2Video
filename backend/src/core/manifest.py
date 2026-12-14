@@ -261,6 +261,9 @@ class ManifestManager:
         # 重跑 S1~S4 时与 script.json / ep_XXX 快照同步清理，不残留过期草稿。
         "memory_draft.json",
         "memory_audit.json",
+        # Patch v4.84：人称代词待办清单（pronoun_report.json）同属 S4 产物，
+        # 重跑 Stage 4 后旧告警清单作废，不能残留误导人工。
+        "pronoun_report.json",
     )
 
     #: Patch v4.16：Stage 5 音频合成缓存目录名。

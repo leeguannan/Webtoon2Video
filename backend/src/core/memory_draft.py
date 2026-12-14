@@ -90,7 +90,7 @@ def compute_script_memory_hash(script: NarrationScript) -> str:
 
 
 def compute_script_content_hash(script: NarrationScript) -> str:
-    """剧本**内容指纹**（Patch v4.81）：beat id + 正文 + 目标分镜。
+    """剧本**内容指纹**（Patch v4.81 / v4.84）：beat id + 正文 + 目标分镜 + 出片字段。
 
     与 :func:`compute_script_memory_hash` 的分工：那个算的是「记忆归纳相关」的
     指纹（用于判断记忆草稿是否过期），这个算的是**出片相关**的指纹——Stage 6
@@ -98,12 +98,28 @@ def compute_script_content_hash(script: NarrationScript) -> str:
     「用上一版剧本的时间轴去渲新剧本」导致音画错位。
 
     参与哈希的字段必须**逐帧影响成片**：``beat_id``（决定顺序与落点）、
-    ``narration_text``（字幕与配音文本）、``target_panel_ids``（画面）。
+    ``narration_text``（字幕文本）、``tts_text``（送音文本，内嵌 ``[sfx:key]``
+    与停顿标签）、``speaker_role``（音色路由）、``pause_after_ms``（停顿）、
+    ``motion``（运镜）、``sfx_cue``（整句音效锚点）与 ``target_panel_ids``（画面）。
+    Patch v4.84：人工在审核台只改了音效 / 停顿 / 动效 / 说话人时，旧版本指纹
+    不变会放行上一版时间轴，新版本把这些字段一并纳入。
     """
     payload = [
         [
             str(getattr(beat, "beat_id", "") or ""),
             str(getattr(beat, "narration_text", "") or ""),
+            str(getattr(beat, "tts_text", "") or ""),
+            str(getattr(beat, "speaker_role", "") or ""),
+            int(getattr(beat, "pause_after_ms", 0) or 0),
+            str(
+                getattr(
+                    getattr(beat, "motion", None),
+                    "value",
+                    getattr(beat, "motion", ""),
+                )
+                or ""
+            ),
+            str(getattr(beat, "sfx_cue", "") or ""),
             [str(item) for item in (getattr(beat, "target_panel_ids", None) or [])],
         ]
         for beat in script.beats

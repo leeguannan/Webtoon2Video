@@ -9,7 +9,7 @@ Stage 4 的纯字卡契约（v3.2 Patch 12）让白底黑字的寻人启事 / �
 这个模块在 S4 定稿之后做一次**确定性注入**（不依赖模型是否听话）：
 
 * 人工写了文字 → 生成/替换一条 beat，``target_panel_ids`` 就是这一格，
-  正文**原样使用**，不做任何改写（代词收口也已在此之前跑完）；
+  正文**原样使用**，不做任何改写（代词收口在其后执行且豁免人工原文）；
 * 人工只标记没写文字 → 由 :func:`generate_marked_narrations` 调一次小模型，
   按该格画面摘要补一句口语解说，再走同样的注入；
 * 这一格因此会**作为画面出镜**（S6 按 beat 的画面算时间轴）。
@@ -114,6 +114,20 @@ def _build_beat(panel_id: str, text: str, scene_id: str | None) -> ScriptBeat:
     )
 
 
+def _can_replace_sole_beat(beat: Any) -> bool:
+    """Patch v4.84：唯一覆盖本格的 beat 是否允许被旁白原文替换。
+
+    人工旁白 / AI 补写都是「旁白」；原来只要本格恰好一条 beat 就整句换掉，
+    会把原本是角色台词的对白 beat 静默吞掉。只有旁白 beat（``is_dialogue``
+    为假且 ``speaker_role`` 是旁白 / 空）才允许替换，其余一律改为插入新 beat，
+    完整保留原角色台词。
+    """
+    if getattr(beat, "is_dialogue", False):
+        return False
+    role = str(getattr(beat, "speaker_role", "") or "").strip().lower()
+    return role in {"", "narrator", "旁白"}
+
+
 def _insert_position(
     beats: Sequence[Any], target_order: int, order: Mapping[str, int]
 ) -> int:
@@ -170,11 +184,20 @@ def inject_marked_narrations(
             logger.warning(
                 "本格旁白超过 %d 字，已按上限截断：%s", _MAX_TEXT_CHARS, panel_id
             )
-        # 只有「恰好一条 beat 且它只讲这一格」才换正文（否则同一格被讲两遍）。
+        # 只有「恰好一条 beat、它只讲这一格、且它是旁白 beat」才换正文
+        # （否则同一格被讲两遍，或角色台词被静默吞掉）。
         # 真实话次里一格常有多条独占 beat（一句台词一条），这时换掉第一条会
         # 静默吞掉原解说——所以多条时改成插入，原有句子一句不动。
+        # Patch v4.84：即使恰好一条，若它是对白 / 角色台词 beat（非旁白；
+        # 注： ScriptBeat 当前没有 is_dialogue 字段，保护实际由 speaker_role
+        # 白名单承担，is_dialogue 兼容未来字段），也不允许替换——改为插入
+        # 新旁白 beat，原角色台词原样保留。
         sole_beats = [beat for beat in beats if _panel_ids_of(beat) == [panel_id]]
-        sole = sole_beats[0] if len(sole_beats) == 1 else None
+        sole = (
+            sole_beats[0]
+            if len(sole_beats) == 1 and _can_replace_sole_beat(sole_beats[0])
+            else None
+        )
         if sole is not None:
             sole.narration_text = text
             sole.tts_text = None

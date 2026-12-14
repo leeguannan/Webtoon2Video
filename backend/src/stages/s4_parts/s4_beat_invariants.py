@@ -55,27 +55,6 @@ _QUOTE_CHARS = ("“", "”")
 #: 否则会出现「他缓缓开口：，他顿了顿：」这种双冒号。
 _TAIL_PUNCT = "。！？；;…：:"
 
-#: 引导句尾部的说话动词（用于判断「主语 + 方式词」的结构）。
-_SPEECH_VERBS = (
-    "说道",
-    "问道",
-    "答道",
-    "喊道",
-    "骂道",
-    "笑道",
-    "喊道",
-    "开口",
-    "嘟囔",
-    "低语",
-    "解释",
-    "反问",
-    "追问",
-    "回答",
-    "说",
-    "道",
-)
-
-
 def _text(beat: Mapping[str, Any]) -> str:
     return str(beat.get("narration_text") or "").strip()
 
@@ -130,6 +109,33 @@ def _known_names(characters: Iterable[Any] | None) -> list[str]:
 def _mentions(text: str, names: Sequence[str]) -> bool:
     """正文里是否提到过这个人（按角色名 + 别名匹配）。"""
     return any(name and name in text for name in names)
+
+
+def _mentions_same_character(
+    prev_text: str, subject: str, characters: Iterable[Any] | None
+) -> bool:
+    """上一句是否已经提到「本句主语」所属的**同一个角色**。
+
+    不能拿全作品角色名判定：否则「道振冷冷地看着对面」+「徐元笑着说道：」
+    会因为上一句出现了另一个角色名「道振」而把本句主语「徐元」误删。
+    只匹配 subject 所属 profile 的 name + aliases；找不到档案时退回 ``subject in prev_text``。
+    """
+    if not subject:
+        return False
+    for profile in characters or ():
+        name = str(getattr(profile, "name", "") or "").strip()
+        aliases = {
+            str(alias or "").strip()
+            for alias in (getattr(profile, "aliases", None) or ())
+            if str(alias or "").strip()
+        }
+        if subject != name and subject not in aliases:
+            continue
+        same_character_names = sorted(
+            {item for item in (name, *aliases) if item}, key=len, reverse=True
+        )
+        return _mentions(prev_text, same_character_names)
+    return subject in prev_text
 
 
 def _split_lead_subject(text: str, names: Sequence[str]) -> tuple[str, str]:
@@ -191,13 +197,17 @@ def merge_lead_into_previous_narration(
     1. 前一条是旁白；
     2. 本条是旁白，且正文是「只有引导词」形态（以「：」收尾、正文内无句号）；
     3. 本条的**下一条是角色台词**（它确实是引出对白用的）；
-    4. 归并后正文不超过 ``max_chars``（默认 60）。
+    4. 两条属于**同一幕**（``scene_id`` 相同；都为空视为同幕）；
+    5. 归并后正文不超过 ``max_chars``（默认 60）。
 
     归并动作：
 
     * 正文 = 上一条正文（去尾标点）+ 「，」+ 本条正文；若本条的主语
-      （按角色档案表判断）已经出现在上一条正文里，则省掉本条的主语；
+      （按角色档案表判断）所属的**同一角色**已经出现在上一条正文里，则省掉本条的主语；
     * 画面 = 两条的面板**并集**（同格时并集 = 原有画面，画面零变化）；
+    * 上一条没有 ``sfx_cue`` 而本条有 → 保留本条的 ``sfx_cue``；
+    * 上一条的 ``emotion`` 为空/``neutral`` 而本条有非空非 ``neutral`` 的
+      ``emotion`` → 保留本条的 ``emotion``；
     * ``tts_text`` 置 ``None``（S4 不预填送音文本，合并后必须重出）；
     * ``pause_after_ms`` 取上一条的。
 
@@ -222,20 +232,33 @@ def merge_lead_into_previous_narration(
             and _is_narrator(nxt)
             and _looks_like_lead(nxt)
             and _is_character_dialogue(after)
+            and str(current.get("scene_id") or "") == str(nxt.get("scene_id") or "")
         ):
             lead_text = _text(nxt)
             subject, tail = _split_lead_subject(lead_text, names)
             prev_text = _text(current)
-            if subject and _mentions(prev_text, names):
-                # 主语已经在上一句出现过 → 只留方式词，避免「…金发少年，金发少年说道：」
-                tail = tail
+            if subject and _mentions_same_character(prev_text, subject, characters):
+                # 同一角色已经在上一句出现过 → 只留方式词，避免「…金发少年，金发少年说道：」
+                merged_tail = tail
             else:
-                tail = lead_text
-            joined = prev_text.rstrip(_TAIL_PUNCT + "，, ") + "，" + tail
+                merged_tail = lead_text
+            joined = prev_text.rstrip(_TAIL_PUNCT + "，, ") + "，" + merged_tail
             if len(joined) <= max_chars:
                 combined = dict(current)
                 combined["narration_text"] = joined
                 combined["tts_text"] = None
+                if not str(current.get("sfx_cue") or "").strip() and str(
+                    nxt.get("sfx_cue") or ""
+                ).strip():
+                    combined["sfx_cue"] = nxt.get("sfx_cue")
+                current_emotion = str(current.get("emotion") or "").strip().lower()
+                nxt_emotion = str(nxt.get("emotion") or "").strip()
+                if (
+                    current_emotion in {"", "neutral"}
+                    and nxt_emotion
+                    and nxt_emotion.lower() != "neutral"
+                ):
+                    combined["emotion"] = nxt_emotion
                 panels = list(_panels(current))
                 for panel_id in _panels(nxt):
                     if panel_id not in panels:

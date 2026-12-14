@@ -15,6 +15,7 @@ from core.config import CoverTextSpec, CoverTitleSpec
 from stages import episode_source
 from stages.episode_source import MAX_ZIP_BYTES as MAX_SOURCE_ZIP_BYTES
 from typing import Any
+from web.episode_locks import ensure_episode_idle_for_edit, episode_edit_lock
 from web.schemas import EpisodeSourceImportRequest, EpisodeSourceUploadRequest
 from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
     ALL_BRANDING_SLOTS,
@@ -469,6 +470,18 @@ def _require_catalog_episode(view: Any, series_id: str, episode_no: int) -> Any:
     return episode
 
 
+def _episode_id_for_source_edit(view: Any, series_id: str, episode_no: int) -> str:
+    """取某话的 ``episode_id`` 用于加锁/运行态检查；目录缺该话时回落到约定命名。"""
+    catalog = view.catalog(series_id)
+    if catalog is not None:
+        episode = next(
+            (item for item in catalog.episodes if item.episode_no == episode_no), None
+        )
+        if episode is not None and getattr(episode, "episode_id", ""):
+            return str(episode.episode_id)
+    return f"{series_id}_ep_{episode_no:03d}"
+
+
 @router.post("/api/series/{series_id}/episodes/{episode_no}/source")
 async def import_episode_source(
     request: Request,
@@ -487,17 +500,21 @@ async def import_episode_source(
     path = payload.path.strip()
     if not path:
         raise HTTPException(status_code=400, detail="请填写本地目录或 ZIP 文件路径")
-    try:
-        result = episode_source.import_episode_source(
-            view.registry.series_dir(series_id),
-            episode_no,
-            path,
-            episode_id=episode.episode_id,
-            dry_run=payload.dry_run,
-            overwrite=payload.overwrite,
-        )
-    except episode_source.EpisodeSourceError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    episode_id = episode.episode_id
+    runner = getattr(request.app.state, "runner", None)
+    async with episode_edit_lock(episode_id):
+        ensure_episode_idle_for_edit(runner, episode_id)
+        try:
+            result = episode_source.import_episode_source(
+                view.registry.series_dir(series_id),
+                episode_no,
+                path,
+                episode_id=episode.episode_id,
+                dry_run=payload.dry_run,
+                overwrite=payload.overwrite,
+            )
+        except episode_source.EpisodeSourceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     body = result.to_payload()
     body["episode"] = view.episode_item(series_id, episode_no)
     return body
@@ -526,20 +543,30 @@ async def upload_episode_source(
             status_code=400,
             detail=f"ZIP 超过 {MAX_SOURCE_ZIP_BYTES // (1024 * 1024)}MB 上限",
         )
-    with tempfile.TemporaryDirectory(prefix="w2v-source-zip-") as tmp:
-        archive = Path(tmp) / (payload.filename or f"ep_{episode_no:03d}.zip")
-        archive.write_bytes(data)
-        try:
-            result = episode_source.import_episode_source(
-                view.registry.series_dir(series_id),
-                episode_no,
-                archive,
-                episode_id=episode.episode_id,
-                dry_run=payload.dry_run,
-                overwrite=payload.overwrite,
-            )
-        except episode_source.EpisodeSourceError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    episode_id = episode.episode_id
+    runner = getattr(request.app.state, "runner", None)
+    async with episode_edit_lock(episode_id):
+        ensure_episode_idle_for_edit(runner, episode_id)
+        # 只取路径末段作为临时文件名，防止 filename 携带 ../ 或盘符逃出临时目录。
+        safe_name = Path(
+            (payload.filename or f"ep_{episode_no:03d}.zip").replace("\\", "/")
+        ).name
+        if not safe_name or safe_name in {".", ".."}:
+            safe_name = f"ep_{episode_no:03d}.zip"
+        with tempfile.TemporaryDirectory(prefix="w2v-source-zip-") as tmp:
+            archive = Path(tmp) / safe_name
+            archive.write_bytes(data)
+            try:
+                result = episode_source.import_episode_source(
+                    view.registry.series_dir(series_id),
+                    episode_no,
+                    archive,
+                    episode_id=episode.episode_id,
+                    dry_run=payload.dry_run,
+                    overwrite=payload.overwrite,
+                )
+            except episode_source.EpisodeSourceError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
     body = result.to_payload()
     body["episode"] = view.episode_item(series_id, episode_no)
     return body
@@ -553,9 +580,13 @@ async def delete_episode_source(
     view = request.app.state.view
     if series_id not in view.series_ids():
         raise HTTPException(status_code=404, detail=f"作品不存在：{series_id}")
-    removed = episode_source.delete_source(
-        view.registry.series_dir(series_id), episode_no, purge_raw=purge_raw
-    )
+    episode_id = _episode_id_for_source_edit(view, series_id, episode_no)
+    runner = getattr(request.app.state, "runner", None)
+    async with episode_edit_lock(episode_id):
+        ensure_episode_idle_for_edit(runner, episode_id)
+        removed = episode_source.delete_source(
+            view.registry.series_dir(series_id), episode_no, purge_raw=purge_raw
+        )
     if not removed:
         raise HTTPException(status_code=404, detail=f"第 {episode_no} 话没有导入素材")
     return {"series_id": series_id, "episode_no": episode_no, "removed": True}

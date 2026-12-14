@@ -69,6 +69,26 @@ _WARN_ONLY_PRONOUNS = frozenset((*_PLURAL_PRONOUNS, *_NEUTRAL_PRONOUNS))
 #: 只在单字「他」上做这层排除，`他们` 不受影响。
 _OTHER_AFTER = frozenset({"人", "处", "乡", "日", "方"})
 
+#: 固定非代词复合词（含「他」字但不是人称代词）。对单字「他」按「词内「他」与
+#: 匹配位置对齐」判定：只有词组里那个「他」正好落在当前匹配位置上才排除，
+#: 不能简单 `word in chunk`（否则同一句里别处的「吉他」会误伤句首的「他」）。
+_NON_PRONOUN_TA_WORDS = (
+    "其他",
+    "他人",
+    "他处",
+    "他乡",
+    "他日",
+    "他方",
+    "他国",
+    "他山",
+    "他杀",
+    "吉他",
+    "利他",
+    "排他",
+    "无他",
+    "维他命",
+)
+
 #: 小句边界：代词只与**本小句内**出现的名字互斥（同句不同分句仍可能是同一个人）。
 _CLAUSE_DELIM_RE = re.compile(r"[，、；;。．.!！?？：:…\n]")
 
@@ -122,6 +142,13 @@ def _is_pronoun_at(chunk: str, start: int, end: int, token: str) -> bool:
         return True
     if chunk[max(0, start - 1) : start] == "其":
         return False
+    for word in _NON_PRONOUN_TA_WORDS:
+        offset = word.find("他")
+        if offset < 0:
+            continue
+        word_start = start - offset
+        if word_start >= 0 and chunk[word_start : word_start + len(word)] == word:
+            return False
     return chunk[end : end + 1] not in _OTHER_AFTER
 
 
@@ -148,16 +175,20 @@ def _demonym_candidates(
     candidates: Sequence[str],
     genders: Mapping[str, str] | None,
 ) -> list[str]:
-    """本句的候选人物：句子里已出现的名字优先，否则回落到调用方给的集合。"""
+    """本句的候选人物：完整保留调用方给的集合（去重保序）。
+
+    不能因为句子里出现了某个名字就把其余在场角色踢出候选池：
+    「道振冲进来，随后一脚踹向他」里句内已出现「道振」，若只留道振当候选，
+    第二个小句的「他」会被误替换成同句刚倒下的那个人。保留完整候选池后，
+    同性别在场角色仍构成歧义 → 只告警、不替换。
+    """
     cleaned = [str(item).strip() for item in candidates if str(item).strip()]
     # 去重保序
     uniq: list[str] = []
     for name in cleaned:
         if name not in uniq:
             uniq.append(name)
-    haystack = "".join(iter_unquoted(text))
-    present = [name for name in uniq if name in haystack]
-    return present or uniq
+    return uniq
 
 
 def _clause_span(chunk: str, index: int) -> tuple[int, int]:

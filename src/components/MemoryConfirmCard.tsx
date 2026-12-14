@@ -167,6 +167,16 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
   const characterKeySeq = useRef(0);
   const makeCharacterKey = useCallback(() => `ch_${characterKeySeq.current++}`, []);
   const [characterKeys, setCharacterKeys] = useState<string[]>([]);
+  /**
+   * 新增伏笔行的稳定 React key（Patch v4.84 / P2-9）。
+   *
+   * 空白新伏笔行的 ``thread_id`` 都是空串，原来用 ``key={`${thread_id}-${index}`}``：
+   * 删除中间任意一行时，索引顺移会让后面行的 key 全部变化，React 卸载重建整行，
+   * 正在输入的内容与焦点随之错位。沿用角色行的做法，key 只随「行」稳定。
+   */
+  const threadKeySeq = useRef(0);
+  const makeThreadKey = useCallback(() => `th_${threadKeySeq.current++}`, []);
+  const [threadKeys, setThreadKeys] = useState<string[]>([]);
   const [newThreads, setNewThreads] = useState<PlotThread[]>([]);
   const [resolvedIds, setResolvedIds] = useState<string[]>([]);
 
@@ -191,7 +201,10 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
     setCharacters(nextCharacters);
     // 每次水合都重新发一批 key：行是全新的，旧 key 不该复用。
     setCharacterKeys(nextCharacters.map(() => makeCharacterKey()));
-    setNewThreads((draft.new_plot_threads ?? []).map((item) => ({ ...item })));
+    const nextThreads = (draft.new_plot_threads ?? []).map((item) => ({ ...item }));
+    setNewThreads(nextThreads);
+    // 空列表也重置为空数组，避免旧 key 残留。
+    setThreadKeys(nextThreads.map(() => makeThreadKey()));
     setResolvedIds([...(draft.resolved_thread_ids ?? [])]);
     setForceConfirmOpen(false);
     setAuditFromError(null);
@@ -200,7 +213,7 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
       next.memory_status === 'confirmed' &&
         (next.memory_audit?.error_count ?? 0) === 0
     );
-  }, [makeCharacterKey]);
+  }, [makeCharacterKey, makeThreadKey]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -384,9 +397,12 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
         status: 'open',
       },
     ]);
+    setThreadKeys((prev) => [...prev, makeThreadKey()]);
   };
-  const removeThread = (index: number) =>
+  const removeThread = (index: number) => {
     setNewThreads((prev) => prev.filter((_, i) => i !== index));
+    setThreadKeys((prev) => prev.filter((_, i) => i !== index));
+  };
   const toggleResolved = (threadId: string) => {
     setResolvedIds((prev) =>
       prev.includes(threadId) ? prev.filter((id) => id !== threadId) : [...prev, threadId],
@@ -555,7 +571,7 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
             {newThreads.length > 0 ? (
               <div className="space-y-2">
                 {newThreads.map((thread, index) => (
-                  <div key={`${thread.thread_id}-${index}`} className="grid grid-cols-12 gap-2">
+                  <div key={threadKeys[index] ?? `th-fallback-${index}`} className="grid grid-cols-12 gap-2">
                     <input
                       className={`${inputCls} col-span-3`}
                       placeholder="伏笔标题（必填）"
