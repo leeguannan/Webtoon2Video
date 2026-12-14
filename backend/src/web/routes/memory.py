@@ -43,6 +43,21 @@ from web.server import (  # noqa: F401  门面：复用 server.py 的模块级�
 router = APIRouter()
 
 
+def _reserved_thread_ids(
+    manager: StoryBibleManager, base: StoryBibleV2
+) -> list[str]:
+    """人工新增伏笔分配 ``tN`` 时要避开的 id 集合（Patch v4.80）。
+
+    合并写入的是 **live** 记忆体（``_merge_threads`` 的 ``existing is not None`` 分支
+    会就地改标题描述），而基线快照只是「本话之前」的那一版——已确认话次的伏笔在
+    live 里、却不在基线快照里。只按基线分配会撞上 live 的号，把别人那条伏笔的
+    标题描述改掉，所以两边都要算进来。
+    """
+    ids = [thread.thread_id for thread in base.plot_threads]
+    ids += [thread.thread_id for thread in manager.bible.plot_threads]
+    return ids
+
+
 @router.put("/api/series/{series_id}/memory")
 async def update_memory(request: Request, series_id: str, payload: MemoryUpdateRequest) -> dict[str, Any]:
     view = request.app.state.view
@@ -523,8 +538,15 @@ async def put_episode_memory_draft(
     existing = load_memory_draft(series_dir, episode_no)
     if existing is None:
         existing = build_draft_from_script(script)
+    # Patch v4.80：先把基线记忆体解析出来，人工新增伏笔分配 tN 时要避开库里已占的号
+    # （含已解决的历史伏笔——它们不在 open_threads 里，但仍占着 id）。
+    manager = StoryBibleManager(series_dir, series_id=series_id)
+    base, _ = manager.resolve_base_bible(episode_no)
     draft, edited = _apply_memory_draft_edits(
-        existing, payload, episode_no=episode_no
+        existing,
+        payload,
+        episode_no=episode_no,
+        reserved_thread_ids=_reserved_thread_ids(manager, base),
     )
     if edited and draft.status == "confirmed":
         # 已入库记忆又被人工改动：退回待确认，提醒重新走一次入库闸门。
@@ -535,8 +557,6 @@ async def put_episode_memory_draft(
     # 用合回后的临时剧本重算体检（不落 script.json，beats 保持原样）。
     preview_script = apply_draft_to_script(script, draft)
     vision = _load_episode_vision(episode_dir)
-    manager = StoryBibleManager(series_dir, series_id=series_id)
-    base, _ = manager.resolve_base_bible(episode_no)
     audit_report = audit_episode_memory(
         preview_script, base_bible=base, vision=vision
     )
@@ -592,7 +612,10 @@ async def confirm_episode_memory(
     if existing is None:
         existing = build_draft_from_script(script)
     draft, _ = _apply_memory_draft_edits(
-        existing, payload, episode_no=episode_no
+        existing,
+        payload,
+        episode_no=episode_no,
+        reserved_thread_ids=_reserved_thread_ids(manager, base),
     )
     merged_script = apply_draft_to_script(script, draft)
     # Patch v4.57.1：确认入库时**原样保留**已有 beat.tts_text。

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -97,6 +98,42 @@ def draft_path_for(series_dir: Path, episode_no: int) -> Path:
         / "04_script"
         / MEMORY_DRAFT_FILENAME
     )
+
+
+_THREAD_ID_RE = re.compile(r"^t(\d+)$")
+
+
+def allocate_thread_ids(
+    threads: list[PlotThread], *, reserved: frozenset[str] | set[str] = frozenset()
+) -> list[PlotThread]:
+    """给人工新增的伏笔补上 ``tN`` 形式的 ``thread_id``（Patch v4.80）。
+
+    背景：记忆确认卡原本只能改伏笔标题 / 描述，人工想删掉 AI 判错的伏笔或补一条
+    自己的，没有入口。放开增删后，前端新增的行没有 ``thread_id``——这个字段是
+    :meth:`StoryBibleManager._merge_threads` 的身份键，**留空或随便编号都会出事**：
+    留空写不进库，撞上既有 ``tN`` 则会被当成「更新那条已有伏笔」，把别人的标题
+    描述改掉。所以统一在后端分配「库里没有用过的下一个 ``tN``」。
+
+    ``reserved`` 传基线记忆体里已有的 id（不只是开放伏笔，被解决的历史伏笔也占号）。
+    标题为空的行视为半填的空行，直接丢弃；其余原样保留人工给过的 id。
+    """
+    kept = [item for item in threads if str(item.title or "").strip()]
+    used = {str(tid).strip() for tid in reserved if str(tid or "").strip()}
+    used.update(str(item.thread_id).strip() for item in kept if str(item.thread_id or "").strip())
+    next_index = 1
+    for tid in used:
+        matched = _THREAD_ID_RE.match(tid)
+        if matched:
+            next_index = max(next_index, int(matched.group(1)) + 1)
+    for item in kept:
+        if str(item.thread_id or "").strip():
+            continue
+        while f"t{next_index}" in used:
+            next_index += 1
+        item.thread_id = f"t{next_index}"
+        used.add(item.thread_id)
+        next_index += 1
+    return kept
 
 
 def build_draft_from_script(

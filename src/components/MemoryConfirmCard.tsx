@@ -10,7 +10,7 @@
  * 体检有 error 时「确认入库」会被后端 422 拦下，卡片改用页面内二次确认条
  * 引导「强制入库」（force_ignore_errors），全程不使用 window.confirm。
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -156,6 +156,17 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
   const [keywordsText, setKeywordsText] = useState('');
   const [presentText, setPresentText] = useState('');
   const [characters, setCharacters] = useState<CharacterProfile[]>([]);
+  /**
+   * 角色行的稳定 React key（Patch v4.80）。
+   *
+   * 原实现用 ``key={`${character.name}-${index}`}``：名字一改 key 就变，React 会把
+   * 整行输入框卸载重建，打一个字就丢焦点，人工反馈是「增加角色时输入不了文字」
+   * （实测 4 个字只进 1 个、activeElement 掉到 BODY）。key 只能随「行」稳定，
+   * 不能随输入内容变。
+   */
+  const characterKeySeq = useRef(0);
+  const makeCharacterKey = useCallback(() => `ch_${characterKeySeq.current++}`, []);
+  const [characterKeys, setCharacterKeys] = useState<string[]>([]);
   const [newThreads, setNewThreads] = useState<PlotThread[]>([]);
   const [resolvedIds, setResolvedIds] = useState<string[]>([]);
 
@@ -173,7 +184,13 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
     setSummary(draft.episode_digest?.summary ?? '');
     setKeywordsText(joinTags(draft.episode_digest?.keywords ?? []));
     setPresentText(joinTags(draft.episode_digest?.characters_present ?? []));
-    setCharacters((draft.character_updates ?? []).map((item) => ({ ...item, aliases: [...item.aliases] })));
+    const nextCharacters = (draft.character_updates ?? []).map((item) => ({
+      ...item,
+      aliases: [...item.aliases],
+    }));
+    setCharacters(nextCharacters);
+    // 每次水合都重新发一批 key：行是全新的，旧 key 不该复用。
+    setCharacterKeys(nextCharacters.map(() => makeCharacterKey()));
     setNewThreads((draft.new_plot_threads ?? []).map((item) => ({ ...item })));
     setResolvedIds([...(draft.resolved_thread_ids ?? [])]);
     setForceConfirmOpen(false);
@@ -183,7 +200,7 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
       next.memory_status === 'confirmed' &&
         (next.memory_audit?.error_count ?? 0) === 0
     );
-  }, []);
+  }, [makeCharacterKey]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -248,22 +265,26 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
           onCommitted?.();
           return;
         }
+        // Patch v4.80：人工新增的伏笔行必须填标题，否则拒绝对后端提交。
+        const blankThread = newThreads.findIndex((thread) => !thread.title.trim());
+        if (blankThread >= 0) {
+          setActionError(`第 ${blankThread + 1} 条「新增伏笔」还没填标题（描述可留空）`);
+          return;
+        }
         const payload = buildPayload();
         if (!payload) return;
         if (action === 'save') {
           const resp = await saveEpisodeMemoryDraft(episodeId, payload);
-          setData((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  // Patch v4.57.1：暂存后草稿状态可能从 confirmed 退回 pending
-                  // （已确认的草稿被改动即需重新确认），徽标要跟着走。
-                  memory_status: resp.draft.status,
-                  draft: resp.draft,
-                  memory_audit: resp.memory_audit,
-                }
-              : prev,
-          );
+          // Patch v4.80：暂存后用水合回填——后端会给新增伏笔分配 tN，卡片要显示
+          // 真实 id，否则下次提交还在用空 id（键值也会随 id 抖动）。
+          hydrate({
+            memory_status: resp.draft.status,
+            draft: resp.draft,
+            script_modified_since_draft: data.script_modified_since_draft,
+            memory_audit: resp.memory_audit,
+            open_threads: data.open_threads,
+            next_episode_id: data.next_episode_id,
+          });
           setNotice('草稿已暂存，体检已按最新编辑重算');
           // 同步刷新目录页的记忆徽标。
           onCommitted?.();
@@ -334,12 +355,38 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
         gender: 'unknown',
       },
     ]);
+    setCharacterKeys((prev) => [...prev, makeCharacterKey()]);
   };
-  const removeCharacter = (index: number) => setCharacters((prev) => prev.filter((_, i) => i !== index));
+  const removeCharacter = (index: number) => {
+    setCharacters((prev) => prev.filter((_, i) => i !== index));
+    setCharacterKeys((prev) => prev.filter((_, i) => i !== index));
+  };
 
   const updateThread = (index: number, patch: Partial<PlotThread>) => {
     setNewThreads((prev) => prev.map((item, i) => (i === index ? { ...item, ...patch } : item)));
   };
+  /**
+   * Patch v4.80：人工给「本话新增伏笔」加一条 / 删一条。
+   *
+   * 这张卡原先只能改标题与描述，AI 判错的伏笔删不掉、漏掉的补不进。
+   * 草稿里的 ``new_plot_threads`` 就是全量待入库列表：删掉＝这条不写进记忆库，
+   * 加一条＝入库时按 ``thread_id`` 追加。id 留空交给后端分配下一个空闲 ``tN``
+   * （前端自己编号会撞上库里已占的 tN，把别人的伏笔改掉）。
+   */
+  const addThread = () => {
+    setNewThreads((prev) => [
+      ...prev,
+      {
+        thread_id: '',
+        title: '',
+        description: '',
+        introduced_ep: data?.draft.episode_no ?? 0,
+        status: 'open',
+      },
+    ]);
+  };
+  const removeThread = (index: number) =>
+    setNewThreads((prev) => prev.filter((_, i) => i !== index));
   const toggleResolved = (threadId: string) => {
     setResolvedIds((prev) =>
       prev.includes(threadId) ? prev.filter((id) => id !== threadId) : [...prev, threadId],
@@ -437,7 +484,7 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
             </div>
             <div className="space-y-2">
               {characters.map((character, index) => (
-                <div key={`${character.name}-${index}`} className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5 space-y-2">
+                <div key={characterKeys[index] ?? `fallback-${index}`} className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5 space-y-2">
                   <div className="grid grid-cols-12 gap-2">
                     <input
                       className={`${inputCls} col-span-4`}
@@ -488,31 +535,62 @@ export const MemoryConfirmCard: React.FC<MemoryConfirmCardProps> = ({
             </div>
           </div>
 
-          {/* 伏笔：本话新增 + 开放伏笔解决勾选 */}
+          {/* 伏笔：本话新增（可增删）+ 开放伏笔解决勾选 */}
           <div className="space-y-2">
-            <h4 className="text-xs font-semibold text-slate-700">伏笔推进</h4>
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold text-slate-700">
+                伏笔推进
+                <span className="ml-1.5 font-normal text-slate-400">本话新增（可增删）</span>
+              </h4>
+              <button
+                type="button"
+                onClick={addThread}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50 transition-colors cursor-pointer"
+                title="AI 漏掉的伏笔可以在这补一条；标题必填，描述可留空"
+              >
+                <Plus className="w-3 h-3" />
+                新增伏笔
+              </button>
+            </div>
             {newThreads.length > 0 ? (
               <div className="space-y-2">
                 {newThreads.map((thread, index) => (
                   <div key={`${thread.thread_id}-${index}`} className="grid grid-cols-12 gap-2">
                     <input
-                      className={`${inputCls} col-span-4`}
-                      placeholder="伏笔标题"
+                      className={`${inputCls} col-span-3`}
+                      placeholder="伏笔标题（必填）"
                       value={thread.title}
                       onChange={(e) => updateThread(index, { title: e.target.value })}
                     />
                     <input
                       className={`${inputCls} col-span-8`}
-                      placeholder="伏笔描述"
+                      placeholder="伏笔描述（可留空）"
                       value={thread.description}
                       onChange={(e) => updateThread(index, { description: e.target.value })}
                     />
+                    <button
+                      type="button"
+                      onClick={() => removeThread(index)}
+                      className="col-span-1 inline-flex items-center justify-center rounded-lg border border-red-200 text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                      aria-label="删除伏笔"
+                      title="AI 理解错了？删掉就不会写进记忆库"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 ))}
               </div>
             ) : (
-              <p className="text-[11px] text-slate-400">本话无新增伏笔。</p>
+              <p className="text-[11px] text-slate-400">
+                本话无新增伏笔（AI 认定的都删掉了，或本话确实没有新伏笔）。
+              </p>
             )}
+            {status === 'confirmed' ? (
+              <p className="text-[11px] text-amber-700">
+                这一话的记忆已经入过库：这里删掉的伏笔仍在「跨话记忆库」里，删只是不再重复提交；
+                要清库到「跨话记忆库与伏笔」处理。
+              </p>
+            ) : null}
             {data.open_threads.length > 0 ? (
               <div className="rounded-lg border border-slate-200 p-2.5 space-y-1.5">
                 <p className="text-[11px] font-medium text-slate-500">勾选在本话解决的开放伏笔</p>

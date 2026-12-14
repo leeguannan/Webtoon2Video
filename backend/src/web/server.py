@@ -94,6 +94,7 @@ from core.panel_ids import panel_sort_key
 from core.memory import StoryBibleManager
 from core.memory_draft import (
     EpisodeMemoryDraft,
+    allocate_thread_ids as allocate_thread_ids,
     apply_draft_to_script,
     build_draft_from_script,
     compute_script_memory_hash,
@@ -621,11 +622,18 @@ def _apply_memory_draft_edits(
     payload: MemoryDraftUpdateRequest,
     *,
     episode_no: int,
+    reserved_thread_ids: Sequence[str] = (),
 ) -> tuple[EpisodeMemoryDraft, bool]:
     """把内联编辑合入草稿，返回（新草稿, 是否发生过编辑）。
 
     纯函数：不改写入参，非法字段交给 pydantic 校验直接抛 ValidationError，
     由 HTTP 层转 400。``episode_digest.episode_no`` 强制钉回本话防错位。
+
+    Patch v4.80：``new_plot_threads`` 现在是**全量待入库列表**——人工可以删掉 AI
+    判错的伏笔、也可以自己补一条。新增行的 ``thread_id`` 由
+    :func:`core.memory_draft.allocate_thread_ids` 分配下一个空闲 ``tN``，
+    ``reserved_thread_ids`` 传基线记忆体里已占用的 id（含已解决的历史伏笔），
+    否则会撞号并改掉别人的伏笔。
     """
     updated = draft.model_copy(deep=True)
     edited = False
@@ -643,9 +651,10 @@ def _apply_memory_draft_edits(
         ]
         edited = True
     if payload.new_plot_threads is not None:
-        updated.new_plot_threads = [
-            PlotThread.model_validate(item) for item in payload.new_plot_threads
-        ]
+        updated.new_plot_threads = allocate_thread_ids(
+            [PlotThread.model_validate(item) for item in payload.new_plot_threads],
+            reserved=set(reserved_thread_ids),
+        )
         edited = True
     if payload.resolved_thread_ids is not None:
         updated.resolved_thread_ids = [
