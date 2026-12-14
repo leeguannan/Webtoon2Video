@@ -2481,6 +2481,9 @@ def _storyboard_payload(
             "is_pure_text_card": bool(getattr(panel, "is_pure_text_card", False)),
             "non_story_type": str(getattr(panel, "non_story_type", "none") or "none"),
             "sfx_list": list(panel.sfx_list),
+            # Patch v4.77：人工在检视器里标记的「画面出镜人物」，供角色区显示与
+            # 弹窗内继续编辑（S4 的 [出镜：…] 标签读的是同一份数据）。
+            "characters": list(getattr(panel, "characters", ()) or ()),
             "timeline_type": str(getattr(panel, "timeline_type", "present") or "present"),
             "source_slice_range": (
                 list(item.get("source_slice_range") or []) if item else []

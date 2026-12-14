@@ -1163,6 +1163,13 @@ export interface StoryboardPanelInfo {
   source_slice_range?: number[];
   /** 人工是否已逐格核对过这一格（Patch v4.76）。 */
   reviewed?: boolean;
+  /**
+   * Patch v4.77：人工在检视器里标记的「画面出镜人物」（作品角色档案里的主名）。
+   *
+   * 视觉模型不产出该字段，旧话次为空。Stage 4 撰稿 Prompt 会给有标记的格
+   * 打 `[出镜：A、B]`，`s4_memory_sync` 也用它判定角色在场。
+   */
+  characters?: string[];
 }
 
 /** PATCH /episodes/{id}/panels/{panel_id}/review 的响应体（Patch v4.76）。 */
@@ -1178,6 +1185,10 @@ export interface PanelVisionUpdatePayload {
   is_transition_blank?: boolean;
   scene_summary?: string;
   dialogues?: DialogueBubble[];
+  /**
+   * Patch v4.77：人工标记的出镜人物。不传 = 保持原值，传空数组 = 显式清空。
+   */
+  characters?: string[];
   clear_warnings?: boolean;
 }
 
@@ -1188,6 +1199,8 @@ export interface PanelVisionUpdateResponse {
   scene_summary: string;
   dialogues: DialogueBubble[];
   vision_warnings: string[];
+  /** Patch v4.77：人工标记的出镜人物（旧后端没有该键时为 undefined）。 */
+  characters?: string[];
 }
 
 /** POST /episodes/{id}/vision/replace-speaker 的响应体（Patch v4.58）。 */

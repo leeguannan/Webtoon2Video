@@ -961,6 +961,17 @@ def format_panel_list(
             parts.append("[回忆/闪回]")
         elif timeline_type == "dream":
             parts.append("[梦境]")
+        # Patch v4.77：人工在逐格检视器里标记的「画面出镜人物」。
+        # 只给确定的主名，帮撰稿直接用人名而不是「金发西装男子」；
+        # 旧 vision.json 没有该字段时不打标签，Prompt 与 v4.76 完全一致。
+        # 与 [仅参考剧情·不出镜] 同口径：这格出镜的人是谁，模型说了不算。
+        characters = [
+            to_simplified_chinese(str(name)).strip()
+            for name in (getattr(panel, "characters", ()) or ())
+            if str(name).strip()
+        ]
+        if characters:
+            parts.append(f"[出镜：{'、'.join(characters)}]")
         parts.append(to_simplified_chinese(panel.scene_summary))
         if dialogues:
             parts.append(f"对白：{dialogues}")

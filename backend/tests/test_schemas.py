@@ -98,6 +98,9 @@ FIELD_LOCKS: list[tuple[type, tuple[str, ...]]] = [
             "timeline_type",
             # Patch v4.58：Stage 3 后置核查告警（默认空列表，向后兼容旧 vision.json）
             "vision_warnings",
+            # Patch v4.77：人工标记的出镜人物（默认空列表；视觉 Prompt 不产出，
+            # 旧 vision.json 与旧调用方照常工作）
+            "characters",
         ),
     ),
     (VisionWindowOutput, ("panels",)),

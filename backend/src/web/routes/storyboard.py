@@ -273,6 +273,16 @@ async def set_panel_review(
     return result
 
 
+def _clean_characters(names: list[str]) -> list[str]:
+    """Patch v4.77：出镜人物规范化——去空、去重、保序，不做繁简转换。"""
+    out: list[str] = []
+    for raw in names:
+        name = str(raw or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
 @router.patch("/api/episodes/{episode_id}/panels/{panel_id}")
 async def flag_panel(
     request: Request,
@@ -329,6 +339,12 @@ async def flag_panel(
                     )
                 panel["dialogues"] = new_dialogues
                 edited = True
+            if payload.characters is not None:
+                # Patch v4.77：人工标记的「画面出镜人物」。规范化走 normalize
+                # 同一套口径（去空、去重、保序），不排序也不做繁简转换——
+                # 这里放的是作品角色档案里的名字，动了就会和档案对不上。
+                panel["characters"] = _clean_characters(payload.characters)
+                edited = True
             # 人工刚亲手校对过该格 → 清除识图存疑告警。
             if payload.clear_warnings or edited:
                 panel["vision_warnings"] = []
@@ -338,6 +354,7 @@ async def flag_panel(
                 "scene_summary": str(panel.get("scene_summary") or ""),
                 "dialogues": list(panel.get("dialogues") or []),
                 "vision_warnings": list(panel.get("vision_warnings") or []),
+                "characters": list(panel.get("characters") or []),
                 "has_vision": True,
             }
             matched = True
@@ -366,10 +383,14 @@ def _flag_panel_without_vision(
     直接读它的 ``is_transition_blank`` 并在识图时跳过——所以在跑 S3 之前先把
     废格标好是有效的，且能让 S3 少跑几十格。
     """
-    if payload.scene_summary is not None or payload.dialogues is not None:
+    if (
+        payload.scene_summary is not None
+        or payload.dialogues is not None
+        or payload.characters is not None
+    ):
         raise HTTPException(
             status_code=400,
-            detail="请先运行 Stage 3 视觉抽取后再编辑画面描述与台词",
+            detail="请先运行 Stage 3 视觉抽取后再编辑画面描述、台词与出镜人物",
         )
     if payload.is_transition_blank is None:
         raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")

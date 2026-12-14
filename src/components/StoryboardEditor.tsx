@@ -1417,11 +1417,15 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
           const originalImageUrl =
             data?.panels_index?.[upd.panel_id]?.image_url ?? base?.image_url ?? '';
           next[upd.panel_id] = {
+            // 覆盖表只放「这一格被改过的字段」，其余（尺寸/音效/核对状态）由
+            // panelIndex 从 data.panels_index 回落——所以 characters 必须显式带上，
+            // 否则弹窗保存后角色区会退回「还没有标记人物」。
             panel_id: upd.panel_id,
             image_url: originalImageUrl,
             scene_summary: upd.scene_summary,
             dialogues: upd.dialogues,
             vision_warnings: upd.vision_warnings,
+            characters: upd.characters ?? base?.characters ?? [],
           };
         });
         return next;
@@ -1429,6 +1433,22 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
       onVisionPanelsPatched?.(updatedPanels);
     },
     [onVisionPanelsPatched, data]
+  );
+
+  /**
+   * Patch v4.77：检视器里保存「描述 / 出镜人物 / 对白归属」。
+   *
+   * 走与编排卡片同一条 PATCH 端点，成功后立刻并入本地覆盖表，
+   * 这样关掉弹窗时卡片上的摘要与对白已经是新的，不用整页刷新。
+   */
+  const savePanelInline = useCallback(
+    async (panelId: string, patch: PanelVisionUpdatePayload) => {
+      if (!onUpdatePanelVision) return null;
+      const res = await onUpdatePanelVision(episode.episode_id, panelId, patch);
+      if (res) applyVisionPatches([res]);
+      return res;
+    },
+    [onUpdatePanelVision, episode.episode_id, applyVisionPatches]
   );
 
   /** 面板索引（幕卡片要共享同一份引用，否则 memo 会失效）。 */
@@ -1443,6 +1463,10 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
       const original = base[panelId];
       const patched = visionPatches[panelId];
       merged[panelId] = {
+        // Patch v4.77 修复：纠偏响应只回「摘要/对白/告警/人物」，若只展开
+        // patched，这一格的尺寸、音效、时空标签、非剧情类型会整片消失
+        // （检视器的大图长宽比与角标都读这些字段）。先铺原始项再盖上改过的。
+        ...original,
         ...patched,
         image_url: patched.image_url || original?.image_url || '',
         // Patch v4.76：纠偏响应不带核对状态，沿用原值否则一改摘要角标就消失。
@@ -1977,6 +2001,7 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
         onToggleReviewed={handleToggleReviewed}
         isQuoteLocked={isQuoteLockedForPanel}
         onToggleQuote={toggleQuoteForPanel}
+        onSavePanel={onUpdatePanelVision ? savePanelInline : undefined}
       />
     </div>
   );

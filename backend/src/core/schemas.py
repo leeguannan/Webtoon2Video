@@ -153,6 +153,17 @@ class PanelVisionInfo(BaseModel):
     #: Patch v4.58：Stage 3 后置核查告警（性别/外貌冲突、未出场说话人等），
     #: 旧 vision.json 缺省时为空列表。
     vision_warnings: list[str] = Field(default_factory=list)
+    #: Patch v4.77：本格「画面出镜人物」——由人工在逐格检视器里标记的**确定角色名**
+    #: （作品角色档案里的主名，不是「金发西装男子」这类描述性称呼）。
+    #:
+    #: 用途有三处，全部只增不改旧行为：
+    #:   1. 检视器角色区显示——没有对白的画面格也能看到「这一格出现的是谁」；
+    #:   2. Stage 4 撰稿 Prompt 打 ``[出镜：A、B]`` 标签，旁白可以直接用确定的名字；
+    #:   3. ``s4_memory_sync`` 的角色在场判定——描述正文里出现主名同样会命中，
+    #:      这个字段是显式版，避免只靠「名称是否出现在摘要字符串里」。
+    #:
+    #: Stage 3 的视觉 Prompt **不产出**该字段（旧话次不必重跑），缺省空列表。
+    characters: list[str] = Field(default_factory=list)
 
 
 class VisionWindowOutput(BaseModel):

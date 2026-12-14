@@ -199,6 +199,9 @@ class PanelFlagRequest(BaseModel):
     is_transition_blank: bool | None = None
     scene_summary: str | None = None
     dialogues: list[PanelDialoguePatch] | None = None
+    #: Patch v4.77：人工标记的「画面出镜人物」（作品角色档案里的确定名字）。
+    #: 传空列表 = 显式清空；不传 = 保持原值。
+    characters: list[str] | None = None
     clear_warnings: bool = False
 
 
@@ -462,3 +465,6 @@ class _VisionPayload(BaseModel):
     #: 「这一格为什么会被下游跳过」。旧 vision.json 缺省为 none / False。
     non_story_type: str = "none"
     is_pure_text_card: bool = False
+    #: Patch v4.77：人工标记的出镜人物。缺了这个读取字段，即便 vision.json
+    #: 已经写入 characters，payload 也会静默回落成空列表（v4.76 踩过同样的坑）。
+    characters: list[str] = Field(default_factory=list)

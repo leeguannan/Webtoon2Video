@@ -1951,6 +1951,19 @@ def normalize_script_payload(
     return result
 
 
+def _normalize_characters(raw: object) -> list[str]:
+    """Patch v4.77：人工标记的出镜人物列表归一（去空、去重、保序）。"""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    out: list[str] = []
+    for item in items:
+        name = coerce_str(item)
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
 def normalize_panel_payload(payload: dict[str, Any], *, panel_id: str) -> dict[str, Any]:
     """把模型返回的面板 JSON 归一化到 ``PanelVisionInfo`` 契约。
 
@@ -2002,4 +2015,12 @@ def normalize_panel_payload(payload: dict[str, Any], *, panel_id: str) -> dict[s
         "timeline_type": timeline_type,
         # Patch v4.58：Stage 3 后置核查告警（模型自报或确定性核查产出）。
         "vision_warnings": coerce_str_list(payload.get("vision_warnings")),
+        # Patch v4.77：人工标记的「画面出镜人物」。视觉模型不产出该字段，
+        # 这里只做归一兜底（兼容 characters_present / visible_characters 别名），
+        # 去空去重保序，不排序——人工填的顺序就代表他心里的关注顺序。
+        "characters": _normalize_characters(
+            payload.get("characters")
+            or payload.get("characters_present")
+            or payload.get("visible_characters")
+        ),
     }

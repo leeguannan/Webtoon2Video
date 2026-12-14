@@ -17,7 +17,8 @@
 | Stage 4 镜头组范围 / 节奏 / 动效 / 记忆同步 | `backend/src/stages/s4_parts/*.py` |
 | Stage 7 滤镜 / 音频混音 / 段缓存 | `backend/src/stages/s7_parts/*.py` |
 | 审核台子组件与状态 | `src/components/studio/`（`useStudioController.tsx` 是状态中枢） |
-| 「镜头编排」逐格检视器（大图 + 描述 + 角色 + 对白原文） | `src/components/PanelInspectorModal.tsx`；入口与卡片/筛选在 `src/components/StoryboardEditor.tsx` |
+| 「镜头编排」逐格检视器（大图 + 描述 + 角色 + 对白原文，v4.77 起可在弹窗内直接改描述 / 标记出镜人物 / 改对白归属） | `src/components/PanelInspectorModal.tsx`；入口与卡片/筛选在 `src/components/StoryboardEditor.tsx` |
+| 画面出镜人物 `characters`（人工标记，进 S4 `[出镜：…]` 标签） | 契约 `backend/src/core/schemas.py` + 归一 `backend/src/core/normalize.py` + 写入 `backend/src/web/routes/storyboard.py` + Prompt 注入 `backend/src/stages/s4_scriptwriter.py`（`format_panel_list`） |
 | 逐格核对进度（`panel_review_marks.json`） | `backend/src/core/review_marks.py`（读写）+ `backend/src/web/routes/storyboard.py`（`PATCH .../panels/{panel_id}/review`） |
 | 气泡原文 `original_text` | 契约 `backend/src/core/schemas.py`（`DialogueBubble`）+ 归一 `backend/src/core/normalize.py` + Prompt `backend/prompts/vision_extract(.batch).md` |
 | Raw → Frontend 数据归一 | `src/api/adapters.ts` |
@@ -30,7 +31,7 @@
 
 ## 测试跑法（最重要）
 
-后端共 **2325** 条 pytest 用例（107 个测试文件，实测 2026-12-13），`pytest-xdist` 已装在 `backend/.venv`。
+后端共 **2338** 条 pytest 用例（109 个测试文件，实测 2026-12-13），`pytest-xdist` 已装在 `backend/.venv`。
 **开发期默认只跑快档，交付前再跑一次全量。**
 
 ```bash
@@ -52,7 +53,7 @@ cd backend
   视频编码 `libx264` 为 0 次——这些调用测的正是「裁剪后真实时长」，砍掉会丢断言，故保留。
 - `--dist loadfile` 让同一文件的用例固定在一个 worker，module 级 fixture 不重复执行，
   全量档比默认 `--dist load` 快约 1/3。
-- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 2325 条。
+- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 2338 条。
 
 前端检查：
 
@@ -73,7 +74,7 @@ cd backend && /opt/homebrew/bin/ruff check src tests
 | :--- | :--- | :--- |
 | 全量串行 `pytest` | 2194 | 约 1m50s |
 | 快档 `pytest -n auto -m "not slow"` | 2152 | 15~27s（实测 17s） |
-| 全量并发 `pytest -n auto --dist loadfile` | 2194 | 40~80s（2325 条实测 36.8s） |
+| 全量并发 `pytest -n auto --dist loadfile` | 2194 | 40~80s（2338 条实测 38.4s） |
 
 > 历史基准（v4.4x 时期、880 条时代）：全量串行 5m59s → 58s，全量并发 46s，
 > `--dist loadfile` 再快 1/3 到 30s。用例数翻倍后绝对值上升，但相对收益一致。

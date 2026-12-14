@@ -12,8 +12,14 @@
  * - 左图右文，右侧独立滚动，长对话时图片不跟着滚走；
  * - 键盘优先：`←/→` 翻格、`↑/↓` 翻幕、`空格` 标记已核对并前进、`Esc` 关闭。
  *
- * 只做"看"和"标记"，不做危险编辑：改摘要 / 拆分 / 删除仍留在编排卡片上，
- * 避免在逐格核对的高频操作里误伤编排数据。
+ * Patch v4.77：本弹窗**可以改内容**了（描述 / 出镜人物 / 对白归属），但只改
+ * 「一格之内」的三个字段，编排结构（切幕 / 换序 / 拆分 / 删除）仍然只在卡片上动：
+ * 逐格核对时最需要的是「看错了就顺手改掉」，不是重排幕。
+ *
+ * 「标记人物」按用户口径实现：**保留描述性称呼，在其后补括号真名**——
+ * `金发西装男子` → `金发西装男子（白昌宇）`。这样既不改原描述，又让
+ * `s4_memory_sync`（用「角色名是否出现在摘要里」判定在场）与撰稿 Prompt
+ * 都拿到确定的名字。
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -26,12 +32,22 @@ import {
   ImageOff,
   Lock,
   Maximize2,
+  Pencil,
   Pin,
+  Plus,
+  Save,
+  UserPlus,
   ZoomIn,
   ZoomOut,
   X,
 } from 'lucide-react';
-import type { CharacterProfile, StoryboardPanelInfo } from '../types/studio';
+import type {
+  CharacterProfile,
+  DialogueBubble,
+  PanelVisionUpdatePayload,
+  PanelVisionUpdateResponse,
+  StoryboardPanelInfo,
+} from '../types/studio';
 
 /** 与 `StoryboardEditor` 同一套说话人后缀口径：`角色(内心独白)` → `角色`。 */
 const SPEAKER_SUFFIX_RE = /\s*[（(](内心独白|回忆)[）)]\s*$/;
@@ -79,6 +95,14 @@ interface PanelInspectorModalProps {
   isQuoteLocked?: (panelId: string, quote: string) => boolean;
   /** 钉入 / 移出本幕原话。 */
   onToggleQuote?: (panelId: string, quote: string) => void;
+  /**
+   * Patch v4.77：保存本格的描述 / 出镜人物 / 对白（同一个 PATCH 端点）。
+   * 成功返回后端最新状态，失败抛错——弹窗据此决定是否退出编辑态。
+   */
+  onSavePanel?: (
+    panelId: string,
+    patch: PanelVisionUpdatePayload
+  ) => Promise<PanelVisionUpdateResponse | null>;
 }
 
 /** 把说话人匹配到作品角色档案（主名 → 别名 → 包含匹配）。 */
@@ -113,6 +137,119 @@ function clamp(value: number, low: number, high: number): number {
   return Math.min(high, Math.max(low, value));
 }
 
+/**
+ * Patch v4.77：角色选择器。
+ *
+ * 只做一件事——把一个**描述性称呼**（「金发西装男子」）落到某个**确定角色**上。
+ * 候选来自作品角色档案（主名 + 别名可搜），并同时显示性别与外貌锚点，
+ * 因为逐格核对时最常见的困惑正是「这个金发男到底是谁」。档案里没有的角色
+ * 允许直接输入（新角色先标上，稍后补档案）。
+ */
+const CharacterPicker: React.FC<{
+  profiles: CharacterProfile[];
+  title: string;
+  onPick: (name: string) => void;
+  onClose: () => void;
+}> = ({ profiles, title, onPick, onClose }) => {
+  const [query, setQuery] = useState('');
+  const keyword = query.trim().toLowerCase();
+  const matched = profiles.filter((profile) => {
+    if (!keyword) return true;
+    if (profile.name.toLowerCase().includes(keyword)) return true;
+    return (profile.aliases ?? []).some((alias) =>
+      alias.toLowerCase().includes(keyword)
+    );
+  });
+  const typed = query.trim();
+  const typedIsNew = Boolean(typed) && !profiles.some((p) => p.name === typed);
+  return (
+    <div className="absolute z-30 left-0 top-full mt-1 w-80 rounded-lg border border-slate-300 bg-white shadow-xl p-2">
+      <div className="flex items-center justify-between gap-2 mb-1.5">
+        <span className="text-[11px] font-semibold text-slate-500">{title}</span>
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+          aria-label="关闭角色选择"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+      <input
+        // eslint-disable-next-line jsx-a11y/no-autofocus
+        autoFocus
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        placeholder="搜索角色名 / 别名，回车确认"
+        className="w-full rounded border border-slate-300 px-2 py-1 text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            const first = matched[0];
+            if (first) onPick(first.name);
+            else if (typed) onPick(typed);
+          }
+        }}
+      />
+      <div className="mt-1 max-h-56 overflow-y-auto">
+        {matched.length === 0 && !typed && (
+          <p className="px-1 py-2 text-[11px] text-slate-400">
+            作品还没有登记角色档案，可直接输入名字
+          </p>
+        )}
+        {matched.map((profile) => (
+          <button
+            key={profile.name}
+            type="button"
+            onClick={() => onPick(profile.name)}
+            className="w-full text-left rounded px-1.5 py-1 hover:bg-slate-100 cursor-pointer"
+          >
+            <span className="text-xs font-medium text-slate-800">{profile.name}</span>
+            {(profile.aliases ?? []).length > 0 && (
+              <span className="ml-1 text-[10px] text-slate-400">
+                （{profile.aliases!.slice(0, 3).join('、')}）
+              </span>
+            )}
+            <span className="ml-1 text-[10px] text-slate-500">
+              {[genderLabel(profile.gender), profile.visual_traits]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          </button>
+        ))}
+        {typedIsNew && (
+          <button
+            type="button"
+            onClick={() => onPick(typed)}
+            className="w-full text-left rounded px-1.5 py-1 text-[11px] text-amber-700 hover:bg-amber-50 cursor-pointer"
+          >
+            用「{typed}」（档案里还没有这个名字）
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Patch v4.77：编辑态「有没有改动」的比较键。
+ *
+ * 只比人工能改到的字段（描述 / 出镜人物 / 说话人+译文+原文），不比音效、告警、
+ * 尺寸这些本弹窗不让改的东西——否则一次「打开又关掉」也会被当成未保存修改。
+ */
+function charactersKey(list?: string[]): string {
+  return (list ?? []).join('\u0000');
+}
+
+function dialoguesKey(list?: DialogueBubble[]): string {
+  return (list ?? [])
+    .map(
+      (item) =>
+        `${item.speaker_guess ?? ''}\u0001${item.text ?? ''}\u0001${item.original_text ?? ''}`
+    )
+    .join('\u0000');
+}
+
 export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
   open,
   onClose,
@@ -125,6 +262,7 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
   onToggleReviewed,
   isQuoteLocked,
   onToggleQuote,
+  onSavePanel,
 }) => {
   const panelId = panelIds[index] ?? '';
   const info = panelIndex[panelId];
@@ -142,11 +280,34 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
   const [notice, setNotice] = useState('');
   const stageRef = useRef<HTMLDivElement | null>(null);
 
+  // ---- Patch v4.77：一格之内的内容编辑（描述 / 出镜人物 / 对白归属）----
+  const [editing, setEditing] = useState(false);
+  const [summaryDraft, setSummaryDraft] = useState('');
+  const [charactersDraft, setCharactersDraft] = useState<string[]>([]);
+  const [dialoguesDraft, setDialoguesDraft] = useState<DialogueBubble[]>([]);
+  const [savingEdit, setSavingEdit] = useState(false);
+  /** 角色选择器开在哪：描述区的「标记角色」/ 角色区的「标记出镜人物」。 */
+  const [pickerFor, setPickerFor] = useState<'summary' | 'characters' | null>(null);
+  const summaryRef = useRef<HTMLTextAreaElement | null>(null);
+  /** 描述区当前选中的片段（非空时才允许「标记为角色」）。 */
+  const [summarySelection, setSummarySelection] = useState('');
+
+  const dirty =
+    editing &&
+    (summaryDraft.trim() !== (info?.scene_summary ?? '').trim() ||
+      charactersKey(charactersDraft) !== charactersKey(info?.characters) ||
+      dialoguesKey(dialoguesDraft) !== dialoguesKey(info?.dialogues));
+
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setFullLoaded(false);
     setNotice('');
+    // Patch v4.77：换格一律退出编辑态（翻格时有未保存改动会被 go() 拦住，
+    // 走到这里说明要么已保存、要么用户明确放弃）。
+    setEditing(false);
+    setPickerFor(null);
+    setSummarySelection('');
   }, [panelId]);
 
   const canPrev = index > 0;
@@ -155,9 +316,14 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
   const go = useCallback(
     (next: number) => {
       if (next < 0 || next >= panelIds.length) return;
+      // Patch v4.77：编辑态下不许直接翻走——草稿留在弹窗里，翻走就再也拿不回来。
+      if (dirty) {
+        setNotice('这一格有未保存的修改：先「保存」或「放弃」再翻格');
+        return;
+      }
       onSelectIndex(next);
     },
-    [onSelectIndex, panelIds.length]
+    [onSelectIndex, panelIds.length, dirty]
   );
 
   /** 跳到同一幕里的上/下一幕的首格（`↑/↓`）。 */
@@ -236,13 +402,153 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
     }
   }, [info, panelId, scene]);
 
+  // ---- Patch v4.77：编辑动作 ----
+  const beginEdit = useCallback(() => {
+    setSummaryDraft(info?.scene_summary ?? '');
+    setCharactersDraft([...(info?.characters ?? [])]);
+    setDialoguesDraft((info?.dialogues ?? []).map((item) => ({ ...item })));
+    setSummarySelection('');
+    setPickerFor(null);
+    setEditing(true);
+    setNotice('编辑中：改完按「保存」或 ⌘/Ctrl+Enter');
+  }, [info?.scene_summary, info?.characters, info?.dialogues]);
+
+  const cancelEdit = useCallback(() => {
+    if (dirty && !window.confirm('放弃这一格的修改？')) return;
+    setEditing(false);
+    setPickerFor(null);
+    setSummarySelection('');
+    setNotice('');
+  }, [dirty]);
+
+  const saveEdit = useCallback(async () => {
+    if (!onSavePanel || !panelId) return;
+    setSavingEdit(true);
+    try {
+      const patch: PanelVisionUpdatePayload = {
+        scene_summary: summaryDraft,
+        characters: charactersDraft,
+        dialogues: dialoguesDraft.map((item) => ({
+          speaker_guess: item.speaker_guess ?? '',
+          text: item.text ?? '',
+          emotion: item.emotion ?? 'calm',
+          original_text: item.original_text ?? '',
+        })),
+        // 人工刚亲手校对过这一格 → 清掉识图存疑告警（与编排卡片的保存口径一致）。
+        clear_warnings: true,
+      };
+      const res = await onSavePanel(panelId, patch);
+      if (res) {
+        setEditing(false);
+        setPickerFor(null);
+        setNotice('已保存：出镜人物会带进 Stage 4 撰稿');
+      }
+    } catch (err) {
+      setNotice(`保存失败：${(err as Error)?.message ?? '未知错误'}`);
+    } finally {
+      setSavingEdit(false);
+    }
+  }, [onSavePanel, panelId, summaryDraft, charactersDraft, dialoguesDraft]);
+
+  const addCharacter = useCallback((name: string) => {
+    const clean = name.trim();
+    if (!clean) {
+      setPickerFor(null);
+      return;
+    }
+    setCharactersDraft((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+    setPickerFor(null);
+  }, []);
+
+  const removeCharacter = useCallback((name: string) => {
+    setCharactersDraft((prev) => prev.filter((item) => item !== name));
+  }, []);
+
+  /**
+   * 把描述里选中的一段标记成确定角色：**保留原描述、在后面补括号真名**。
+   *
+   * 用户口径：`金发西装男子` → `金发西装男子（白昌宇）`。之所以不直接把
+   * 描述性称呼替换成名字，是因为那样一改就丢掉了「长什么样」这条
+   * `s4_memory_sync` 用来认外貌锚点的线索。
+   */
+  const markCharacterInSummary = useCallback(
+    (name: string) => {
+      const clean = name.trim();
+      if (!clean) {
+        setPickerFor(null);
+        return;
+      }
+      const area = summaryRef.current;
+      const start = area?.selectionStart ?? summaryDraft.length;
+      const end = area?.selectionEnd ?? start;
+      const selected = summaryDraft.slice(start, end).trim();
+      const snippet = selected ? `${selected}（${clean}）` : clean;
+      setSummaryDraft(
+        summaryDraft.slice(0, start) + snippet + summaryDraft.slice(end)
+      );
+      setCharactersDraft((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+      setSummarySelection('');
+      setPickerFor(null);
+      requestAnimationFrame(() => {
+        if (!area) return;
+        area.focus();
+        const caret = start + snippet.length;
+        area.setSelectionRange(caret, caret);
+      });
+    },
+    [summaryDraft]
+  );
+
+  const updateDialogue = useCallback(
+    (index: number, patch: Partial<DialogueBubble>) => {
+      setDialoguesDraft((prev) =>
+        prev.map((item, i) => (i === index ? { ...item, ...patch } : item))
+      );
+    },
+    []
+  );
+
+  /**
+   * 追踪描述区当前选中的片段。
+   *
+   * 不能只靠 textarea 的 `onSelect`：受控 textarea 上它并不总触发（实测键盘
+   * 框选后事件没到 React），而「选中一段 → 标成角色」正是这里的核心交互。
+   * 用 document 级 `selectionchange` 兜底，只在焦点确实落在描述框里时记录。
+   */
+  useEffect(() => {
+    if (!editing) return;
+    const onSelectionChange = () => {
+      const el = summaryRef.current;
+      if (!el || document.activeElement !== el) return;
+      setSummarySelection(
+        el.value.slice(el.selectionStart, el.selectionEnd).trim()
+      );
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => document.removeEventListener('selectionchange', onSelectionChange);
+  }, [editing]);
+
   // ---- 键盘 ----
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName;
-      // 焦点在输入框里时全部让给光标（弹窗内以后若加编辑框，这条是必须的）。
+      // Patch v4.77：编辑态只保留 ⌘/Ctrl+Enter 保存与 Esc 放弃，其余快捷键让路——
+      // 否则「刚点完角色 chip、焦点离开输入框」时按空格会把格子误标成已核对。
+      if (editing) {
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          void saveEdit();
+          return;
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          cancelEdit();
+        }
+        return;
+      }
+      // 焦点在输入框里时全部让给光标。
       if (tag === 'TEXTAREA' || tag === 'INPUT' || target?.isContentEditable) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
 
@@ -317,6 +623,9 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
     goScene,
     goNextUnreviewed,
     toggleReviewed,
+    editing,
+    saveEdit,
+    cancelEdit,
   ]);
 
   // ---- 滚轮缩放（必须用非 passive 的原生监听，否则 preventDefault 会被忽略）----
@@ -445,6 +754,40 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {editing ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void saveEdit()}
+                  disabled={savingEdit}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-blue-600 text-white border border-blue-600 hover:bg-blue-700 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  title="保存本格修改（⌘/Ctrl+Enter）"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {savingEdit ? '保存中…' : '保存'}
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelEdit}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 cursor-pointer"
+                  title="放弃本格修改（Esc）"
+                >
+                  放弃
+                </button>
+              </>
+            ) : (
+              onSavePanel && (
+                <button
+                  type="button"
+                  onClick={beginEdit}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 cursor-pointer"
+                  title="编辑这一格的画面描述、出镜人物与对白归属"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  编辑
+                </button>
+              )
+            )}
             <button
               type="button"
               onClick={() => void toggleReviewed()}
@@ -594,24 +937,182 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
           {/* 右：文字信息（独立滚动，图片不跟着滚） */}
           <div className="min-h-0 overflow-y-auto border-t lg:border-t-0 lg:border-l border-slate-200 bg-slate-50">
             <section className="px-4 py-3 bg-white border-b border-slate-200">
-              <h3 className="text-[11px] font-semibold text-slate-500 tracking-wide">
-                画面描述
-              </h3>
-              <p className="mt-1 text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
-                {info?.scene_summary?.trim() || (
-                  <span className="text-slate-400">（这一格还没有画面描述）</span>
+              <div className="flex items-baseline justify-between gap-2">
+                <h3 className="text-[11px] font-semibold text-slate-500 tracking-wide">
+                  画面描述
+                </h3>
+                {editing && (
+                  <span className="text-[11px] text-slate-400">
+                    改完记得保存（会影响 Stage 4 旁白）
+                  </span>
                 )}
-              </p>
+              </div>
+              {editing ? (
+                <div className="relative mt-1.5 space-y-1.5">
+                  <textarea
+                    ref={summaryRef}
+                    value={summaryDraft}
+                    onChange={(event) => setSummaryDraft(event.target.value)}
+                    onSelect={(event) => {
+                      const el = event.currentTarget;
+                      setSummarySelection(
+                        summaryDraft.slice(el.selectionStart, el.selectionEnd).trim()
+                      );
+                    }}
+                    rows={5}
+                    className="w-full rounded border border-slate-300 px-2 py-1.5 text-sm leading-relaxed text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    placeholder="这一格画的是什么、谁在做什么"
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPickerFor(pickerFor === 'summary' ? null : 'summary')
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                      title="先在上面选中「金发西装男子」这类称呼，再点这里选确定角色；没选中就在光标处插入角色名"
+                    >
+                      <UserPlus className="w-3 h-3" />
+                      {summarySelection
+                        ? `标记「${summarySelection.slice(0, 12)}${summarySelection.length > 12 ? '…' : ''}」为角色`
+                        : '插入角色名'}
+                    </button>
+                    <span className="text-[11px] text-slate-400">
+                      标注写成「描述（角色名）」，原描述不删
+                    </span>
+                  </div>
+                  {pickerFor === 'summary' && (
+                    <CharacterPicker
+                      profiles={characterProfiles ?? []}
+                      title="这一段说的是哪个角色？"
+                      onPick={markCharacterInSummary}
+                      onClose={() => setPickerFor(null)}
+                    />
+                  )}
+                </div>
+              ) : (
+                <p className="mt-1 text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
+                  {info?.scene_summary?.trim() || (
+                    <span className="text-slate-400">（这一格还没有画面描述）</span>
+                  )}
+                </p>
+              )}
             </section>
 
             <section className="px-4 py-3 bg-white border-b border-slate-200">
-              <h3 className="text-[11px] font-semibold text-slate-500 tracking-wide">
-                角色
-              </h3>
+              <div className="flex items-baseline justify-between gap-2">
+                <h3 className="text-[11px] font-semibold text-slate-500 tracking-wide">
+                  角色
+                </h3>
+                {editing && (
+                  <span className="text-[11px] text-slate-400">
+                    出镜人物会写进 Stage 4 Prompt
+                  </span>
+                )}
+              </div>
+
+              {/* 出镜人物：人工标记的确定角色（没有对白的画面格也看得到） */}
+              {editing ? (
+                <div className="relative mt-1.5 flex flex-wrap items-center gap-1.5">
+                  {charactersDraft.length === 0 && (
+                    <span className="text-xs text-slate-400">还没有标记出镜人物</span>
+                  )}
+                  {charactersDraft.map((name) => {
+                    const profile = characterProfiles
+                      ? matchCharacter(name, characterProfiles)
+                      : undefined;
+                    return (
+                      <span
+                        key={name}
+                        className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 pl-2 pr-1 py-0.5"
+                      >
+                        <span className="text-xs font-medium text-emerald-800">
+                          {name}
+                        </span>
+                        {profile && (
+                          <span className="text-[10px] text-emerald-700">
+                            {[genderLabel(profile.gender), profile.visual_traits]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => removeCharacter(name)}
+                          className="p-0.5 text-emerald-600 hover:text-emerald-900 cursor-pointer"
+                          aria-label={`移除出镜人物 ${name}`}
+                          title="从本格移除"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPickerFor(pickerFor === 'characters' ? null : 'characters')
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border border-slate-300 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                    title="标记这一格画面里出现的是哪个确认角色"
+                  >
+                    <Plus className="w-3 h-3" />
+                    标记出镜人物
+                  </button>
+                  {pickerFor === 'characters' && (
+                    <CharacterPicker
+                      profiles={characterProfiles ?? []}
+                      title="这一格出镜的是谁？"
+                      onPick={addCharacter}
+                      onClose={() => setPickerFor(null)}
+                    />
+                  )}
+                </div>
+              ) : (
+                ((info?.characters?.length ?? 0) > 0 || speakers.length === 0) && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    {(info?.characters ?? []).map((name) => {
+                      const profile = characterProfiles
+                        ? matchCharacter(name, characterProfiles)
+                        : undefined;
+                      return (
+                        <span
+                          key={name}
+                          className="inline-flex items-baseline gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5"
+                        >
+                          <span className="text-xs font-medium text-emerald-800">
+                            {name}
+                          </span>
+                          {profile && (
+                            <span className="text-[10px] text-emerald-700">
+                              {[genderLabel(profile.gender), profile.visual_traits]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          )}
+                        </span>
+                      );
+                    })}
+                    {(info?.characters?.length ?? 0) === 0 && speakers.length === 0 && (
+                      <span className="text-xs text-slate-400">
+                        {blank ? '过渡页 / 非剧情页，没有角色' : '这一格还没有标记人物'}
+                      </span>
+                    )}
+                  </div>
+                )
+              )}
+
+              {/* 说话人：来自对白（人工改说话人会同步到对白区） */}
               {speakers.length === 0 ? (
-                <p className="mt-1 text-xs text-slate-400">
-                  {blank ? '过渡页 / 非剧情页，没有角色' : '这一格没有识别到说话人'}
-                </p>
+                editing ? null : (
+                  <p className="mt-1.5 text-xs text-slate-400">
+                    {blank
+                      ? '过渡页 / 非剧情页，没有说话人'
+                      : (info?.characters?.length ?? 0) > 0
+                        ? '这一格没有对白（人物已在上面标记）'
+                        : '这一格没有识别到说话人'}
+                  </p>
+                )
               ) : (
                 <ul className="mt-1.5 space-y-1.5">
                   {speakers.map((speaker) => (
@@ -643,6 +1144,21 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
             </section>
 
             <section className="px-4 py-3 bg-white border-b border-slate-200">
+              <datalist id="inspector-character-names">
+                {(characterProfiles ?? []).map((profile) => (
+                  <option key={profile.name} value={profile.name} />
+                ))}
+                {speakers
+                  .filter(
+                    (speaker) =>
+                      !(characterProfiles ?? []).some(
+                        (profile) => profile.name === speaker.name
+                      )
+                  )
+                  .map((speaker) => (
+                    <option key={`sp-${speaker.name}`} value={speaker.name} />
+                  ))}
+              </datalist>
               <div className="flex items-baseline justify-between gap-2">
                 <h3 className="text-[11px] font-semibold text-slate-500 tracking-wide">
                   对白（原文 / 译文）
@@ -653,7 +1169,56 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
                   </span>
                 )}
               </div>
-              {(info?.dialogues?.length ?? 0) === 0 ? (
+              {editing ? (
+                dialoguesDraft.length === 0 ? (
+                  <p className="mt-1 text-xs text-slate-400">这一格没有对白</p>
+                ) : (
+                  <ul className="mt-2 space-y-2">
+                    {dialoguesDraft.map((dialogue, i) => (
+                      <li
+                        key={`edit-${i}`}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 space-y-1.5"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            value={dialogue.speaker_guess ?? ''}
+                            onChange={(event) =>
+                              updateDialogue(i, { speaker_guess: event.target.value })
+                            }
+                            list="inspector-character-names"
+                            placeholder="说话人"
+                            className="w-40 rounded border border-slate-300 px-1.5 py-0.5 text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                          />
+                          <span className="text-[10px] text-slate-400">
+                            第 {i + 1} 句
+                          </span>
+                          <span className="ml-auto text-[10px] text-slate-400">
+                            改说话人会改变 Stage 4/5 的角色归属
+                          </span>
+                        </div>
+                        <textarea
+                          value={dialogue.text ?? ''}
+                          onChange={(event) =>
+                            updateDialogue(i, { text: event.target.value })
+                          }
+                          rows={2}
+                          placeholder="译文（字幕与配音都读这一行）"
+                          className="w-full rounded border border-slate-300 px-1.5 py-1 text-sm text-slate-900 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        />
+                        <input
+                          value={dialogue.original_text ?? ''}
+                          onChange={(event) =>
+                            updateDialogue(i, { original_text: event.target.value })
+                          }
+                          placeholder="原文（外语原句，留空表示未采集）"
+                          lang="und"
+                          className="w-full rounded border border-indigo-200 bg-indigo-50/40 px-1.5 py-1 text-xs text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                )
+              ) : (info?.dialogues?.length ?? 0) === 0 ? (
                 <p className="mt-1 text-xs text-slate-400">这一格没有对白</p>
               ) : (
                 <ul className="mt-2 space-y-2">
@@ -714,9 +1279,10 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
                   音效
                 </h3>
                 <div className="mt-1.5 flex flex-wrap gap-1">
-                  {(info?.sfx_list ?? []).map((sfx) => (
+                  {(info?.sfx_list ?? []).map((sfx, i) => (
                     <span
-                      key={sfx}
+                      // 音效常常重复（一格四个「嗒」），用值做 key 会撞车。
+                      key={`${sfx}-${i}`}
                       className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[11px] border border-slate-200"
                     >
                       {sfx}
