@@ -722,23 +722,22 @@ def synthesize_multi_bgm_wav(
 
 
 def _beat_start_map(scenes: Sequence[TimelineScene], clips: Sequence[Any]) -> dict[str, int]:
-    """beat_id → 音频起始毫秒。
+    """beat_id → 音频起始毫秒（**只含有落点的 beat**）。
 
     **为什么从场景反推**：``AudioClipMeta`` 里没有绝对时间，
     但 Stage 6 保证「一个 beat 的所有场景共享同一个起点」，
-    所以用该 beat 第一个场景的 ``start_ms`` 作为音频落点；
-    没有对应场景的 beat 退化成「上一句结束 + 停顿」的串行推算。
+    所以用该 beat 第一个场景的 ``start_ms`` 作为音频落点。
+
+    **Patch v4.81（去掉兜底落点）**：旧实现会给「有音频条目、时间轴里却没有
+    对应场景」的片段塞一个 cursor 兜底值（cursor 从 0 起算）——排在清单最前的
+    那条就落在 **0 秒 = 片头**，于是这句旁白会凭空出现在成片开头：画面没有、
+    字幕没有、它自己的位置还是静音，而整条链路一声不吭。
+    现在这类片段**不进落点表**，由 :func:`_prepare_audio` 显式跳过 + 计数告警
+    （宁可这句没声音，也不能插到片头）。
     """
     starts: dict[str, int] = {}
     for scene in scenes:
         starts.setdefault(str(scene.beat_id), int(scene.start_ms))
-    cursor = 0
-    for clip in clips:
-        beat_id = str(getattr(clip, "beat_id", "") or "")
-        if beat_id not in starts:
-            starts[beat_id] = cursor
-        cursor = max(cursor, starts.get(beat_id, cursor) + int(getattr(clip, "duration_ms", 0) or 0))
-        cursor += max(0, int(getattr(clip, "pause_after_ms", 0) or 0))
     return starts
 
 
@@ -851,6 +850,7 @@ def _prepare_audio(
     bgm_fade_in_ms: int = 0,
     bgm_fade_out_ms: int = 0,
     bgm_pre_mixed: bool = False,
+    report: dict[str, Any] | None = None,
 ) -> tuple[Path, Path | None, Path | None]:
     """调用 A「备音」：产出人声轨、BGM 轨与音效轨。
 
@@ -876,19 +876,35 @@ def _prepare_audio(
     starts = _beat_start_map(timeline.scenes or [], clips)
 
     usable: list[tuple[Path, int]] = []
+    missing_scene: list[str] = []
+    missing_file: list[str] = []
     for clip in clips:
+        beat_id = str(getattr(clip, "beat_id", "") or "")
+        start = starts.get(beat_id)
+        if start is None:
+            # Patch v4.81：时间轴里没有这条 beat 的场景 → 它没有合法落点。
+            # 旧实现这里兜底成 0 秒，等于把这句旁白插到**片头**；现在跳过（静音），
+            # 并在日志与 render_meta 里点名，绝不静默。
+            missing_scene.append(beat_id or "?")
+            continue
         resolved = _resolve_audio_path(getattr(clip, "audio_path", ""), episode_dir)
         if resolved is None:
             # 缺音频不阻断渲染：画面照常出片，只是这句没有配音。
             print(f"[s7] 警告：找不到音频 {getattr(clip, 'audio_path', '')!r}，该 beat 静音处理")
+            missing_file.append(beat_id or "?")
             continue
-        usable.append(
-            (
-                resolved,
-                int(starts.get(str(getattr(clip, "beat_id", "") or ""), 0))
-                + audio_offset_ms,
-            )
+        usable.append((resolved, int(start) + audio_offset_ms))
+
+    if missing_scene:
+        print(
+            f"[s7] 警告：{len(missing_scene)} 条旁白在时间轴里没有画面落点"
+            f"（{', '.join(missing_scene[:8])}{' …' if len(missing_scene) > 8 else ''}），"
+            "已静音处理（不再兜底到片头）"
         )
+    if report is not None:
+        report["audio_without_scene"] = len(missing_scene)
+        report["audio_missing_file"] = len(missing_file)
+        report["audio_beats_without_scene"] = list(missing_scene[:20])
 
     # ---- 音效轨（Patch v3.1 Patch 11 B4）----
     sfx_inputs: list[tuple[Path, int, float, str]] = []

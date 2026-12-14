@@ -89,6 +89,31 @@ def compute_script_memory_hash(script: NarrationScript) -> str:
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
+def compute_script_content_hash(script: NarrationScript) -> str:
+    """剧本**内容指纹**（Patch v4.81）：beat id + 正文 + 目标分镜。
+
+    与 :func:`compute_script_memory_hash` 的分工：那个算的是「记忆归纳相关」的
+    指纹（用于判断记忆草稿是否过期），这个算的是**出片相关**的指纹——Stage 6
+    把它写进 ``timeline.json``，Stage 7 出片前拿它跟现盘剧本比对，防止
+    「用上一版剧本的时间轴去渲新剧本」导致音画错位。
+
+    参与哈希的字段必须**逐帧影响成片**：``beat_id``（决定顺序与落点）、
+    ``narration_text``（字幕与配音文本）、``target_panel_ids``（画面）。
+    """
+    payload = [
+        [
+            str(getattr(beat, "beat_id", "") or ""),
+            str(getattr(beat, "narration_text", "") or ""),
+            [str(item) for item in (getattr(beat, "target_panel_ids", None) or [])],
+        ]
+        for beat in script.beats
+    ]
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 def draft_path_for(series_dir: Path, episode_no: int) -> Path:
     """返回第 ``episode_no`` 话记忆草稿的标准磁盘路径。"""
     return (

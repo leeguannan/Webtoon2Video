@@ -29,6 +29,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from core.memory_draft import compute_script_content_hash
 from core.panel_ids import PanelIdResolver, trailing_number
 from core.panel_scope import PanelScope, load_panel_scope
 from core.schemas import (
@@ -1066,6 +1067,26 @@ def build_timeline(
             sfx_candidates.append((int(plan["start"]) + offset, key, "beat"))
     sfx_events = select_sfx_events(sfx_candidates)
 
+    # Patch v4.81：零时长的音频片段**不进时间轴**。
+    # 上面的排布循环对 ``duration_ms <= 0`` 的片段是直接 ``continue`` 的——它既没有
+    # 画面落点也没有字幕，但它仍然留在 ``audios`` 列表里。Stage 7 拿到这种
+    # 「有音频条目、没场景」的片段时，找不到落点就会兜底到 0 秒，于是它的声音
+    # 被插到**片头**（画面与字幕都没有，位置还错位）。这里在源头把它剔掉，
+    # 并打一条日志，让「少了一句配音」变成看得见的事实。
+    playable: list[AudioClipMeta] = []
+    dropped: list[str] = []
+    for clip in audios:
+        if int(getattr(clip, "duration_ms", 0) or 0) > 0:
+            playable.append(clip)
+        else:
+            dropped.append(str(getattr(clip, "beat_id", "") or ""))
+    if dropped:
+        print(
+            f"[s6_timeline] {len(dropped)} 条音频时长为 0（{', '.join(dropped[:8])}"
+            f"{' …' if len(dropped) > 8 else ''}），不排布也不进时间轴",
+            file=sys.stderr,
+        )
+
     return RenderTimeline(
         episode_id=episode_id,
         width=width,
@@ -1073,9 +1094,11 @@ def build_timeline(
         fps=fps,
         total_duration_ms=total_duration,
         scenes=scenes,
-        audios=list(audios),
+        audios=list(playable),
         subtitles=subtitles,
         sfx_events=sfx_events,
+        # Patch v4.81：落剧本指纹，供 Stage 7 出片前做「时间轴与剧本同源」校验。
+        script_hash=compute_script_content_hash(script),
     )
 
 

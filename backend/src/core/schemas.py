@@ -625,6 +625,13 @@ class RenderTimeline(BaseModel):
     #: ``ass=`` 滤镜烧录整段动态字幕，否则回退 Pillow PNG overlay 路径。
     #: ``None`` = 没有动态字幕文件（默认，与历史行为一致）。
     subtitle_ass_path: str | None = None
+    #: Patch v4.81：剧本内容指纹（beat id + 正文 + 目标分镜的 sha256 前 16 位）。
+    #:
+    #: Stage 6 写盘时落进去，Stage 7 出片前拿它与 ``04_script/script.json``
+    #: 现算的指纹比对——不一致就说明**时间轴是上一版剧本的**，出片会音画错位
+    #: （旧时间轴里的落点套到新剧本上，个别旁白甚至被兜底到片头）。
+    #: 旧档时间轴没有这个字段（空串）→ 只告警不拦，保持历史产物可出片。
+    script_hash: str = ""
 
 
 class EpisodePublishCopy(BaseModel):

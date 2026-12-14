@@ -56,8 +56,10 @@ from core.config import (
 )
 from core.io_utils import write_json_atomic
 from core.normalize import sfx_fallback_key as sfx_fallback_key
+from core.memory_draft import compute_script_content_hash
 from core.schemas import (
     EpisodeStoryboard as EpisodeStoryboard,
+    NarrationScript,
     RenderTimeline,
     SfxEvent as SfxEvent,
     StoryboardScene as StoryboardScene,
@@ -1490,6 +1492,8 @@ def render_timeline(
     outro_fade_out_ms: int = 0,
     bgm_fade_in_ms: int = 0,
     bgm_fade_out_ms: int = 0,
+    #: Patch v4.81：出片体检出参（备音阶段把「无落点被静音」的条数写进来）。
+    report: dict[str, Any] | None = None,
     bgm_pre_mixed: bool = False,
     # ---- Patch v4.51：编码器选择 + 分段级内容寻址缓存 ----
     video_encoder: str = "auto",
@@ -1602,6 +1606,7 @@ def render_timeline(
         else:
             print(f"[s7] 警告：BGM 不存在（{candidate}），本次不铺 BGM")
 
+    # Patch v4.81：备音侧的体检结果（无落点被静音 / 缺文件）交给调用方写进 render_meta。
     voice_path, bgm_norm_path, sfx_norm_path = _prepare_audio(
         timeline,
         episode_dir=episode_dir,
@@ -1619,6 +1624,7 @@ def render_timeline(
         bgm_fade_in_ms=bgm_fade_in_ms if branding_on else 0,
         bgm_fade_out_ms=bgm_fade_out_ms if branding_on else 0,
         bgm_pre_mixed=bgm_pre_mixed,
+        report=report,
     )
 
     # ---- Patch v4.37：整片母带（人声 + 闪避后 BGM + SFX → -14 LUFS 两遍母带）----
@@ -2048,6 +2054,46 @@ def _scale_composed_image(src: Path, dst: Path, *, width: int, height: int) -> N
         resized.save(dst)
 
 
+def _assert_timeline_matches_script(timeline: RenderTimeline, episode_dir: Path) -> None:
+    """时间轴与剧本必须同源，否则拒绝出片（Patch v4.81）。
+
+    **为什么要有这道闸门**：``06_plan/timeline.json`` 是 Stage 6 的产物，
+    而 Stage 7 只读它、不看剧本。人工在审核台改完剧本、重跑了 S5/S6 之后，
+    只要时间轴还是**上一版剧本**写出来的那份，旧时间轴里的音频落点就会套到
+    新剧本上——表现是成片里某句旁白凭空出现在片头（画面与字幕都没有）、
+    它的原位置变成静音，而日志一句警告都没有。
+
+    指纹由 Stage 6 写进时间轴（``script_hash``），出片前拿它与现盘
+    ``04_script/script.json`` 现算的指纹比对：
+
+    * 不一致 → 直接拒绝出片（``RenderError``），让人重跑 Stage 6；
+    * 时间轴没有指纹（旧档）→ 只告警放行，历史产物照常能出片；
+    * 剧本文件不存在 → 放行（没有可比对的对象）。
+    """
+    expected = str(getattr(timeline, "script_hash", "") or "")
+    script_path = episode_dir / "04_script" / "script.json"
+    if not script_path.is_file():
+        return
+    if not expected:
+        print(
+            "[s7] 警告：时间轴没有 script_hash（旧版时间轴），"
+            "无法校验它与现盘剧本是否同源；建议重跑 Stage 6 以免音画错位"
+        )
+        return
+    try:
+        script = load_model(NarrationScript, script_path)
+    except Exception as exc:  # noqa: BLE001 - 剧本读不了就不拦，但要说一句
+        print(f"[s7] 警告：剧本读取失败（{exc}），跳过时间轴同源校验")
+        return
+    actual = compute_script_content_hash(script)
+    if actual != expected:
+        raise RenderError(
+            "时间轴与剧本不是同一版，拒绝出片："
+            f"时间轴 script_hash={expected}，现盘剧本 script_hash={actual}。"
+            "请重跑 Stage 6（时间轴）后再出片。"
+        )
+
+
 def render_episode(
     series_dir: str | Path,
     episode_no: int,
@@ -2085,6 +2131,8 @@ def render_episode(
         timeline = load_model(RenderTimeline, timeline_path)
     except Exception as exc:
         raise RenderError(f"时间轴解析失败：{timeline_path}（{exc}）") from exc
+    # Patch v4.81：时间轴必须与现盘剧本同源，否则拒绝出片。
+    _assert_timeline_matches_script(timeline, episode_dir)
 
     settings = config or AppConfig()
     # 显式传参优先 → 作品配置里的 ffmpeg 路径 → 默认 "ffmpeg"。
@@ -2282,9 +2330,12 @@ def render_episode(
             print(f"[s7] 警告：按幕 BGM 处理失败，回退单曲配乐：{exc}")
             bgm_pre_mixed = False
 
+        # Patch v4.81：出片体检（无落点被静音等）随 render_meta 一起落盘。
+        audio_report: dict[str, Any] = {}
         render_timeline(
             timeline,
             episode_dir=episode_dir,
+            report=audio_report,
             out_path=out_path,
             bgm_path=resolved_bgm,
             ffmpeg_bin=resolved_ffmpeg,
@@ -2367,6 +2418,15 @@ def render_episode(
             "duration_ms": int(timeline.total_duration_ms or 0),
             "path": str(out_path),
         }
+        # Patch v4.81：把「没有画面落点而被静音」的旁白条数写进出片登记，
+        # 让「成片开头凭空多一句」这类问题在产物里看得见。
+        if audio_report.get("audio_without_scene"):
+            info["audio_without_scene"] = int(audio_report["audio_without_scene"])
+            info["audio_beats_without_scene"] = list(
+                audio_report.get("audio_beats_without_scene") or []
+            )
+        if audio_report.get("audio_missing_file"):
+            info["audio_missing_file"] = int(audio_report["audio_missing_file"])
         if draft_mode:
             meta["draft"] = info
             meta["latest_quality"] = "draft"
