@@ -109,6 +109,10 @@ from stages.s4_parts.s4_panel_narration import (  # noqa: F401  门面重导出
     inject_marked_narrations,
     uncovered_marked_panels,
 )
+from stages.s4_parts.s4_beat_invariants import (
+    check_beat_invariants,
+    merge_lead_into_previous_narration,
+)
 from stages.s4_parts.s4_memory_sync import (
     _QUOTED_SPEECH_RE,
     _GENDER_BY_ROLE_SLOT,
@@ -708,6 +712,35 @@ def _chapter_beat_budget(chapter_count: int) -> tuple[int, int]:
     low = max(3, BEAT_TOTAL_MIN // chapter_count)
     high = max(low + 2, -(-BEAT_TOTAL_MAX // chapter_count))  # ceil 除法
     return low, high
+
+
+def _merge_lead_beats(
+    merged_beats: list[dict[str, Any]], characters: Any
+) -> list[dict[str, Any]]:
+    """把「只有引导词」的旁白 Beat 并回前一条旁白，并把体检条目打出来（Patch v4.82）。
+
+    归并是幂等的（跑第二次结果相同），所以两条收口链（正常链路 / 兜底补入后的
+    重跑链）都可以安全地各调一次。
+    """
+    merged, issues = merge_lead_into_previous_narration(
+        merged_beats, characters=characters
+    )
+    for issue in issues:
+        kind = str(issue.get("kind") or "")
+        if kind == "lead_too_long":
+            print(
+                f"[s4] 提醒：{issue.get('beat_id')} 的引导句与上一句合并后会到 "
+                f"{issue.get('merged_chars')} 字（上限 {issue.get('max_chars')}），"
+                "保持分开不合并",
+                file=sys.stderr,
+            )
+        elif kind == "contentful_lead_without_narrator":
+            print(
+                f"[s4] 提醒：{issue.get('beat_id')} 的开口引导句自带画面描写，"
+                "但前面没有旁白可以并入（写稿时应把描写与引导写进同一条）",
+                file=sys.stderr,
+            )
+    return merged
 
 
 def _split_budget(budget_text: str, parts: int) -> list[str]:
@@ -2639,6 +2672,11 @@ async def write_episode_script(
         merged_beats = split_mixed_quote_beats(
             merged_beats, characters=context.characters
         )
+        # Patch v4.82：把「只有引导词」的旁白 Beat 并回前一条旁白（INV-2）。
+        # 必须放在拆分**之后**（拆分产出的引导句也是这个形态）、说话人继承与
+        # 剧透清洗**之前**——归并后「旁白 → 台词」重新相邻，v4.65 / v4.68 那两条
+        # 剧透清理链才能重新看得见彼此（INV-3）。
+        merged_beats = _merge_lead_beats(merged_beats, context.characters)
 
         # Patch v3.4 Patch 17：相邻重复对白去重（同一句连说两遍）+ 连续对白
         # 说话人继承（没写「XX说：」的纯引号对白继承上一句的说话人）。
@@ -2662,6 +2700,21 @@ async def write_episode_script(
         # Patch v4.66：把「只问一句：」「仅答二字：」这类无主语电报引导收敛成
         # 口语开头。判定极窄——必须是整句引导 + 后面紧跟角色台词，不动正常句子。
         merged_beats = sanitize_telegraphic_leads(merged_beats)
+        # Patch v4.82：结构不变量体检（只告警，不改内容）——画面增量（INV-1）与
+        # 一格多句。归并已经处理了「引导词独占一条」这一类，剩下的是模型自己
+        # 让同一格被多条旁白占用的情况，交人工判断。
+        for _issue in check_beat_invariants(merged_beats):
+            if _issue.get("kind") == "panel_reuse_overflow":
+                print(
+                    f"[s4] 提醒：分镜 {_issue.get('panel_id')} 被 "
+                    f"{_issue.get('count')} 条解说引用（上限 {_issue.get('limit')}）",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[s4] 提醒：{_issue.get('kind')} { _issue.get('beat_id') or _issue.get('panel_id') }",
+                    file=sys.stderr,
+                )
         _warn_telegraphic_fragments(
             merged_beats, active_scenes if scene_mode else None, attempt
         )
@@ -2962,6 +3015,9 @@ async def write_episode_script(
                 merged_beats = split_mixed_quote_beats(
                     merged_beats, characters=context.characters
                 )
+                # Patch v4.82：兜底补入的必保台词也会带出「只有引导词」的旁白，
+                # 收口链要再归并一次（归并幂等，跑第二次安全）。
+                merged_beats = _merge_lead_beats(merged_beats, context.characters)
                 merged_beats = deduplicate_adjacent_beats(merged_beats)
                 merged_beats = apply_dialogue_turn_state_machine(
                     merged_beats, characters=context.characters

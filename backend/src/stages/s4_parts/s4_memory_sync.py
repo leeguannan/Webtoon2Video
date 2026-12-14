@@ -1063,8 +1063,39 @@ _SPOILER_PARAPHRASE_EXTRA_VERBS: tuple[str, ...] = (
     "建议",
     "嘲笑",
     "感叹",
+    # Patch v4.82：转述型动词——「把台词内容讲出来」的那一类。
+    # v4.68 的词表只收了「请求 / 催促 / 指责」这类**交际意图**动词，
+    # 没收「告诉 / 提到 / 说起」这类**转述**动词，于是
+    # 「他告诉父亲警察没有找到尸体。」+「“我什么也没找到。”」
+    # 这种「先把台词内容说一遍」的写法从词表与代码两侧同时漏网。
+    "告诉",
+    "提到",
+    "说起",
+    "透露",
+    "转述",
+    "表示",
+    "承认",
+    "复述",
+    "重复",
 )
 
+
+#: Patch v4.82：**转述型**动词子集——「把台词内容讲出来」的那一类
+#: （告诉 / 提到 / 说起 / 透露 / 转述 / 表示 / 承认 / 复述 / 重复）。
+#:
+#: 同格硬规则（旁白与该格台词共用同一格画面）只对这一类放宽判定：
+#: 它们后面跟 >= 3 字宾语时，就是「先把台词内容说了一遍」。
+_SPOILER_TRANSCRIBE_VERBS: tuple[str, ...] = (
+    "告诉",
+    "提到",
+    "说起",
+    "透露",
+    "转述",
+    "表示",
+    "承认",
+    "复述",
+    "重复",
+)
 
 _SPOILER_LEAD_VERBS: tuple[str, ...] = (
     # 情绪 / 态度总结
@@ -1326,6 +1357,44 @@ def _strip_spoiler_lead(narration_text: str) -> str:
         # 上一个字是逗号 / 句号这类标点时补主语更自然：``他转身，`` → ``他转身，说道：``
         tail = _SPOILER_LEAD_NEUTRAL_TAIL
     return f"{body}{tail}："
+
+
+def _beat_panel_set(beat: Any) -> set[str]:
+    """这条 Beat 绑定的分镜集合（dict 与对象两种形态都支持）。"""
+    if isinstance(beat, dict):
+        raw = beat.get("target_panel_ids") or []
+    else:
+        raw = getattr(beat, "target_panel_ids", None) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    return {coerce_str(item).strip() for item in raw if coerce_str(item).strip()}
+
+
+def _is_lead_beat(beat: Any) -> bool:
+    """这条 Beat 是不是「旁白引导句」（旁白 + 以「：」收尾）。"""
+    role = _beat_field(beat, "speaker_role").strip().lower()
+    if role and role not in _NARRATOR_ROLES:
+        return False
+    text = _beat_field(beat, "narration_text").strip()
+    return bool(text) and text.endswith(("：", ":"))
+
+
+def _next_dialogue_index(beats: Sequence[Any], index: int) -> int:
+    """往后找紧邻的角色台词 Beat 的下标；找不到返回 ``-1``。
+
+    Patch v4.82：中间允许夹**一条旁白引导句**——「旁白总结句 → 引导句 → 台词」
+    这种三连结构里，总结句的下一条不是台词，v4.65 / v4.68 的触发条件会双双落空，
+    于是「旁白提前把角色要说的话总结」原样留在成片里。跨过引导句看，漏网就补上了。
+    """
+    for offset in (1, 2):
+        position = index + offset
+        if position >= len(beats):
+            return -1
+        if _is_character_dialogue_beat(beats[position]):
+            return position
+        if offset == 1 and not _is_lead_beat(beats[position]):
+            return -1
+    return -1
 
 
 def _is_character_dialogue_beat(beat: Any) -> bool:
@@ -1606,7 +1675,7 @@ def _shares_content_with_line(rest: str, next_text: str) -> bool:
 
 
 def _spoiler_rest_is_high_confidence(
-    rest: str, next_text: str, verb: str = ""
+    rest: str, next_text: str, verb: str = "", *, relaxed: bool = False
 ) -> bool:
     """判断「总结动词之后那段尾巴」是不是高置信的台词内容转述。
 
@@ -1624,6 +1693,16 @@ def _spoiler_rest_is_high_confidence(
     rest = rest.strip()
     if not rest:
         return False
+    # Patch v4.82：同格硬规则的放宽分支——旁白与该格台词共用同一格画面时，
+    # 「转述型动词 + >=3 字宾语」即判定为提前转述（不同格仍走下面两条高置信）。
+    if relaxed and verb in _SPOILER_TRANSCRIBE_VERBS:
+        # 「自己的失败」这类「代词 + 的 + 名词」是状态描述，不是台词转述，放过。
+        if any(
+            rest.startswith(pronoun + "的")
+            for pronoun in _SPOILER_PARAPHRASE_PRONOUN_OBJECTS + ("自己",)
+        ):
+            return False
+        return len(rest) >= 3
     # 条件 B①：代词宾语 + 谓语 / 从句。代词后紧跟「的 + 名词」是无剧透的名词短语，放过。
     for pronoun in _SPOILER_PARAPHRASE_PRONOUN_OBJECTS:
         if rest.startswith(pronoun):
@@ -1645,7 +1724,7 @@ def _spoiler_rest_is_high_confidence(
     return _shares_content_with_line(rest, next_text)
 
 
-def _spoiler_tail_start(clause: str, next_text: str) -> int:
+def _spoiler_tail_start(clause: str, next_text: str, *, relaxed: bool = False) -> int:
     """返回小句里「剧透尾巴」的起始下标；没有高置信命中返回 ``-1``。"""
     if any(marker in clause for marker in _SPOILER_PARAPHRASE_CLAUSE_NEGATIONS):
         return -1
@@ -1666,7 +1745,7 @@ def _spoiler_tail_start(clause: str, next_text: str) -> int:
             # 但「安抚/警告/挽留」这类词本身就在预告台词的性质，仍属剧透引导。
             # 带 ``了`` / ``过`` 的（``他终于承认了。``）更像完成态叙事，放过。
             return pos
-        if _spoiler_rest_is_high_confidence(rest, next_text, verb):
+        if _spoiler_rest_is_high_confidence(rest, next_text, verb, relaxed=relaxed):
             return pos
     return -1
 
@@ -1760,7 +1839,9 @@ def _close_spoiler_paraphrase_prefix(prefix: str, ending: str) -> str:
     return f"{body}{ending or '。'}"
 
 
-def _strip_spoiler_paraphrase(narration_text: str, next_text: str) -> str:
+def _strip_spoiler_paraphrase(
+    narration_text: str, next_text: str, *, same_panel: bool = False
+) -> str:
     """把「先行转述台词的旁白」收敛成「只写画面」；不命中时原样返回。
 
     Patch v4.68 的两类绕过 v4.65 的写法：
@@ -1789,7 +1870,7 @@ def _strip_spoiler_paraphrase(narration_text: str, next_text: str) -> str:
         _head_pre, head_last = _split_last_clause(head_core)
         # 剧透子句不一定紧贴着开口词（``少年挽留她，声音发抖，低声说：``），
         # 但也不许无限往前找：最多回看两小句，且每一句都要过高置信判定。
-        pos = _spoiler_tail_start(head_last, next_text)
+        pos = _spoiler_tail_start(head_last, next_text, relaxed=same_panel)
         clause_start = len(head_core) - len(head_last)
         scan_prefix = head_core[:clause_start]
         for _ in range(3):
@@ -1800,7 +1881,7 @@ def _strip_spoiler_paraphrase(narration_text: str, next_text: str) -> str:
             )
             if not prev_clause:
                 break
-            prev_pos = _spoiler_tail_start(prev_clause, next_text)
+            prev_pos = _spoiler_tail_start(prev_clause, next_text, relaxed=same_panel)
             if prev_pos >= 0:
                 pos = len(scan_prefix.rstrip("".join(_SPOILER_PARAPHRASE_CLAUSE_ENDS))) - len(
                     prev_clause
@@ -1834,7 +1915,7 @@ def _strip_spoiler_paraphrase(narration_text: str, next_text: str) -> str:
     ending = text[-1]
     body = text[:-1]
     head, last_clause = _split_last_clause(body)
-    pos = _spoiler_tail_start(last_clause, next_text)
+    pos = _spoiler_tail_start(last_clause, next_text, relaxed=same_panel)
     if pos < 0:
         return narration_text
     prefix = _close_spoiler_paraphrase_prefix(head + last_clause[:pos], ending)
@@ -1887,16 +1968,22 @@ def sanitize_spoiler_dialogue_paraphrases(
         beat = dict(raw)
         narration = coerce_str(beat.get("narration_text")).strip()
         role = coerce_str(beat.get("speaker_role")).strip().lower()
-        if (
-            narration
-            and role in _NARRATOR_ROLES
-            and index + 1 < len(beats)
-            and _is_character_dialogue_beat(beats[index + 1])
-        ):
-            next_text = _beat_field(beats[index + 1], "narration_text")
-            cleaned = _strip_spoiler_paraphrase(narration, next_text)
-            if cleaned and cleaned != narration:
-                beat["narration_text"] = cleaned
+        if narration and role in _NARRATOR_ROLES:
+            dialogue_index = _next_dialogue_index(beats, index)
+            if dialogue_index >= 0:
+                next_text = _beat_field(beats[dialogue_index], "narration_text")
+                # Patch v4.82：同格硬规则落到代码——旁白与该格台词**共用同一格画面**时，
+                # 旁白绝不允许转述这格气泡里的台词语义，只准交代画面动作与眼神。
+                # 同格时对「转述型动词」放宽判定（转述动词 + >=3 字宾语即算命中），
+                # 不同格仍走原来的高置信两条，误伤面不扩大。
+                same_panel = bool(
+                    _beat_panel_set(beat) & _beat_panel_set(beats[dialogue_index])
+                )
+                cleaned = _strip_spoiler_paraphrase(
+                    narration, next_text, same_panel=same_panel
+                )
+                if cleaned and cleaned != narration:
+                    beat["narration_text"] = cleaned
         result.append(beat)
     return result
 
