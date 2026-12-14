@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import zipfile
 from collections.abc import Callable, Iterator
@@ -302,6 +303,16 @@ def _extract_zip_images(archive_path: Path, destination: Path) -> list[str]:
             # 路径安全校验必须在忽略规则 / 后缀过滤 / 目录跳过之前：任何可疑路径
             # 条目（含目录条目）都直接拒绝整个压缩包，确保 Zip Slip 无法绕过。
             normalized = info.filename.replace("\\", "/")
+            # Patch v4.85 P2-3：符号链接条目一律拒绝整个压缩包。
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise EpisodeSourceError(f"ZIP 内含符号链接条目：{info.filename!r}")
+            # Patch v4.85 P2-3：命令行 `zip -r ep.zip .` 会产生规范前导 "./"，
+            # 只剥离这一种前缀（目录条目 "." / "./" 视为根目录跳过）；剥离后仍
+            # 执行完整的绝对路径 / 盘符 / 空片段 / "." / ".." 安全校验。
+            if normalized in {".", "./"}:
+                continue
+            while normalized.startswith("./"):
+                normalized = normalized[2:]
             parts = normalized.split("/")
             if info.is_dir() and parts and parts[-1] == "":
                 # 合法的目录条目以 "/" 收尾，去掉这个尾部空片段后再校验。

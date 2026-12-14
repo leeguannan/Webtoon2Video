@@ -22,6 +22,7 @@ import base64
 import io
 import json
 import pytest
+import stat
 import struct
 import tempfile
 import zipfile
@@ -1265,6 +1266,8 @@ def test_busy_episode_rejects_edit_endpoints_with_409(tmp_path) -> None:
     before_vision = vision_path.read_text(encoding="utf-8")
     before_marks = _read_json(episode_dir / "panel_review_marks.json")
     before_narration = _read_json(episode_dir / "panel_narration.json")
+    storyboard_path = episode_dir / "04_script" / "storyboard.json"
+    before_storyboard = storyboard_path.read_text(encoding="utf-8")
     runner = _make_runner(config)
     state = runner.state_of(series_id, 1)
     state.status = "running"
@@ -1314,6 +1317,13 @@ def test_busy_episode_rejects_edit_endpoints_with_409(tmp_path) -> None:
                 f"/api/episodes/{episode_id}/vision/replace-speaker",
                 {"json": {"from_name": "甲", "to_name": "乙"}},
             ),
+            ("post", f"/api/episodes/{episode_id}/storyboard/reset", {}),
+            (
+                "post",
+                f"/api/episodes/{episode_id}/storyboard/generate",
+                {"json": {"mode": "phase1_only"}},
+            ),
+            ("post", f"/api/episodes/{episode_id}/storyboard/suggest-bgm", {}),
         ]
         for method, url, kwargs in calls:
             response = getattr(client, method)(url, **kwargs)
@@ -1324,19 +1334,58 @@ def test_busy_episode_rejects_edit_endpoints_with_409(tmp_path) -> None:
         assert vision_path.read_text(encoding="utf-8") == before_vision
         assert _read_json(episode_dir / "panel_review_marks.json") == before_marks
         assert _read_json(episode_dir / "panel_narration.json") == before_narration
+        assert storyboard_path.read_text(encoding="utf-8") == before_storyboard
         assert _panel_names(panels_dir) == ["p_001", "p_002"]
         assert not (panels_dir / ".originals" / "last_split_backup").exists()
 
-        # 阶段仍在 S3 也算忙（即使 status 已是 idle）
-        state.status = "idle"
-        state.current_stage = "s3_vision"
-        busy_stage = client.patch(
+        # queued 同样拒绝（即使当前没有阶段）
+        state.status = "queued"
+        queued = client.patch(
             f"/api/episodes/{episode_id}/panels/p_001", json={"scene_summary": "x"}
         )
-        assert busy_stage.status_code == 409
+        assert queued.status_code == 409
         assert vision_path.read_text(encoding="utf-8") == before_vision
 
-        # 结束后恢复正常写入，证明锁不会被一次 409 卡死
+        # PATCH v4.85 P0-1：真实 job_runner 生命周期里 done/failed/idle 会保留
+        # 最后停留的 current_stage 供前端展示，必须放行人工编辑并正确落盘。
+        state.status = "done"
+        state.current_stage = "s3_vision"
+        done_resp = client.patch(
+            f"/api/episodes/{episode_id}/panels/p_001",
+            json={"scene_summary": "done 后可编辑"},
+        )
+        assert done_resp.status_code == 200, done_resp.text
+        assert _read_json(vision_path)["panels"][0]["scene_summary"] == "done 后可编辑"
+
+        state.status = "failed"
+        state.current_stage = "s4_scriptwriter"
+        failed_resp = client.patch(
+            f"/api/episodes/{episode_id}/panels/p_001",
+            json={"scene_summary": "failed 后可编辑"},
+        )
+        assert failed_resp.status_code == 200, failed_resp.text
+        assert _read_json(vision_path)["panels"][0]["scene_summary"] == "failed 后可编辑"
+
+        state.status = "idle"
+        state.current_stage = "s3_vision"
+        idle_resp = client.patch(
+            f"/api/episodes/{episode_id}/panels/p_001",
+            json={"scene_summary": "idle 后可编辑"},
+        )
+        assert idle_resp.status_code == 200, idle_resp.text
+        assert _read_json(vision_path)["panels"][0]["scene_summary"] == "idle 后可编辑"
+
+        # 防御性兜底：仅当 status 缺失/为空且 current_stage 落在 S2/S3/S4 时才拦。
+        state.status = ""
+        state.current_stage = "s4_scriptwriter"
+        uninitialized = client.patch(
+            f"/api/episodes/{episode_id}/panels/p_001", json={"scene_summary": "x"}
+        )
+        assert uninitialized.status_code == 409
+        assert _read_json(vision_path)["panels"][0]["scene_summary"] == "idle 后可编辑"
+
+        # 清空状态后仍可正常写入，证明锁不会被一次 409 卡死
+        state.status = "idle"
         state.current_stage = ""
         resumed = client.patch(
             f"/api/episodes/{episode_id}/panels/p_001",
@@ -1437,8 +1486,12 @@ def _write_series_images(folder: Path, names: list[str]) -> None:
         "a\\..\\..\\evil.jpg",
         "..\\evil.jpg",
         "a//b.jpg",
+        "./../evil.jpg",
+        "a/./b.jpg",
+        "./a//b.jpg",
         "C:/evil.jpg",
         "C:\\evil.jpg",
+        "/abs.jpg",
         "../evil.txt",  # 非图片后缀的恶意路径也必须直接拒绝
     ],
 )
@@ -1618,19 +1671,49 @@ def test_material_source_endpoints_conflict_while_running(tmp_path: Path) -> Non
     # 409 之后磁盘素材原样保留。
     assert episode_source.load_source(series_dir, 2) is not None
 
-    # queued 同样拒绝；status=idle 但当前阶段在 S2/S3/S4 也拒绝。
+    # queued 同样拒绝。
     state.status = "queued"
     assert client.delete("/api/series/nv_test/episodes/2/source").status_code == 409
+
+    # PATCH v4.85 P0-1：done/failed/idle 即使保留 current_stage 也必须放行。
     state.status = "idle"
+    state.current_stage = "s3_vision"
+    allowed_idle = client.post(
+        "/api/series/nv_test/episodes/2/source",
+        json={"path": str(source), "overwrite": True, "dry_run": False},
+    )
+    assert allowed_idle.status_code == 200, allowed_idle.text
+    assert episode_source.load_source(series_dir, 2) is not None
+
+    # 防御性兜底：status 为空且 current_stage 在 S2/S3/S4 时才拦截。
+    state.status = ""
     state.current_stage = "s3_vision"
     assert (
         client.post(
-            "/api/series/nv_test/episodes/2/source", json={"path": str(source)}
+            "/api/series/nv_test/episodes/2/source",
+            json={"path": str(source), "overwrite": True, "dry_run": False},
         ).status_code
         == 409
     )
+    assert episode_source.load_source(series_dir, 2) is not None
+
+    state.status = "done"
+    state.current_stage = "s3_vision"
+    deleted_done = client.delete("/api/series/nv_test/episodes/2/source")
+    assert deleted_done.status_code == 200, deleted_done.text
+    assert episode_source.load_source(series_dir, 2) is None
+
+    state.status = "failed"
+    state.current_stage = "s4_scriptwriter"
+    allowed_failed = client.post(
+        "/api/series/nv_test/episodes/2/source",
+        json={"path": str(source), "overwrite": True, "dry_run": False},
+    )
+    assert allowed_failed.status_code == 200, allowed_failed.text
+    assert episode_source.load_source(series_dir, 2) is not None
 
     # 回到空闲后恢复正常：覆盖导入 + 删除都成功。
+    state.status = "idle"
     state.current_stage = ""
     ok = client.post(
         "/api/series/nv_test/episodes/2/source",
@@ -1657,3 +1740,103 @@ def test_delete_endpoint_busy_check_falls_back_to_conventional_episode_id(
     # 空闲时保持原有「磁盘源不存在抛 404」语义。
     missing = client.delete("/api/series/nv_test/episodes/99/source")
     assert missing.status_code == 404
+
+
+# ##########################################################################
+# 来源分测：PATCH v4.85（编辑锁生命周期 / 分镜三端点锁 / ZIP ./ 前缀）
+# ##########################################################################
+
+
+def test_storyboard_three_write_endpoints_guarded_and_work_when_done(
+    tmp_path, monkeypatch
+) -> None:
+    """reset / generate / suggest-bgm 在 running 时 409，在 done 时正常 200。"""
+    series_id, series_dir, config = _register(tmp_path)
+    _write_panels(series_dir, [(600, 1200), (600, 900)])
+    _write_vision(series_dir, ["p_001", "p_002"])
+    storyboard_path, _ = _write_human_storyboard(series_dir)
+    episode_dir = _episode_dir(series_dir)
+    before_storyboard = storyboard_path.read_text(encoding="utf-8")
+    runner = _make_runner(config)
+    state = runner.state_of(series_id, 1)
+    episode_id = _episode_id(series_id)
+
+    async def _fake_submit(*args, **kwargs):
+        return {"job_id": "job_test_v485", "args": args, "kwargs": kwargs}
+
+    monkeypatch.setattr(runner, "submit_episode", _fake_submit)
+
+    with _client(config, runner) as client:
+        state.status = "running"
+        state.current_stage = "s3_vision"
+        for url, kwargs in [
+            (f"/api/episodes/{episode_id}/storyboard/reset", {}),
+            (
+                f"/api/episodes/{episode_id}/storyboard/generate",
+                {"json": {"mode": "phase1_only"}},
+            ),
+            (f"/api/episodes/{episode_id}/storyboard/suggest-bgm", {}),
+        ]:
+            response = client.post(url, **kwargs)
+            assert response.status_code == 409, f"{url}: {response.text}"
+        # 409 之后 storyboard.json 原样未动
+        assert storyboard_path.read_text(encoding="utf-8") == before_storyboard
+
+        # 参数错误提前 400，不因运行态先返回 409
+        bad_mode = client.post(
+            f"/api/episodes/{episode_id}/storyboard/generate",
+            json={"mode": "bogus"},
+        )
+        assert bad_mode.status_code == 400
+
+        # done + 残留 current_stage 时三个端点都能正常执行（P0-1 + P1-2）
+        state.status = "done"
+        state.current_stage = "s3_vision"
+        reset_resp = client.post(
+            f"/api/episodes/{episode_id}/storyboard/reset"
+        )
+        assert reset_resp.status_code == 200, reset_resp.text
+        assert (episode_dir / "04_script" / "storyboard.json").is_file()
+
+        bgm_resp = client.post(
+            f"/api/episodes/{episode_id}/storyboard/suggest-bgm"
+        )
+        assert bgm_resp.status_code == 200, bgm_resp.text
+        assert bgm_resp.json()["scenes"]
+
+        generate_resp = client.post(
+            f"/api/episodes/{episode_id}/storyboard/generate",
+            json={"mode": "phase1_only"},
+        )
+        assert generate_resp.status_code == 200, generate_resp.text
+        assert generate_resp.json()["job"]["job_id"] == "job_test_v485"
+
+
+def test_zip_allows_dot_slash_relative_paths(tmp_path: Path) -> None:
+    dest = tmp_path / "out"
+    archive = tmp_path / "dotslash.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("./", b"")
+        zf.writestr("./chapter1/", b"")
+        zf.writestr("./001.jpg", b"img-1")
+        zf.writestr("./chapter1/002.jpg", b"img-2")
+
+    episode_source._extract_zip_images(archive, dest)
+
+    assert (dest / "001.jpg").read_bytes() == b"img-1"
+    assert (dest / "chapter1" / "002.jpg").read_bytes() == b"img-2"
+
+
+@pytest.mark.parametrize("member", ["link.jpg", "./link.jpg"])
+def test_zip_symlink_entries_are_rejected(tmp_path: Path, member: str) -> None:
+    dest = tmp_path / "out"
+    dest.mkdir()
+    archive = tmp_path / "symlink.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+        info = zipfile.ZipInfo(member)
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(info, "/etc/passwd")
+
+    with pytest.raises(episode_source.EpisodeSourceError, match="符号链接"):
+        episode_source._extract_zip_images(archive, dest)
+    assert list(dest.rglob("*")) == []

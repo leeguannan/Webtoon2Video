@@ -110,22 +110,24 @@ async def save_storyboard(
 @router.post("/api/episodes/{episode_id}/storyboard/reset")
 async def reset_storyboard(request: Request, episode_id: str) -> dict[str, Any]:
     view = request.app.state.view
-    located = view.find_episode(episode_id)
-    if located is None:
-        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
-    series_id, episode_no = located
-    episode_dir = view.episode_dir(series_id, episode_no)
-    vision = _load_episode_vision(episode_dir)
-    if vision is None:
-        raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
-    storyboard = s3b_scenes.auto_build_storyboard(episode_id, vision)
-    # Patch v4.21：重置同样产出规则切幕的占位编排，标记后 Stage 4 会升级一次。
-    storyboard = storyboard.model_copy(update={"auto_strategy": "rule"})
-    storyboard_path = s3b_scenes.storyboard_path_for(episode_dir)
-    s3b_scenes.save_storyboard(storyboard, storyboard_path)
-    # Patch v4.21：重置返回前与 GET 保持同一口径——不列出纯文字卡。
-    storyboard = s3b_scenes.strip_text_cards_from_storyboard(storyboard, vision)
-    return _storyboard_payload(view, storyboard, episode_id, series_id, episode_no)
+    # Patch v4.85 P1-2：reset 会直接读 vision.json 重写 storyboard.json，
+    # 必须与其它分镜写接口共用单话编辑锁与运行态 409 防护。
+    async with _episode_edit_guard(request, episode_id) as (
+        series_id,
+        episode_no,
+        episode_dir,
+    ):
+        vision = _load_episode_vision(episode_dir)
+        if vision is None:
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
+        storyboard = s3b_scenes.auto_build_storyboard(episode_id, vision)
+        # Patch v4.21：重置同样产出规则切幕的占位编排，标记后 Stage 4 会升级一次。
+        storyboard = storyboard.model_copy(update={"auto_strategy": "rule"})
+        storyboard_path = s3b_scenes.storyboard_path_for(episode_dir)
+        s3b_scenes.save_storyboard(storyboard, storyboard_path)
+        # Patch v4.21：重置返回前与 GET 保持同一口径——不列出纯文字卡。
+        storyboard = s3b_scenes.strip_text_cards_from_storyboard(storyboard, vision)
+        return _storyboard_payload(view, storyboard, episode_id, series_id, episode_no)
 
 
 @router.post("/api/episodes/{episode_id}/storyboard/generate")
@@ -135,79 +137,85 @@ async def generate_from_storyboard(
 ) -> dict[str, Any]:
     view = request.app.state.view
     job_runner = request.app.state.runner
-    located = view.find_episode(episode_id)
-    if located is None:
-        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
+    # Patch v4.85 P1-2：参数错误提前 400，不占锁。
     if payload.mode not in STORYBOARD_MODES:
         raise HTTPException(
             status_code=400, detail="mode 只支持 phase1_only / full_video"
         )
-    series_id, episode_no = located
-    episode_dir = view.episode_dir(series_id, episode_no)
-    vision = _load_episode_vision(episode_dir)
-    if vision is None:
-        raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
-    storyboard_path = s3b_scenes.storyboard_path_for(episode_dir)
-    if payload.scenes:
-        # 带 scenes：先按人工编排保存（source="human"），再入队重跑。
-        valid_panel_ids = {panel.panel_id for panel in vision.panels}
-        existing_storyboard = s3b_scenes.load_storyboard(storyboard_path)
-        scenes = _validate_storyboard_scenes(
-            payload.scenes,
-            valid_panel_ids,
-            existing_scenes=existing_storyboard.scenes if existing_storyboard else None,
-        )
-        storyboard = EpisodeStoryboard(
-            episode_id=episode_id, source="human", scenes=scenes
-        )
-        s3b_scenes.save_storyboard(storyboard, storyboard_path)
-    else:
-        storyboard = s3b_scenes.load_storyboard(storyboard_path)
-        if storyboard is None:
-            storyboard = s3b_scenes.auto_build_storyboard(episode_id, vision)
-            # Patch v4.21：同上，标记为规则切幕占位，等 Stage 4 升级。
-            storyboard = storyboard.model_copy(update={"auto_strategy": "rule"})
+    # generate 在入队前就会改写 storyboard.json：必须由编辑锁串行化，并在
+    # running/queued 时先被 guard 以 409 拦下，不能先篡改磁盘再报错。
+    # submit_episode 不获取 episode_edit_lock，锁内 await 不会死锁。
+    async with _episode_edit_guard(request, episode_id) as (
+        series_id,
+        episode_no,
+        episode_dir,
+    ):
+        vision = _load_episode_vision(episode_dir)
+        if vision is None:
+            raise HTTPException(status_code=404, detail="该话还没有 Stage 3 视觉结果")
+        storyboard_path = s3b_scenes.storyboard_path_for(episode_dir)
+        if payload.scenes:
+            # 带 scenes：先按人工编排保存（source="human"），再入队重跑。
+            valid_panel_ids = {panel.panel_id for panel in vision.panels}
+            existing_storyboard = s3b_scenes.load_storyboard(storyboard_path)
+            scenes = _validate_storyboard_scenes(
+                payload.scenes,
+                valid_panel_ids,
+                existing_scenes=existing_storyboard.scenes if existing_storyboard else None,
+            )
+            storyboard = EpisodeStoryboard(
+                episode_id=episode_id, source="human", scenes=scenes
+            )
             s3b_scenes.save_storyboard(storyboard, storyboard_path)
-    try:
-        job = await job_runner.submit_episode(
-            series_id,
-            episode_no,
-            from_stage="s4_scriptwriter",
-            mode=payload.mode,
-        )
-    except JobError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {
-        "job": job,
-        "storyboard": _storyboard_payload(
-            view, storyboard, episode_id, series_id, episode_no
-        ),
-    }
+        else:
+            storyboard = s3b_scenes.load_storyboard(storyboard_path)
+            if storyboard is None:
+                storyboard = s3b_scenes.auto_build_storyboard(episode_id, vision)
+                # Patch v4.21：同上，标记为规则切幕占位，等 Stage 4 升级。
+                storyboard = storyboard.model_copy(update={"auto_strategy": "rule"})
+                s3b_scenes.save_storyboard(storyboard, storyboard_path)
+        try:
+            job = await job_runner.submit_episode(
+                series_id,
+                episode_no,
+                from_stage="s4_scriptwriter",
+                mode=payload.mode,
+            )
+        except JobError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "job": job,
+            "storyboard": _storyboard_payload(
+                view, storyboard, episode_id, series_id, episode_no
+            ),
+        }
 
 
 @router.post("/api/episodes/{episode_id}/storyboard/suggest-bgm")
-def suggest_episode_bgm(request: Request, episode_id: str) -> dict[str, Any]:
+async def suggest_episode_bgm(request: Request, episode_id: str) -> dict[str, Any]:
     """对存量话次一键补全各幕 AI 配乐建议（只写 mood/suggestion，不动人工 bgm）。"""
     view = request.app.state.view
-    located = view.find_episode(episode_id)
-    if located is None:
-        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
-    series_id, episode_no = located
-    episode_dir = view.episode_dir(series_id, episode_no)
-    storyboard_path = s3b_scenes.storyboard_path_for(episode_dir)
-    storyboard = s3b_scenes.load_storyboard(storyboard_path)
-    if storyboard is None:
-        vision = _load_episode_vision(episode_dir)
-        if vision is None:
-            raise HTTPException(
-                status_code=404, detail="该话还没有分镜，无法生成配乐建议"
-            )
-        storyboard = s3b_scenes.auto_build_storyboard(episode_id, vision)
-    else:
-        vision = _load_episode_vision(episode_dir)
-    storyboard = s3b_scenes.suggest_storyboard_bgm(storyboard, vision)
-    s3b_scenes.save_storyboard(storyboard, storyboard_path)
-    return _storyboard_payload(view, storyboard, episode_id, series_id, episode_no)
+    # Patch v4.85 P1-2：suggest-bgm 会覆盖 storyboard.json，改为 async 并纳入
+    # 单话编辑锁 + 运行态 409 防护，避免与并发保存或后台任务互相覆盖。
+    async with _episode_edit_guard(request, episode_id) as (
+        series_id,
+        episode_no,
+        episode_dir,
+    ):
+        storyboard_path = s3b_scenes.storyboard_path_for(episode_dir)
+        storyboard = s3b_scenes.load_storyboard(storyboard_path)
+        if storyboard is None:
+            vision = _load_episode_vision(episode_dir)
+            if vision is None:
+                raise HTTPException(
+                    status_code=404, detail="该话还没有分镜，无法生成配乐建议"
+                )
+            storyboard = s3b_scenes.auto_build_storyboard(episode_id, vision)
+        else:
+            vision = _load_episode_vision(episode_dir)
+        storyboard = s3b_scenes.suggest_storyboard_bgm(storyboard, vision)
+        s3b_scenes.save_storyboard(storyboard, storyboard_path)
+        return _storyboard_payload(view, storyboard, episode_id, series_id, episode_no)
 
 
 @router.get("/api/episodes/{episode_id}/panels/{filename}")

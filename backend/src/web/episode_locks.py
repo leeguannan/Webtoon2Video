@@ -11,8 +11,11 @@
 1. :func:`get_episode_lock` / :func:`episode_edit_lock` —— 按 ``episode_id`` 索引的
    ``asyncio.Lock``，让同一话次的 HTTP 写操作串行执行；
 2. :func:`ensure_episode_idle_for_edit` —— 后台运行态冲突检查：该话处于
-   ``running`` / ``queued``，或当前阶段是 ``s2_segmenter`` / ``s3_vision`` /
-   ``s4_scriptwriter`` 时，人工写操作直接返回 HTTP 409。
+   ``running`` / ``queued`` 时人工写操作直接返回 HTTP 409。注意 ``job_runner``
+   在任务完成/失败后会**有意保留** ``current_stage`` 供前端展示（例如
+   ``status="done", current_stage="s3_vision"``），因此不能在非运行态下仅凭
+   残留的 ``current_stage`` 阻断编辑；只有 status 缺失/为空（未初始化的防御场景）
+   且 current_stage 落在 S2/S3/S4 时才拦截。
 
 锁按事件循环隔离（``WeakKeyDictionary[loop, dict[episode_id, Lock]]``），避免
 测试里多个 ``TestClient`` 各自新起事件循环时复用同一把已绑定旧循环的锁导致
@@ -80,7 +83,12 @@ async def episode_edit_lock(episode_id: str) -> AsyncIterator[None]:
 
 
 def ensure_episode_idle_for_edit(runner: Any, episode_id: str) -> None:
-    """该话后台处于运行/排队，或正在跑 S2/S3/S4 时抛 HTTP 409。
+    """该话后台处于运行/排队时抛 HTTP 409。
+
+    仅当 ``status`` 明确处于 ``running`` / ``queued``，或 ``status`` 缺失/为空
+    且 ``current_stage`` 落在 S2/S3/S4 时拒绝。``done`` / ``failed`` / ``idle``
+    状态下 ``job_runner`` 会保留最后停留的 ``current_stage`` 供前端展示，不能
+    据此阻断人工编辑（Patch v4.85 P0-1）。
 
     读取 ``runner.state(episode_id)``；runner 或 state 缺失（纯离线单测、从未
     提交过任务）时放行。只读不改状态，也不会为未知话次创建 EpisodeState。
@@ -98,5 +106,7 @@ def ensure_episode_idle_for_edit(runner: Any, episode_id: str) -> None:
         return
     status = str(getattr(state, "status", "") or "").strip().lower()
     current_stage = str(getattr(state, "current_stage", "") or "").strip().lower()
-    if status in BUSY_EDIT_STATUSES or current_stage in BUSY_EDIT_STAGES:
+    if status in BUSY_EDIT_STATUSES or (
+        not status and current_stage in BUSY_EDIT_STAGES
+    ):
         raise HTTPException(status_code=409, detail=EDIT_BUSY_DETAIL)
