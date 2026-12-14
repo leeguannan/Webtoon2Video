@@ -245,6 +245,8 @@ FIELD_LOCKS: list[tuple[type, tuple[str, ...]]] = [
             "sfx_events",
             # Patch v4.60：动态字幕 ASS 路径（Stage 6 产出，Stage 7 在 libass 可用时整段烧录）。
             "subtitle_ass_path",
+            # Patch v4.83：未进成片的音效清单（额度/间隔/让位被丢弃）。
+            "sfx_dropped",
             # Patch v4.81：剧本内容指纹（Stage 6 写入，Stage 7 出片前校验同源）。
             "script_hash",
         ),

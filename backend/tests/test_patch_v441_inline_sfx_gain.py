@@ -194,16 +194,19 @@ def test_select_sfx_events_skips_empty_keys() -> None:
 
 
 def test_inline_sfx_survives_when_beat_queue_is_full() -> None:
-    """内联音效不再被整句级队列挤掉（v4.41 修掉的连带缺陷）。
+    """内联音效不再被整句级队列挤掉（v4.41 修掉，v4.83 把额度彻底分开）。
 
-    历史实现把两种来源放进同一条队列：内联落点（3000ms）比前一条整句级
-    （0ms）只晚 3 秒，被 6000ms 节流直接丢弃；而 8 条上限一旦占满，
-    内联更是整条没机会进成片。
+    历史实现把两种来源放进同一条队列、共享「全话 8 条」额度：内联落点（3000ms）
+    比前一条整句级（0ms）只晚 3 秒，被 6000ms 节流直接丢弃；而 8 条上限一旦占满，
+    内联更是整条没机会进成片——作者在送音文本里显式写的 ``[sfx:key]`` 会被
+    **静默丢弃**（实测一话 28 条内联只排进 8 条）。
+
+    v4.83 起两类额度互不占用：整句级仍是 8 条，内联用自己的额度（默认 64）。
     """
     beats = [(index * 6000, f"key_{index}") for index in range(8)]
     events = select_sfx_events([*beats, (3000, "slap", "inline")])
 
-    assert len(events) == 8, "内联与整句级共享「全话 8 条」总额度"
+    assert len(events) == 9, "整句级 8 条 + 内联 1 条，两类额度互不占用"
     inline = [event for event in events if event.source == "inline"]
     assert [event.sfx_key for event in inline] == ["slap"]
     assert inline[0].start_ms == 3000

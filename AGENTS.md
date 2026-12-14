@@ -24,6 +24,7 @@
 | 记忆确认卡（角色档案 / 本话新增伏笔的人工增删） | `src/components/MemoryConfirmCard.tsx`（角色行稳定 key）+ `backend/src/core/memory_draft.py::allocate_thread_ids`（新增伏笔分配空闲 `tN`）+ `backend/src/web/routes/memory.py::_reserved_thread_ids`（保留集＝基线快照 ∪ live 记忆体）+ `backend/src/web/server.py::_apply_memory_draft_edits` |
 | 出片同源闸门（时间轴 × 剧本） | `backend/src/core/memory_draft.py::compute_script_content_hash`（剧本指纹）+ `backend/src/core/schemas.py::RenderTimeline.script_hash` + `backend/src/stages/s6_timeline.py::build_timeline`（剔除零时长音频 / 写指纹）+ `backend/src/stages/s7_parts/s7_audio_mix.py::_beat_start_map`（无落点不再兜底 0 秒）+ `backend/src/stages/s7_renderer.py::_assert_timeline_matches_script`（指纹不符拒绝出片） |
 | 剧本 Beat 结构不变量（硬切分 / 一格多句） | `backend/src/stages/s4_parts/s4_beat_invariants.py`（引导句归并 + 画面增量体检）+ `backend/src/stages/s4_parts/s4_memory_sync.py`（剧透清理链跨过引导句 / 转述型动词 / 同格硬规则）+ `backend/prompts/script_narrate.md`、`story_draft.md`、`script_story_draft.md`（写稿契约） |
+| 内联音效额度（作者编排的 `[sfx:key]`） | `backend/src/stages/s6_timeline.py::select_sfx_events`（内联额度独立 + 丢弃留痕）+ `backend/src/core/schemas.py::RenderTimeline.sfx_dropped` |
 | 气泡原文 `original_text` | 契约 `backend/src/core/schemas.py`（`DialogueBubble`）+ 归一 `backend/src/core/normalize.py` + Prompt `backend/prompts/vision_extract(.batch).md` |
 | Raw → Frontend 数据归一 | `src/api/adapters.ts` |
 | 人称点名（旁白/标题/简介里的他·她 → 角色名） | `backend/src/core/pronoun_guard.py`（判断与替换：引号保护、同小句排斥、只挡不换）+ `backend/src/stages/s4_parts/s4_pronoun_names.py`（S4 收口、候选分层、`04_script/pronoun_report.json`）+ Prompt 铁律见 `story_draft.md` / `script_narrate.md` / `script_overview.md` / `memory_induce.md` / `publish_copy.md` |
@@ -36,7 +37,7 @@
 
 ## 测试跑法（最重要）
 
-后端共 **2438** 条 pytest 用例（113 个测试文件，实测 2026-12-14），`pytest-xdist` 已装在 `backend/.venv`。
+后端共 **2447** 条 pytest 用例（114 个测试文件，实测 2026-12-14），`pytest-xdist` 已装在 `backend/.venv`。
 **开发期默认只跑快档，交付前再跑一次全量。**
 
 ```bash
@@ -58,7 +59,7 @@ cd backend
   视频编码 `libx264` 为 0 次——这些调用测的正是「裁剪后真实时长」，砍掉会丢断言，故保留。
 - `--dist loadfile` 让同一文件的用例固定在一个 worker，module 级 fixture 不重复执行，
   全量档比默认 `--dist load` 快约 1/3。
-- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 2438 条。
+- 默认 `pytest`（不带 `-n`）行为不变：串行跑全部 2447 条。
 
 前端检查：
 

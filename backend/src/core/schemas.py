@@ -625,6 +625,12 @@ class RenderTimeline(BaseModel):
     #: ``ass=`` 滤镜烧录整段动态字幕，否则回退 Pillow PNG overlay 路径。
     #: ``None`` = 没有动态字幕文件（默认，与历史行为一致）。
     subtitle_ass_path: str | None = None
+    #: Patch v4.83：未进成片的音效清单（额度 / 间隔 / 让位被丢弃）。
+    #:
+    #: 作者在送音文本里显式写的 ``[sfx:key]`` 如果没能排进时间轴，
+    #: 这里会记下是哪个音效、什么时间、什么原因被丢——避免「加了音效但成片没有」
+    #: 变成一桩查无实据的悬案。旧 timeline.json 没有该字段时按空列表处理。
+    sfx_dropped: list[dict[str, Any]] = Field(default_factory=list)
     #: Patch v4.81：剧本内容指纹（beat id + 正文 + 目标分镜的 sha256 前 16 位）。
     #:
     #: Stage 6 写盘时落进去，Stage 7 出片前拿它与 ``04_script/script.json``

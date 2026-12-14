@@ -179,6 +179,16 @@ SFX_POSITION_TAIL_OFFSET_MS = 150
 #: 独立间隔（1200ms）——只要不重叠即可。
 SFX_INLINE_MIN_GAP_MS = 1200
 
+#: Patch v4.83：**内联音效的独立额度**（整话最多多少条）。
+#:
+#: 为什么要独立额度：``SFX_MAX_EVENTS = 8`` 是 v3.1 Patch 11 给「模型自动挑的
+#: 整句级音效」定的点睛上限（4~8 处），但 v4.40 之后的**内联音效性质完全不同**——
+#: 它是作者在送音文本里用 ``[sfx:key]`` **显式编排**的落点，属于「我要这个音效」。
+#: 两者共享额度时，人工在第 9 句之后加的任何内联音效都会被**静默丢弃**
+#: （实测一话 28 条内联只排进 8 条，后面的全没了，而且日志一句都不吭）。
+#: 现在额度分开：内联按自己的额度走（只受 1200ms 不重叠约束），整句级仍是 8 条。
+SFX_INLINE_MAX_EVENTS = 64
+
 #: Patch v4.41：整句级音效与内联音效之间的「让位」距离（毫秒）。
 #:
 #: 内联音效是显式编排出来的点睛，优先级高于整句级的 ``sfx_cue`` 兜底：
@@ -669,13 +679,14 @@ def select_sfx_events(
     max_events: int = SFX_MAX_EVENTS,
     inline_min_gap_ms: int = SFX_INLINE_MIN_GAP_MS,
     inline_cross_gap_ms: int = SFX_INLINE_CROSS_GAP_MS,
+    inline_max_events: int = SFX_INLINE_MAX_EVENTS,
+    dropped: list[dict[str, Any]] | None = None,
 ) -> list[SfxEvent]:
     """把候选音效按时间排序后做节流（最小间隔 + 数量上限）。
 
     * 任意两条保留的**整句级**事件间隔必须 ``>= min_gap_ms``（默认 6000ms）；
-    * 整话最多 ``max_events`` 条（默认 8 条，内联与整句级**共享**这个额度）。
-
-    这两条限制保证音效是「点睛」而不是「背景」——连着响会把解说压没。
+    * 整句级整话最多 ``max_events`` 条（默认 8 条）——这条限制保证音效是
+      「点睛」而不是「背景」，连着响会把解说压没。
 
     **Patch v4.41：区分来源，句内内联音效优先。**
 
@@ -689,7 +700,16 @@ def select_sfx_events(
     * ``beat``（整句级 ``sfx_cue`` / 关键词兜底）仍走原来的 6000ms 节流，
       但落在内联音效 ``inline_cross_gap_ms``（默认 2000ms）范围内时会让位——
       内联是作者明确要的点睛，优先级更高。
-    * 两条规则共享 ``max_events`` 总额度，与「全话 4~8 处音效」的上限一致。
+
+    **Patch v4.83：额度彻底分开 + 丢弃留痕。**
+
+    * 以前两条规则**共享** ``max_events`` 这一个额度：作者在第 9 句之后写的
+      ``[sfx:key]`` 会被整句级额度连坐砍掉，而且**日志一声不吭**——
+      实测一话 28 条内联只排进 8 条，后面的作者编排的音效全部消失。
+      现在内联有自己的额度 ``inline_max_events``（默认 64），整句级仍占
+      ``max_events``，两者互不占用。
+    * 被丢弃的条目会写进 ``dropped``（带原因），由调用方记进时间轴并打日志——
+      「我加了音效但成片没有」必须立刻可见，不能靠猜。
     """
     inline_candidates: list[tuple[int, str]] = []
     beat_candidates: list[tuple[int, str]] = []
@@ -705,28 +725,47 @@ def select_sfx_events(
             beat_candidates.append((start, key))
 
     limit = max(0, int(max_events))
+    inline_limit = max(0, int(inline_max_events))
 
-    # ---- 第一轮：内联音效（受保护，优先占位）----
+    def _drop(start: int, key: str, source: str, reason: str) -> None:
+        if dropped is None:
+            return
+        dropped.append(
+            {
+                "sfx_key": key,
+                "start_ms": int(start),
+                "source": source,
+                "reason": reason,
+            }
+        )
+
+    # ---- 第一轮：内联音效（作者显式编排，用自己的额度）----
     kept_inline: list[SfxEvent] = []
     last_inline: int | None = None
     for start, key in sorted(inline_candidates, key=lambda item: (item[0], item[1])):
-        if len(kept_inline) >= limit:
-            break
+        if len(kept_inline) >= inline_limit:
+            # 不用 break：后面还有别的候选，要逐条留痕。
+            _drop(start, key, "inline", "max_events")
+            continue
         if last_inline is not None and start - last_inline < int(inline_min_gap_ms):
+            _drop(start, key, "inline", "min_gap")
             continue
         kept_inline.append(SfxEvent(sfx_key=key, start_ms=start, source="inline"))
         last_inline = start
 
-    # ---- 第二轮：整句级音效（原节流规则，遇到内联让位）----
+    # ---- 第二轮：整句级音效（原节流规则，遇到内联让位；额度与内联分开）----
     kept_beat: list[SfxEvent] = []
     last_beat: int | None = None
     for start, key in sorted(beat_candidates, key=lambda item: (item[0], item[1])):
-        if len(kept_inline) + len(kept_beat) >= limit:
-            break
+        if len(kept_beat) >= limit:
+            _drop(start, key, "beat", "max_events")
+            continue
         if last_beat is not None and start - last_beat < int(min_gap_ms):
+            _drop(start, key, "beat", "min_gap")
             continue
         if any(abs(start - event.start_ms) < int(inline_cross_gap_ms) for event in kept_inline):
             # 内联音效优先：这一处让给它。
+            _drop(start, key, "beat", "yield_to_inline")
             continue
         kept_beat.append(SfxEvent(sfx_key=key, start_ms=start, source="beat"))
         last_beat = start
@@ -1065,7 +1104,21 @@ def build_timeline(
             else:
                 offset = 0
             sfx_candidates.append((int(plan["start"]) + offset, key, "beat"))
-    sfx_events = select_sfx_events(sfx_candidates)
+    # Patch v4.83：被丢弃的音效必须留痕——「作者写了 [sfx:key] 但成片没有」
+    # 这件事要一眼可见，而不是靠猜。
+    dropped_sfx: list[dict[str, Any]] = []
+    sfx_events = select_sfx_events(sfx_candidates, dropped=dropped_sfx)
+    if dropped_sfx:
+        detail = "；".join(
+            f"{item.get('sfx_key')}@{item.get('start_ms')}ms"
+            f"（{item.get('source')}/{item.get('reason')}）"
+            for item in dropped_sfx[:12]
+        )
+        print(
+            f"[s6_timeline] {len(dropped_sfx)} 条音效未进成片（额度/间隔/让位）：{detail}"
+            f"{' …' if len(dropped_sfx) > 12 else ''}",
+            file=sys.stderr,
+        )
 
     # Patch v4.81：零时长的音频片段**不进时间轴**。
     # 上面的排布循环对 ``duration_ms <= 0`` 的片段是直接 ``continue`` 的——它既没有
@@ -1097,6 +1150,8 @@ def build_timeline(
         audios=list(playable),
         subtitles=subtitles,
         sfx_events=sfx_events,
+        # Patch v4.83：落盘被丢弃的音效清单，供审核台/排查直接看。
+        sfx_dropped=dropped_sfx,
         # Patch v4.81：落剧本指纹，供 Stage 7 出片前做「时间轴与剧本同源」校验。
         script_hash=compute_script_content_hash(script),
     )
