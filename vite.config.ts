@@ -19,7 +19,14 @@ export default defineConfig(() => {
     },
     server: {
       hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch:
+        process.env.DISABLE_HMR === 'true'
+          ? null
+          : {
+              // 只监听前端源码：backend（含 .venv）与 workspace 运行产物
+              // 体积大且持续写入，纳入监听会让 Vite 空转占满 CPU。
+              ignored: ['**/backend/**', '**/workspace/**', '**/dist/**'],
+            },
       // 控制台后端（FastAPI）：/api 走 REST/SSE，/workspace 直接取工作区静态资源。
       proxy: {
         '/api': {
