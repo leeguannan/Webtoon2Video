@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 
 from typing import Any
 
-from core import panel_edit, review_marks
+from core import panel_edit, panel_narration, review_marks
 from core.io_utils import write_json_atomic
 from core.manifest import ManifestManager
 from web.server import (  # noqa: F401  门面：复用 server.py 的模块级符号
@@ -22,6 +22,7 @@ from web.server import (  # noqa: F401  门面：复用 server.py 的模块级�
     PANEL_SUFFIXES,
     PanelCropRequest,
     PanelFlagRequest,
+    PanelNarrationRequest,
     PanelReviewRequest,
     PanelSplitRequest,
     Path,
@@ -271,6 +272,55 @@ async def set_panel_review(
         view.episode_dir(series_id, episode_no), panel_id, bool(payload.reviewed)
     )
     return result
+
+
+@router.put("/api/episodes/{episode_id}/panels/{panel_id}/narration")
+async def set_panel_narration(
+    request: Request,
+    episode_id: str,
+    panel_id: str,
+    payload: PanelNarrationRequest,
+) -> dict[str, Any]:
+    """写入 / 更新「这一格必须有旁白」的人工标注（Patch v4.79）。
+
+    只写话次根目录的 ``panel_narration.json``，**不碰** ``vision.json``：
+
+    * 纯字卡按 v3.2 契约不进画面池，模型不会给它写句子；人工在这里写一句，
+      Stage 4 定稿时会**原样**生成一条 beat，并让这一格作为画面出镜；
+    * 空文本是合法标注——意思是「这一格要讲，但话由 AI 来写」；
+    * 标注是人的意图，重跑 Stage 3 不该把它清掉。
+
+    撤销标注请调 ``DELETE``。
+    """
+    view = request.app.state.view
+    located = view.find_episode(episode_id)
+    if located is None:
+        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
+    series_id, episode_no = located
+    episode_dir = view.episode_dir(series_id, episode_no)
+    vision = _load_episode_vision(episode_dir)
+    if vision is not None and panel_id not in {
+        str(panel.panel_id) for panel in vision.panels
+    }:
+        # 有识图结果却找不到这一格：多半是手滑写错 ID，早点拒绝别落一份脏标注。
+        raise HTTPException(status_code=404, detail=f"这一话没有这一格：{panel_id}")
+    try:
+        return panel_narration.save_panel_narration(episode_dir, panel_id, payload.text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/api/episodes/{episode_id}/panels/{panel_id}/narration")
+async def clear_panel_narration(request: Request, episode_id: str, panel_id: str) -> dict[str, Any]:
+    """撤销「这一格必须有旁白」的标注（回到按 AI 判断）。"""
+    view = request.app.state.view
+    located = view.find_episode(episode_id)
+    if located is None:
+        raise HTTPException(status_code=404, detail=f"找不到话次：{episode_id}")
+    series_id, episode_no = located
+    return panel_narration.clear_panel_narration(
+        view.episode_dir(series_id, episode_no), panel_id
+    )
 
 
 def _clean_characters(names: list[str]) -> list[str]:

@@ -51,6 +51,7 @@ from core.normalize import (
     normalize_script_payload,
     quote_char_count,
 )
+from core import panel_narration
 from core.io_utils import write_json_atomic
 from core.manifest import utc_now
 from core.memory import Stage4Context, StoryBibleManager, gender_tag
@@ -102,6 +103,11 @@ from utils.tts_tags import (
 
 from stages.s4_parts.s4_pronoun_names import (  # noqa: F401  门面重导出
     sanitize_script_pronouns,
+)
+from stages.s4_parts.s4_panel_narration import (  # noqa: F401  门面重导出
+    generate_marked_narrations,
+    inject_marked_narrations,
+    uncovered_marked_panels,
 )
 from stages.s4_parts.s4_memory_sync import (
     _QUOTED_SPEECH_RE,
@@ -1999,6 +2005,70 @@ def _write_pronoun_report(
         )
 
 
+async def _inject_panel_narrations(
+    script: NarrationScript,
+    *,
+    client: LLMClient | None,
+    model: str,
+    context: Stage4Context,
+    vision: VisionWindowOutput | None,
+    storyboard: EpisodeStoryboard | None,
+    series_dir: str | Path | None,
+    series_title: str = "",
+) -> list[dict]:
+    """Patch v4.79：把人工标注的「本格旁白」注入定稿剧本。
+
+    * sidecar 在话次根目录 ``panel_narration.json``（重跑 Stage 3 不会被冲掉）；
+    * 人工写了文字 → 原样使用；只标记没写 → 小模型按画面摘要补一句；
+    * 注入后再统一重编号，返回逐格处理结果（空列表 = 这一话没有标注）。
+
+    任何一步失败都只打日志：人工标注是增强，不该让整话剧本写不出来。
+    """
+    if series_dir is None:
+        return []
+    try:
+        episode_dir = episode_dir_for(series_dir, context.episode_no)
+        marks = panel_narration.load_panel_narration(episode_dir)
+    except Exception as exc:  # noqa: BLE001 - 坏 sidecar 不该阻断定稿
+        print(f"[w2v] 本格旁白标注读取失败（按无标注继续）：{exc}", file=sys.stderr)
+        return []
+    if not marks:
+        return []
+    panels = list(getattr(vision, "panels", ()) or ())
+    panel_map = {str(panel.panel_id): panel for panel in panels}
+    missing = uncovered_marked_panels(script, marks)
+    generated: dict[str, str] = {}
+    if missing:
+        generated = await generate_marked_narrations(
+            client,
+            model=model,
+            panel_ids=missing,
+            panel_map=panel_map,
+            series_title=series_title,
+            episode_no=context.episode_no,
+        )
+    try:
+        rows = inject_marked_narrations(
+            script,
+            marks,
+            panels=panels,
+            storyboard=storyboard,
+            generated=generated,
+        )
+    except Exception as exc:  # noqa: BLE001 - 注入失败退回模型原稿
+        print(f"[w2v] 本格旁白注入失败（按模型原稿继续）：{exc}", file=sys.stderr)
+        return []
+    if rows:
+        done = [row for row in rows if row.get("mode") != "skip"]
+        print(
+            f"[w2v] 本格旁白：注入 {len(done)} 格"
+            f"（人工 {sum(1 for r in done if r.get('source') == 'manual')} / "
+            f"AI 补 {sum(1 for r in done if r.get('source') == 'ai')}）",
+            file=sys.stderr,
+        )
+    return rows
+
+
 async def write_episode_script(
     client: LLMClient,
     *,
@@ -3115,6 +3185,20 @@ async def write_episode_script(
     )
     if pronoun_issues:
         _write_pronoun_report(series_dir, context.episode_no, pronoun_issues)
+    # Patch v4.79：人工在逐格检视器里标注的「本格旁白」注入。
+    # 纯字卡按 v3.2 契约不进画面池，模型不会为它写句子；人工明确要讲的那几格
+    # 由这里确定性补一条 beat（写了文字就原样用，只标记就让小模型补一句），
+    # 于是这一格既被讲、也作为画面出镜。放在代词收口之后：人工原话不许被改写。
+    await _inject_panel_narrations(
+        script,
+        client=client,
+        model=model,
+        context=context,
+        vision=vision,
+        storyboard=resolved_storyboard,
+        series_dir=series_dir,
+        series_title=series_title,
+    )
     # Patch v4.50：Stage 4 产出的剧本一律不预填 tts_text。
     # 送音文本（语气词标签 / 句中停顿 / [sfx:key] / 脱敏词改写）只由
     # Stage 4B「AI 一键校正」或审核台人工编辑写入；这里强收口，

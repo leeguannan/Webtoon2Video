@@ -1170,6 +1170,14 @@ export interface StoryboardPanelInfo {
    * 打 `[出镜：A、B]`，`s4_memory_sync` 也用它判定角色在场。
    */
   characters?: string[];
+  /**
+   * Patch v4.79：人工标注的「本格旁白」。
+   *
+   * - `undefined`：没标注，S4 按 AI 判断走（纯字卡默认没有旁白）；
+   * - 空串：只标记「这一格要讲」，句子由 S4 调小模型补；
+   * - 有文字：S4 原样生成一条 beat，并让这一格作为画面出镜。
+   */
+  manual_narration?: string;
 }
 
 /** PATCH /episodes/{id}/panels/{panel_id}/review 的响应体（Patch v4.76）。 */
@@ -1178,6 +1186,15 @@ export interface PanelReviewResponse {
   reviewed: boolean;
   /** 本话当前已核对的格数。 */
   reviewed_count: number;
+}
+
+/** PUT / DELETE /episodes/{id}/panels/{panel_id}/narration 的响应体（Patch v4.79）。 */
+export interface PanelNarrationResponse {
+  panel_id: string;
+  /** 保存后的标注文本（空串 = 只标记让 AI 补）。 */
+  text: string;
+  /** 本话当前被标注的格数。 */
+  marked_count: number;
 }
 
 /** PATCH /episodes/{id}/panels/{panel_id} 的请求体（Patch v4.58）。 */

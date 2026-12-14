@@ -19,6 +19,7 @@ import type {
   EpisodeSourceRecord,
   MemoryAuditReport,
   MemoryConfirmPayload,
+  PanelNarrationResponse,
   PanelReviewResponse,
   ScriptBeat,
   SeriesStyleProfileResponse,
@@ -644,6 +645,38 @@ export async function setPanelReviewed(
       method: 'PATCH',
       body: JSON.stringify({ reviewed }),
     },
+  );
+}
+
+/**
+ * 写入「这一格必须有旁白」的人工标注（Patch v4.79）。
+ *
+ * 纯字卡按 v3.2 契约不进画面池，模型不会给它写句子；在这里写一句，Stage 4
+ * 定稿时会原样生成一条 beat，并让这一格作为画面出镜。传空串表示「要讲，
+ * 但话由 AI 来写」。
+ */
+export async function setPanelNarration(
+  episodeId: string,
+  panelId: string,
+  text: string,
+): Promise<PanelNarrationResponse> {
+  return request<PanelNarrationResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/panels/${encodeURIComponent(panelId)}/narration`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ text }),
+    },
+  );
+}
+
+/** 撤销本格旁白标注（该格回到「按 AI 判断」）。（Patch v4.79） */
+export async function clearPanelNarration(
+  episodeId: string,
+  panelId: string,
+): Promise<PanelNarrationResponse> {
+  return request<PanelNarrationResponse>(
+    `/episodes/${encodeURIComponent(episodeId)}/panels/${encodeURIComponent(panelId)}/narration`,
+    { method: 'DELETE' },
   );
 }
 

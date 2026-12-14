@@ -103,6 +103,14 @@ interface PanelInspectorModalProps {
     panelId: string,
     patch: PanelVisionUpdatePayload
   ) => Promise<PanelVisionUpdateResponse | null>;
+  /**
+   * Patch v4.79：保存「本格旁白」标注。空串 = 只标记「这一格要讲」，
+   * 句子由 Stage 4 让 AI 补；`null` = 撤销标注（回到按 AI 判断）。
+   */
+  onSaveNarration?: (
+    panelId: string,
+    text: string | null
+  ) => Promise<void> | void;
 }
 
 /** 把说话人匹配到作品角色档案（主名 → 别名 → 包含匹配）。 */
@@ -263,6 +271,7 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
   isQuoteLocked,
   onToggleQuote,
   onSavePanel,
+  onSaveNarration,
 }) => {
   const panelId = panelIds[index] ?? '';
   const info = panelIndex[panelId];
@@ -286,6 +295,8 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
   const [charactersDraft, setCharactersDraft] = useState<string[]>([]);
   const [dialoguesDraft, setDialoguesDraft] = useState<DialogueBubble[]>([]);
   const [savingEdit, setSavingEdit] = useState(false);
+  /** Patch v4.79：本格旁白草稿。`null` = 没标注，空串 = 只标记让 AI 补。 */
+  const [narrationDraft, setNarrationDraft] = useState<string | null>(null);
   /** 角色选择器开在哪：描述区的「标记角色」/ 角色区的「标记出镜人物」。 */
   const [pickerFor, setPickerFor] = useState<'summary' | 'characters' | null>(null);
   const summaryRef = useRef<HTMLTextAreaElement | null>(null);
@@ -296,7 +307,8 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
     editing &&
     (summaryDraft.trim() !== (info?.scene_summary ?? '').trim() ||
       charactersKey(charactersDraft) !== charactersKey(info?.characters) ||
-      dialoguesKey(dialoguesDraft) !== dialoguesKey(info?.dialogues));
+      dialoguesKey(dialoguesDraft) !== dialoguesKey(info?.dialogues) ||
+      narrationDraft !== (info?.manual_narration ?? null));
 
   useEffect(() => {
     setZoom(1);
@@ -308,6 +320,7 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
     setEditing(false);
     setPickerFor(null);
     setSummarySelection('');
+    setNarrationDraft(null);
   }, [panelId]);
 
   const canPrev = index > 0;
@@ -407,11 +420,18 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
     setSummaryDraft(info?.scene_summary ?? '');
     setCharactersDraft([...(info?.characters ?? [])]);
     setDialoguesDraft((info?.dialogues ?? []).map((item) => ({ ...item })));
+    setNarrationDraft(info?.manual_narration ?? null);
     setSummarySelection('');
     setPickerFor(null);
     setEditing(true);
     setNotice('编辑中：改完按「保存」或 ⌘/Ctrl+Enter');
-  }, [info?.scene_summary, info?.characters, info?.dialogues]);
+  }, [
+    info?.scene_summary,
+    info?.characters,
+    info?.dialogues,
+    // Patch v4.79 修复：漏了它，进编辑态读到的是保存前的旧 info，本格旁白会显示成「未标注」。
+    info?.manual_narration,
+  ]);
 
   const cancelEdit = useCallback(() => {
     if (dirty && !window.confirm('放弃这一格的修改？')) return;
@@ -438,17 +458,31 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
         clear_warnings: true,
       };
       const res = await onSavePanel(panelId, patch);
+      // Patch v4.79：旁白标注走独立端点（写在 panel_narration.json，重跑
+      // Stage 3 不会丢）。只有真的改过才发请求，避免每次保存都写一遍盘。
+      if (onSaveNarration && narrationDraft !== (info?.manual_narration ?? null)) {
+        await onSaveNarration(panelId, narrationDraft);
+      }
       if (res) {
         setEditing(false);
         setPickerFor(null);
-        setNotice('已保存：出镜人物会带进 Stage 4 撰稿');
+        setNotice('已保存：出镜人物与本格旁白都会带进 Stage 4');
       }
     } catch (err) {
       setNotice(`保存失败：${(err as Error)?.message ?? '未知错误'}`);
     } finally {
       setSavingEdit(false);
     }
-  }, [onSavePanel, panelId, summaryDraft, charactersDraft, dialoguesDraft]);
+  }, [
+    onSavePanel,
+    onSaveNarration,
+    panelId,
+    summaryDraft,
+    charactersDraft,
+    dialoguesDraft,
+    narrationDraft,
+    info?.manual_narration,
+  ]);
 
   const addCharacter = useCallback((name: string) => {
     const clean = name.trim();
@@ -482,7 +516,9 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
       const start = area?.selectionStart ?? summaryDraft.length;
       const end = area?.selectionEnd ?? start;
       const selected = summaryDraft.slice(start, end).trim();
-      const snippet = selected ? `${selected}（${clean}）` : clean;
+      // Patch v4.79：没选中片段时也补全角括号——用户口径是「选一个角色到描述里，
+      // 自动变成（角色名）」，两种入口（标记选中片段 / 光标处插入）产物必须一致。
+      const snippet = selected ? `${selected}（${clean}）` : `（${clean}）`;
       setSummaryDraft(
         summaryDraft.slice(0, start) + snippet + summaryDraft.slice(end)
       );
@@ -970,12 +1006,12 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
                         setPickerFor(pickerFor === 'summary' ? null : 'summary')
                       }
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 cursor-pointer"
-                      title="先在上面选中「金发西装男子」这类称呼，再点这里选确定角色；没选中就在光标处插入角色名"
+                      title="先在上面选中「金发西装男子」这类称呼，再点这里选确定角色；没选中就在光标处插入（角色名）"
                     >
                       <UserPlus className="w-3 h-3" />
                       {summarySelection
                         ? `标记「${summarySelection.slice(0, 12)}${summarySelection.length > 12 ? '…' : ''}」为角色`
-                        : '插入角色名'}
+                        : '插入（角色名）'}
                     </button>
                     <span className="text-[11px] text-slate-400">
                       标注写成「描述（角色名）」，原描述不删
@@ -1270,6 +1306,64 @@ export const PanelInspectorModal: React.FC<PanelInspectorModalProps> = ({
                     );
                   })}
                 </ul>
+              )}
+            </section>
+
+            {/* Patch v4.79：本格旁白（人工要求「这一格必须有旁白」） */}
+            <section className="px-4 py-3 bg-white border-b border-slate-200">
+              <div className="flex items-baseline justify-between gap-2">
+                <h3 className="text-[11px] font-semibold text-slate-500 tracking-wide">
+                  本格旁白
+                </h3>
+                <span className="text-[11px] text-slate-400">
+                  {info?.is_pure_text_card || blank
+                    ? 'AI 判定这格不讲，写一句就会强制它出镜'
+                    : '留空交给 AI，写了就按你的原话配音'}
+                </span>
+              </div>
+              {editing ? (
+                <div className="mt-1.5 space-y-1.5">
+                  <textarea
+                    value={narrationDraft ?? ''}
+                    onChange={(event) => setNarrationDraft(event.target.value)}
+                    rows={2}
+                    placeholder="写一句这一格的旁白；留空表示「这一格要讲，但话由 AI 补」"
+                    className="w-full rounded border border-slate-300 px-2 py-1.5 text-sm leading-relaxed text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  />
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-slate-400">
+                      {narrationDraft === null
+                        ? '未标注（S4 按 AI 判断）'
+                        : narrationDraft.trim()
+                          ? '将原样用作这一格的旁白，并强制这一格出镜'
+                          : '已标记：这一格要讲，话由 AI 补'}
+                    </span>
+                    {narrationDraft !== null && (
+                      <button
+                        type="button"
+                        onClick={() => setNarrationDraft(null)}
+                        className="ml-auto px-2 py-0.5 rounded text-[11px] border border-slate-300 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                        title="撤销标注，这一格回到「按 AI 判断」"
+                      >
+                        撤销标注
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (info?.manual_narration ?? null) === null ? (
+                <p className="mt-1 text-xs text-slate-400">
+                  {info?.is_pure_text_card || blank
+                    ? 'AI 判定为纯字卡 / 非剧情页：默认不配旁白，也不进画面池'
+                    : '没标注：这一格讲不讲由 AI 决定'}
+                </p>
+              ) : (info?.manual_narration ?? '').trim() ? (
+                <p className="mt-1 text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
+                  {info?.manual_narration}
+                </p>
+              ) : (
+                <p className="mt-1 text-xs text-emerald-700">
+                  已标记：这一格要讲，话由 AI 补
+                </p>
               )}
             </section>
 

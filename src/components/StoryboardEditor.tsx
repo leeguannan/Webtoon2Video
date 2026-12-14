@@ -36,7 +36,11 @@ import type {
   StoryboardPanelInfo,
   StoryboardScene,
 } from '../types/studio';
-import { setPanelReviewed } from '../api/studioApi';
+import {
+  clearPanelNarration,
+  setPanelNarration,
+  setPanelReviewed,
+} from '../api/studioApi';
 import {
   PanelInspectorModal,
   type InspectorSceneInfo,
@@ -1298,6 +1302,15 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
   const [inspectorPanelId, setInspectorPanelId] = useState('');
   /** 核对进度的本地覆盖（后端已落盘，这里只为「点完即见」，不重复拉整份 storyboard）。 */
   const [reviewedOverrides, setReviewedOverrides] = useState<Record<string, boolean>>({});
+  /**
+   * Patch v4.79：本格旁白标注的本地覆盖。
+   *
+   * `null` = 撤销标注（该格回到「按 AI 判断」）；空串 = 只标记让 AI 补；
+   * 有文字 = 人工原话。与核对状态同理，只为「点完即见」，不重复拉整份编排。
+   */
+  const [narrationOverrides, setNarrationOverrides] = useState<
+    Record<string, string | null>
+  >({});
   /** 卡片网格的逐格筛选。 */
   const [panelFilter, setPanelFilter] = useState<PanelFilter>('all');
 
@@ -1334,6 +1347,8 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
       setVisionPatches({});
       // Patch v4.76：核对进度覆盖同理，必须随话次一起清掉。
       setReviewedOverrides({});
+      // Patch v4.79：本格旁白覆盖同理（标注本身已由后端随编排下发）。
+      setNarrationOverrides({});
       setInspectorOpen(false);
       setInspectorPanelId('');
       onScenesLoaded?.(payload.scenes.length);
@@ -1350,6 +1365,7 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
     setVisionPatches({});
     // Patch v4.76：核对进度与检视器状态同样按话次隔离。
     setReviewedOverrides({});
+    setNarrationOverrides({});
     setInspectorOpen(false);
     setInspectorPanelId('');
     void load();
@@ -1479,8 +1495,18 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
       if (!current) return;
       merged[panelId] = { ...current, reviewed: reviewedOverrides[panelId] };
     });
+    // Patch v4.79：本格旁白覆盖（`null` 表示已撤销，即"没标注"）。
+    Object.keys(narrationOverrides).forEach((panelId) => {
+      const current = merged[panelId];
+      if (!current) return;
+      const text = narrationOverrides[panelId];
+      merged[panelId] = {
+        ...current,
+        manual_narration: text === null ? undefined : text,
+      };
+    });
     return merged;
-  }, [data, visionPatches, reviewedOverrides]);
+  }, [data, visionPatches, reviewedOverrides, narrationOverrides]);
 
   /** 逐幕的顺序/重复引用提示（镜像后端校验，只提示不阻断保存）。 */
   const sceneIssues = useMemo(() => findSceneOrderIssues(scenes), [scenes]);
@@ -1552,6 +1578,26 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
     async (panelId: string, reviewed: boolean) => {
       const res = await setPanelReviewed(episode.episode_id, panelId, reviewed);
       setReviewedOverrides((prev) => ({ ...prev, [res.panel_id]: res.reviewed }));
+    },
+    [episode.episode_id]
+  );
+
+  /**
+   * Patch v4.79：保存本格旁白（`null` = 撤销标注）。
+   *
+   * 与识图纠偏分开走：旁白写在话次根目录 ``panel_narration.json``，
+   * 重跑 Stage 3 不会把它冲掉，所以不能塞进 vision 的 PATCH 里。
+   */
+  const handleSaveNarration = useCallback(
+    async (panelId: string, text: string | null) => {
+      const res =
+        text === null
+          ? await clearPanelNarration(episode.episode_id, panelId)
+          : await setPanelNarration(episode.episode_id, panelId, text);
+      setNarrationOverrides((prev) => ({
+        ...prev,
+        [res.panel_id]: text === null ? null : res.text,
+      }));
     },
     [episode.episode_id]
   );
@@ -2002,6 +2048,7 @@ export const StoryboardEditor: React.FC<StoryboardEditorProps> = ({
         isQuoteLocked={isQuoteLockedForPanel}
         onToggleQuote={toggleQuoteForPanel}
         onSavePanel={onUpdatePanelVision ? savePanelInline : undefined}
+        onSaveNarration={handleSaveNarration}
       />
     </div>
   );

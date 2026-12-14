@@ -131,6 +131,7 @@ from core.sfx_normalizer import (
     probe_sfx_health,
 )
 from core.io_utils import write_json_atomic
+from core.panel_narration import load_panel_narration
 from core.review_marks import reviewed_panel_ids
 from core.schemas import (
     ArcSummary,
@@ -189,6 +190,7 @@ from web.schemas import (
     PanelCropRequest as PanelCropRequest,
     PanelDialoguePatch as PanelDialoguePatch,
     PanelFlagRequest as PanelFlagRequest,
+    PanelNarrationRequest as PanelNarrationRequest,
     PanelReviewRequest as PanelReviewRequest,
     PanelSplitRequest as PanelSplitRequest,
     PronunciationRulesRequest as PronunciationRulesRequest,
@@ -2445,6 +2447,10 @@ def _storyboard_payload(
         str(item["panel_id"]): item for item in panel_items
     }
     reviewed = reviewed_panel_ids(view.episode_dir(series_id, episode_no))
+    # Patch v4.79：人工标注的「本格旁白」随编排一起下发（空串 = 没标注）。
+    manual_narrations = load_panel_narration(
+        view.episode_dir(series_id, episode_no)
+    )
     panels_index: dict[str, dict[str, Any]] = {}
     for panel in vision_panels:
         item = item_by_id.get(panel.panel_id)
@@ -2490,6 +2496,13 @@ def _storyboard_payload(
             ),
             "reviewed": panel.panel_id in reviewed,
         }
+        if panel.panel_id in manual_narrations:
+            # Patch v4.79：人工要求「这一格必须有旁白」时写的内容。**只有标注过
+            # 的格子才带这个键**——空串表示「要讲，话由 AI 补」，而"没有这个键"
+            # 才是"没标注"（S4 按 AI 判断走）。两者不能混为一谈。
+            panels_index[panel.panel_id]["manual_narration"] = manual_narrations[
+                panel.panel_id
+            ]
     payload = storyboard.model_dump()
     payload["panels_index"] = panels_index
     return payload

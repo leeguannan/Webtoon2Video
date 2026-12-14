@@ -193,6 +193,15 @@ class PanelReviewRequest(BaseModel):
     reviewed: bool = True
 
 
+class PanelNarrationRequest(BaseModel):
+    """``PUT /api/episodes/{ep_id}/panels/{panel_id}/narration`` 请求体（Patch v4.79）。
+
+    空串是合法值：表示「这一格要讲，但话由 AI 来写」。撤销标注请调 DELETE。
+    """
+
+    text: str = ""
+
+
 class PanelFlagRequest(BaseModel):
     """``PATCH /api/episodes/{ep_id}/panels/{panel_id}`` 请求体（Patch v4.58 扩展）。"""
 
