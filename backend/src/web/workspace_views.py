@@ -359,6 +359,16 @@ class WorkspaceView:
         episode_dir = self.episode_dir(series_id, episode_no)
         inferred = infer_stage_status(episode_dir)
         inferred_artifacts = infer_stage_artifacts(episode_dir)
+        # Patch v4.87：归档话次的**阶段级**状态与话次级对齐。
+        # v4.11 已把「归档 + 成片还在」的话次状态兜成 done，却只修话次级：
+        # 阶段级仍按「manifest 记录 → 磁盘产物」推断，而归档清理会清空过程目录，
+        # 于是早年从 S2 起步（manifest 无 S1 记录）的话次被显示成 7/8，
+        # 与「已归档 + 有成片 + 话次 done」自相矛盾。这里做对称修正：
+        # 归档且成片还在时，仍为 pending 的阶段视为已完成。
+        # failed / running 等真实状态一律不动，内存运行态仍可覆盖（见下方 state 块）。
+        archived_with_video = bool(manifest.archived) and bool(
+            self._episode_video_path(series_id, episode_no, episode_dir)
+        )
         result: list[dict[str, Any]] = []
         for definition in STAGE_DEFS:
             stage_id = str(definition["id"])
@@ -387,6 +397,9 @@ class WorkspaceView:
                 if catalog_path.is_file():
                     status = "done"
                     summary = "catalog.json"
+            if archived_with_video and status == "pending":
+                # 过程产物已被归档清理清空，不能因为「目录空了」就断言这步没做。
+                status = "done"
             if state is not None:
                 runtime = state.stages.get(stage_id)
                 if runtime is not None:
