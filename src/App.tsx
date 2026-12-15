@@ -7,6 +7,8 @@ import {
   Brain,
   CheckCircle2,
   Download,
+  Eye,
+  EyeOff,
   HardDrive,
   Library,
   Play,
@@ -53,7 +55,10 @@ import type {
   VoiceOption,
 } from './types/studio';
 import {
+  areAllQuickSwitcherEpisodesCompleted,
+  filterQuickSwitcherEpisodes,
   isFinalReady,
+  isQuickSwitcherEpisodeCompleted,
   readStoredRenderQuality,
   storeRenderQuality,
 } from './types/studio';
@@ -122,6 +127,9 @@ const RUN_MODE_LABELS: Record<RunMode, string> = {
   phase1_only: '出稿止步',
   full_video: '全流程',
 };
+
+/** Patch v4.86：快切列表「隐藏已完成话次」的本地持久化键。 */
+const QUICK_SWITCHER_HIDE_COMPLETED_KEY = 'w2v.quickSwitcher.hideCompleted';
 
 /** 后端未就绪时的兜底配置（仅用于渲染，不回写后端）。 */
 /* ------------------------------------------------------------------ *
@@ -212,6 +220,36 @@ export default function App() {
   const handleRenderQualityChange = (quality: RenderQuality) => {
     setRenderQuality(quality);
     storeRenderQuality(quality);
+  };
+  /**
+   * Patch v4.86：剧集快切是否默认隐藏「已完成（8/8）」话次。
+   *
+   * 默认隐藏（localStorage 里没有记录、或记录为 '1'），
+   * 用户手动展开后记为 '0'，下次进来仍保持展开。
+   */
+  const [hideCompletedInQuickSwitcher, setHideCompletedInQuickSwitcher] =
+    useState<boolean>(() => {
+      try {
+        return window.localStorage.getItem(QUICK_SWITCHER_HIDE_COMPLETED_KEY) !== '0';
+      } catch {
+        /* localStorage 不可用时用默认值 */
+      }
+      return true;
+    });
+  /** 一键展开 / 收起已完成话次，顺手落盘记住。 */
+  const handleToggleHideCompletedInQuickSwitcher = () => {
+    setHideCompletedInQuickSwitcher((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(
+          QUICK_SWITCHER_HIDE_COMPLETED_KEY,
+          next ? '1' : '0',
+        );
+      } catch {
+        /* localStorage 不可用时不影响本次会话 */
+      }
+      return next;
+    });
   };
   const [config, setConfig] = useState<StudioConfig | null>(null);
   const [rules, setRules] = useState<PronunciationRule[]>([]);
@@ -411,6 +449,35 @@ export default function App() {
   const activeEpisode =
     activeSeries?.episodes.find((e) => e.episode_id === activeEpisodeId) ??
     activeSeries?.episodes[0];
+
+  /**
+   * Patch v4.86：剧集快切的过滤结果。
+   *
+   * 默认隐藏「已完成（8/8）」话次，只留待处理话次 + 当前正在看的那一话；
+   * 当前话次豁免是为了避免用户盯着审核台时话次刚跑完就从侧边栏消失。
+   */
+  const allQuickSwitcherEpisodes = activeSeries?.episodes ?? [];
+  const completedQuickSwitcherCount = allQuickSwitcherEpisodes.filter((ep) =>
+    isQuickSwitcherEpisodeCompleted(ep),
+  ).length;
+  /**
+   * 当前正在看的那一话（快切列表据此豁免）。
+   *
+   * 取 ``activeEpisode``（审核台正在渲染的话次）而不是裸的 ``activeEpisodeId``：
+   * 兜底到当前作品第一话，保证「用户正盯着的那话」永远在侧边栏里找得到，
+   * 不会因为它刚跑完变成 8/8 就从列表消失。
+   */
+  const exemptEpisodeIdInQuickSwitcher = activeEpisode?.episode_id ?? '';
+  const visibleQuickSwitcherEpisodes = filterQuickSwitcherEpisodes(
+    allQuickSwitcherEpisodes,
+    hideCompletedInQuickSwitcher,
+    exemptEpisodeIdInQuickSwitcher,
+  );
+  const hiddenQuickSwitcherCount =
+    allQuickSwitcherEpisodes.length - visibleQuickSwitcherEpisodes.length;
+  /** 当前作品所有话次都已出片（此时提示块与次级按钮只保留前者）。 */
+  const allQuickSwitcherEpisodesCompleted =
+    areAllQuickSwitcherEpisodesCompleted(allQuickSwitcherEpisodes);
 
   const patchEpisode = useCallback(
     (episodeId: string, updater: (ep: EpisodeItem) => EpisodeItem) => {
@@ -1925,11 +1992,41 @@ export default function App() {
 
         {/* Quick Episode Switcher */}
         <div className="px-4 py-3 mt-1 border-t border-slate-100 flex-1 overflow-y-auto hidden lg:block">
-          <div className="text-xs font-medium text-slate-400 mb-2">
-            当前作品剧集快切
+          {/*
+            Patch v4.86：标题行改左右布局，右侧挂一个「显示全部 / 隐藏已完成」开关。
+            只有真的存在可折叠项时才显示，避免没有已完成话次时多一块视觉噪音。
+          */}
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <div className="text-xs font-medium text-slate-400">
+              当前作品剧集快切
+            </div>
+            {(hiddenQuickSwitcherCount > 0 ||
+              (!hideCompletedInQuickSwitcher && completedQuickSwitcherCount > 0)) && (
+              <button
+                type="button"
+                onClick={handleToggleHideCompletedInQuickSwitcher}
+                title={
+                  hideCompletedInQuickSwitcher
+                    ? `已隐藏 ${hiddenQuickSwitcherCount} 个已完成话次，点击显示全部`
+                    : `点击隐藏 ${completedQuickSwitcherCount} 个已完成话次`
+                }
+                className="flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-700 transition-colors cursor-pointer shrink-0"
+              >
+                {hideCompletedInQuickSwitcher ? (
+                  <Eye className="w-3.5 h-3.5" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5" />
+                )}
+                <span className="whitespace-nowrap">
+                  {hideCompletedInQuickSwitcher
+                    ? `显示全部 (${completedQuickSwitcherCount})`
+                    : '隐藏已完成'}
+                </span>
+              </button>
+            )}
           </div>
           <div className="space-y-1">
-            {(activeSeries?.episodes ?? []).map((ep) => {
+            {visibleQuickSwitcherEpisodes.map((ep) => {
               const isCurrent = ep.episode_id === activeEpisode?.episode_id;
               return (
                 <button
@@ -1965,6 +2062,36 @@ export default function App() {
               );
             })}
           </div>
+          {/*
+            Patch v4.86：收起时的收口提示。
+            整部作品都已出片时给一块引导（点「显示全部话次」可回看）；
+            否则在列表末尾给一行次级按钮，方便用户滚到列表底部直接点开回看某一话。
+          */}
+          {hideCompletedInQuickSwitcher &&
+            allQuickSwitcherEpisodesCompleted && (
+              <div className="mt-2 px-2.5 py-2 rounded-lg bg-slate-50 text-[11px] text-slate-500 leading-relaxed">
+                <div>本作品 {completedQuickSwitcherCount} 话已全部完成</div>
+                <button
+                  type="button"
+                  onClick={handleToggleHideCompletedInQuickSwitcher}
+                  className="mt-1 text-blue-600 hover:text-blue-700 transition-colors cursor-pointer"
+                >
+                  显示全部话次
+                </button>
+              </div>
+            )}
+          {hideCompletedInQuickSwitcher &&
+            !allQuickSwitcherEpisodesCompleted &&
+            hiddenQuickSwitcherCount > 0 &&
+            visibleQuickSwitcherEpisodes.length > 0 && (
+              <button
+                type="button"
+                onClick={handleToggleHideCompletedInQuickSwitcher}
+                className="w-full text-left px-2.5 py-1.5 text-[11px] text-slate-400 hover:text-slate-600 transition-colors cursor-pointer"
+              >
+                已隐藏 {hiddenQuickSwitcherCount} 个已完成话次 · 点击展开
+              </button>
+            )}
         </div>
       </aside>
 

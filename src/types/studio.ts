@@ -773,6 +773,68 @@ export const isFinalReady = (ep: EpisodeItem): boolean =>
   ep.render_status?.final_ready ??
   (ep.stages?.find((s) => s.id === 's7_renderer')?.status === 'done');
 
+/**
+ * Patch v4.86：判断剧集快切列表里的话次是否可视为「已完成（可默认隐藏）」。
+ *
+ * 口径与快切行右侧进度数字（X/8）严格一致：
+ * 1. 正在后台排队或运行中的话次（queued / running）永不隐藏；
+ * 2. 所有阶段均为 done（如 8/8）才算完成。
+ *    - 像 7/8（含已归档但前置/某阶段未全部 done，或已部分 reset）的话次继续保留显示；
+ *    - 若仅跑了前几步（如 3/8 停在切幕/识图），保留显示。
+ *
+ * 为什么不用 `isFinalReady(ep)` 或 `ep.archived` 当唯一判据：
+ * 侧边栏每一行右侧直观展示的就是 `doneCount/8`，按 `stages` 全 done（8/8）隐藏，
+ * 用户眼睛看到的逻辑与实际过滤行为完全一致。
+ */
+export const isQuickSwitcherEpisodeCompleted = (ep: EpisodeItem): boolean => {
+  if (ep.status === 'running' || ep.status === 'queued') {
+    return false;
+  }
+  return (
+    Array.isArray(ep.stages) &&
+    ep.stages.length > 0 &&
+    ep.stages.every((stage) => stage.status === 'done')
+  );
+};
+
+/**
+ * Patch v4.86：快切列表的过滤结果。
+ *
+ * - ``hideCompleted`` 为 false 时原样返回（用户主动展开全部）；
+ * - 为 true 时隐藏「已完成」话次，但**保留当前选中的那一话**：
+ *   防止用户正看着某话审核台时它刚跑完变成 8/8，按钮突然从侧边栏消失、
+ *   导致找不到自己在哪；切到别的未完成话次后，原话次自动收起。
+ *
+ * ``exemptEpisodeId`` 传当前正在看的那一话（审核台正在渲染的话次，
+ * 找不到时传空串）；它豁免隐藏，保证用户永远找得到自己在哪。
+ */
+export const filterQuickSwitcherEpisodes = (
+  episodes: EpisodeItem[],
+  hideCompleted: boolean,
+  exemptEpisodeId: string,
+): EpisodeItem[] => {
+  if (!hideCompleted) return episodes;
+  return episodes.filter(
+    (ep) =>
+      ep.episode_id === exemptEpisodeId ||
+      !isQuickSwitcherEpisodeCompleted(ep),
+  );
+};
+
+/**
+ * Patch v4.86：判断一部作品是否**所有话次都已完成**。
+ *
+ * 侧边栏收起时用它决定给哪种收口提示：
+ * - 全部完成 → 「本作品 N 话已全部完成 / 显示全部话次」引导块；
+ * - 否则 → 列表末尾一行「已隐藏 N 个已完成话次 · 点击展开」次级按钮。
+ *
+ * 空作品（没有话次）不算「全部完成」，避免出现「本作品 0 话已全部完成」。
+ */
+export const areAllQuickSwitcherEpisodesCompleted = (
+  episodes: EpisodeItem[],
+): boolean =>
+  episodes.length > 0 && episodes.every(isQuickSwitcherEpisodeCompleted);
+
 /** Patch v4.52：出片画质选择的本地持久化键。 */
 export const RENDER_QUALITY_STORAGE_KEY = 'w2v.renderQuality';
 
